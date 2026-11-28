@@ -189,6 +189,84 @@ public class PageLockStatementTests
         Assert.Equal("BBBBBBBBBBBB", ValueOf(engine, 1));
     }
 
+    // An UPDATE changing a row locks the row's data page, and not the primary key's leaf when it sets no key column
+    // (measured, ACE 16, this table: UPDATE NI SET G = G, V = 101 WHERE Id = 1 refused with 3218 after one round, about
+    // 2.2 s, beside another user holding the data page; beside one holding the primary key's leaf it went ahead in about
+    // 10 ms). ACE also locks the leaf of the index on G, which the SET names though G is unchanged; LibRed does not
+    // (verification-backlog.md).
+    [Fact]
+    public void An_UPDATE_changing_a_row_locks_its_data_page_and_not_the_leaf_of_an_index_it_does_not_set()
+    {
+        const string update = "UPDATE NI SET G = G, V = 101 WHERE Id = 1";
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        (int data, int primaryKey, _) = CreateIndexedRows(engine, database);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        foreach ((int page, bool refused) in ((int, bool)[])[(data, true), (primaryKey, false)])
+        {
+            HoldExclusive(other, page);
+            var wait = Stopwatch.StartNew();
+            if (refused)
+            {
+                var refusal = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(update));
+                wait.Stop();
+                Assert.Equal(CurrentlyLocked, refusal.Message);
+                Assert.InRange(wait.ElapsedMilliseconds, 1900, 10_000);
+            }
+            else
+            {
+                Assert.Equal(1, engine.ExecuteNonQuery(update));
+                wait.Stop();
+                Assert.True(wait.ElapsedMilliseconds < 1000, $"With page {page} held the UPDATE took {wait.ElapsedMilliseconds} ms.");
+            }
+            ReleaseExclusive(other, page);
+        }
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // An UPDATE that matches no row locks nothing and writes nothing (measured, ACE 16: UPDATE LockT SET Grp = Grp WHERE
+    // Id = 99999 took its table locks only and wrote nothing; UPDATE T SET A = 5 WHERE Id = 99 beside another user holding
+    // the data page went ahead in 1.7 ms, the slot unchanged).
+    [Fact]
+    public void An_UPDATE_matching_no_row_locks_no_page_and_writes_nothing()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        (int data, _, _) = CreateIndexedRows(engine, database);
+        int user = database.Channel.UserNumber!.Value;
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        int slot = Slot(copy.Path, user);
+        HoldExclusive(other, data);
+        var wait = Stopwatch.StartNew();
+        Assert.Equal(0, engine.ExecuteNonQuery("UPDATE NI SET G = G WHERE Id = 99999"));
+        wait.Stop();
+        Assert.True(wait.ElapsedMilliseconds < 1000, $"The UPDATE took {wait.ElapsedMilliseconds} ms.");
+        ReleaseExclusive(other, data);
+        Assert.Equal(slot, Slot(copy.Path, user));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // The table ACE's UPDATE of a row to its own values was measured on: NI with an index on G and three rows, which share
+    // a data page and one leaf per index; returns the data page and the leaves of the primary key and of the index on G.
+    private static (int Data, int PrimaryKey, int OnG) CreateIndexedRows(QueryEngine engine, JetDatabase database)
+    {
+        engine.ExecuteNonQuery("CREATE TABLE NI (Id LONG CONSTRAINT pkNI PRIMARY KEY, G LONG, V LONG)");
+        engine.ExecuteNonQuery("CREATE INDEX ixG ON NI (G)");
+        engine.ExecuteNonQuery("INSERT INTO NI (Id, G, V) VALUES (1, 10, 100)");
+        engine.ExecuteNonQuery("INSERT INTO NI (Id, G, V) VALUES (2, 20, 200)");
+        engine.ExecuteNonQuery("INSERT INTO NI (Id, G, V) VALUES (3, 30, 300)");
+        Catalog.TableDefinition table = database.Catalog.FindTable("NI")!;
+        int data = database.ReadConsistent(() =>
+            database.OpenTable("NI").Rows().WithIds().Select(r => r.Id.Page).Distinct().Single());
+        return (data, table.Indexes.Single(i => i.IsPrimaryKey).RootPage, table.Indexes.Single(i => i.Name == "ixG").RootPage);
+    }
+
     // A child row's foreign-key check takes ACE's shared byte on the parent's index page holding the key, and holds it as
     // the statement's page locks are held: to COMMIT or ROLLBACK in a transaction, to the statement's end on its own.
     // Another user's DELETE or INSERT of a parent row there needs the page exclusively, and is refused meanwhile. ACE 16,

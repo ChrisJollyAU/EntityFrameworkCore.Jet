@@ -2035,7 +2035,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // has a Memo column (measured: whatever column is added; an OLE column alone does not). A Jet 4 file's Memo
         // does not. The version is the file's once this statement has raised it (measured: a BIGINT column added to a
         // plain table of an ACE 12 file raises it to 5 and rewrites the page, last); whether the page goes before the
-        // definition page is asked of the file as the statement found it (a raise of a Memo table's file not measured).
+        // definition page is asked of the file as the statement found it (measured: an ADD COLUMN … BIGINT of a Memo
+        // table in an ACE 12 file raises it to 5 and locks the page before the definition page, as the version-2 rule has it).
         // Where it is locked: LocksCatalogBeforeDefinition.
         bool memoTable = LocksCatalogBeforeDefinition(format.Version, table);
         if (!memoTable && (props.Count > 0 || _channel.Format.Version >= JetVersion.Version14_2010))

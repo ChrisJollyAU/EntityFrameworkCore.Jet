@@ -768,6 +768,78 @@ public class AllocationLockStatementTests
         LibRed.Core.Tests.TestDatabases.AssertPageOwnership(reopened);
     }
 
+    // The same INSERT … SELECT in a session that already holds a run of pages it has partly used, as ACE 16 met it
+    // (measured, this table: W created and given 100 rows of 250 characters in the session, then page 1 held and an
+    // INSERT … SELECT of 204 more): 3218 after three rounds of retries, about 6.5 s; the AutoNumbers drawn and the rows
+    // counted before the refusal kept, the counter one ahead of the row count, the rows gone, the slot two higher. The
+    // pages the undone rows took are in neither global map, held by the session: its close with page 1 free gives them
+    // to the free map, and with page 1 still held — three more rounds — leaves them in neither, the leak ACE's close
+    // leaves too, which a compact collects.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_INSERT_SELECT_refused_page_1_beside_a_run_it_holds_fails_after_three_rounds_and_holds_its_pages_to_close(
+        bool heldAtClose)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var control = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-control-");
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        foreach (string path in new[] { control.Path, copy.Path })
+            using (JetDatabase earlier = JetDatabase.Open(path, readOnly: false))
+            {
+                var setup = new QueryEngine(earlier);
+                setup.ExecuteNonQuery("CREATE TABLE S (Id LONG, Txt TEXT(50))");
+                for (int i = 1; i <= 204; i++) setup.ExecuteNonQuery($"INSERT INTO S (Id, Txt) VALUES ({i}, 'row {i}')");
+            }
+        const string create = "CREATE TABLE W (Id AUTOINCREMENT PRIMARY KEY, Wide TEXT(250))";
+        const string first = "INSERT INTO W (Wide) SELECT TOP 100 String(250, 'x') FROM S ORDER BY Id";
+        JetFormatBase format = FormatOf(copy.Path);
+        using (JetDatabase session = JetDatabase.Open(control.Path, readOnly: false))
+        {
+            var engine = new QueryEngine(session);
+            engine.ExecuteNonQuery(create);
+            Assert.Equal(100, engine.ExecuteNonQuery(first));
+        }
+
+        JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var statements = new QueryEngine(database);
+        statements.ExecuteNonQuery(create);
+        Assert.Equal(100, statements.ExecuteNonQuery(first));
+        Assert.NotEqual(0u, database.Channel.Allocator.State.Bits);   // the session holds a run it has partly used
+        int tdef = database.Catalog.FindTable("W")!.DefinitionPage;
+        int holder = MapHolder(copy.Path, format);
+        HashSet<int> free = MapPages(copy.Path, format.FreePagesMapPointerOffset);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, holder);
+        byte[] page1 = ReadRaw(copy.Path, holder, format);
+        (int counter, int rows, int slot) = (LastAutoNumber(copy.Path, tdef), RowCount(copy.Path, tdef), Slot(copy.Path, LibRedUser));
+
+        var wait = Stopwatch.StartNew();
+        var refused = Assert.Throws<InvalidOperationException>(
+            () => statements.ExecuteNonQuery("INSERT INTO W (Wide) SELECT String(250, 'y') FROM S"));
+        wait.Stop();
+        Assert.Equal(CurrentlyLocked, refused.Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 6000, 15_000);
+
+        int drawn = LastAutoNumber(copy.Path, tdef) - counter;
+        Assert.True(drawn > 1, $"The INSERT … SELECT drew {drawn} AutoNumbers before it was refused.");
+        Assert.Equal(rows + drawn - 1, RowCount(copy.Path, tdef));
+        Assert.Equal(slot + 2, Slot(copy.Path, LibRedUser));
+        Assert.Equal(page1, ReadRaw(copy.Path, holder, format));
+        Assert.Equal(free.Order(), MapPages(copy.Path, format.FreePagesMapPointerOffset).Order());
+        Assert.Equal(100, Convert.ToInt32(statements.ExecuteQuery("SELECT COUNT(*) FROM W").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture));
+        LibRed.Core.Tests.TestDatabases.AssertPageOwnership(database);
+
+        if (!heldAtClose) ReleaseExclusive(other, holder);
+        database.Dispose();
+        if (heldAtClose) ReleaseExclusive(other, holder);
+        Assert.Equal((heldAtClose ? free : MapPages(control.Path, format.FreePagesMapPointerOffset)).Order(),
+            MapPages(copy.Path, format.FreePagesMapPointerOffset).Order());
+        Assert.Empty(MapPages(copy.Path, format.ReleasedPagesMapPointerOffset));
+        using JetDatabase reopened = JetDatabase.Open(copy.Path, readOnly: false);
+        LibRed.Core.Tests.TestDatabases.AssertPageOwnership(reopened);
+    }
+
     // An UPDATE replacing a chained memo with a new chain, page 1 held by another user past the retries, as ACE 16 met it
     // (measured: UPDATE LockT SET Notes = Left(Notes, 2500) & 'zz' WHERE Id = 7, the session's first statement): 3218
     // after one round of retries, about 2.2 s, nothing written — no page, no slot; once page 1 is let go the same UPDATE

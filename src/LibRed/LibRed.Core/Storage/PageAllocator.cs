@@ -50,8 +50,9 @@ internal sealed class PageAllocator
     /// <summary>
     /// Rolls the session's allocation back to <paramref name="state"/>, as ACE rolls back a transaction: all of it
     /// but the shared reservation, which a rollback does not give back. The pages the undone writes took from the
-    /// reservation go to the global free map rather than back into it, and what it still holds stays held, its bits
-    /// clear (measured). Called once the undone writes are discarded, so the global map is again the one
+    /// reservation go to the global free map rather than back into it — held to close instead when another user is
+    /// connected or page 1 is refused past the retries — and what it still holds stays held, its bits clear (measured).
+    /// Called once the undone writes are discarded, so the global map is again the one
     /// <paramref name="state"/> was taken with — but for the pages taken since in an early publication (see
     /// <see cref="TakenEarly"/>), which are clear in it because this session took them: those the reservation and the
     /// groups still hold stay held, and the rest, taken for the undone writes, go back to the free map.
@@ -77,18 +78,22 @@ internal sealed class PageAllocator
         _dataGroups = new(state.DataGroups);
         _heldUntilCommit = [.. state.HeldUntilCommit];
 
-        // What the undone writes took from the reservation they started with goes to the free map — or, with another
-        // user connected, is held to close, as ACE's close then puts it in the released map (measured); what the
-        // reservation holds that the restored map shows free is reserved again.
+        // What the undone writes took — from the reservation they started with, and of the pages taken early those the
+        // reservation and the groups no longer hold — goes to the free map at once, as from a statement alone
+        // (FreeWhileAlone); with another user connected, or page 1 refused past the retries, it is held to close, as
+        // ACE's close then puts it in the free map, or the released map beside another user, or — page 1 refused still
+        // — in neither (measured). What the reservation holds that the restored map shows free is reserved again.
         uint taken = state.Start == start ? state.Bits & ~bits : state.Bits;
-        bool alone = taken == 0 && takenEarly.Count == 0 || _channel.WhileAlone();
+        List<int> undone = [];
         for (int bit = 0; bit < 32; bit++)
         {
             if ((taken & 1u << bit) == 0) continue;
-            if (alone) Free(state.Start + bit);
-            else Release(state.Start + bit);
+            undone.Add(state.Start + bit);
             takenEarly.Remove(state.Start + bit);
         }
+        undone.AddRange(takenEarly.Order().Where(page => !Reserved(page) && !_groups.Values.Any(g => LowestHeld(g, page) == page)));
+        if (undone.Count != 0 && !FreeWhileAlone(() => undone.ForEach(Free), refuseStale: false))
+            foreach (int page in undone) Release(page);
         (free, released) = ReadGlobalMaps(claim: false);
         for (int bit = 0; bit < 32; bit++)
         {
@@ -97,12 +102,6 @@ internal sealed class PageAllocator
             // took early is clear because it took it, and stays reserved.
             if (FreeBit(start + bit, free) == true) WriteMapBit(free, free, released, start + bit, set: false);
             else if (!takenEarly.Contains(start + bit)) _reservationBits &= ~(1u << bit);
-        }
-        foreach (int page in takenEarly.Order())
-        {
-            if (Reserved(page) || _groups.Values.Any(g => LowestHeld(g, page) == page)) continue;
-            if (alone) Free(page);
-            else Release(page);
         }
     }
 
@@ -971,12 +970,15 @@ internal sealed class PageAllocator
     /// (<see cref="PageChannel.WhileAlone"/>), page 1 locked first (<see cref="ClaimToGiveBack"/>). False, with nothing
     /// given back, when another user is connected or page 1 is refused past the retries: ACE then goes on and holds the
     /// pages to close (measured), and so does the caller (<see cref="Release"/>).</summary>
-    internal bool FreeWhileAlone(Action giveBack)
+    /// <param name="giveBack">What gives the pages back.</param>
+    /// <param name="refuseStale">False for a rollback, which reads the maps only after this: page 1 newly locked after
+    /// another user committed then only drops the cache (<see cref="PageChannel.LockForUpdate"/>).</param>
+    internal bool FreeWhileAlone(Action giveBack, bool refuseStale = true)
     {
         bool claimed = false;
         return _channel.WhileAlone(() =>
         {
-            claimed = ClaimToGiveBack(refuseStale: true);
+            claimed = ClaimToGiveBack(refuseStale);
             if (claimed) giveBack();
         }) && claimed;
     }
