@@ -367,6 +367,127 @@ public class PageLockStatementTests
         Assert.Equal(OnePage + "x", (string?)engine.ExecuteQuery("SELECT Notes FROM M WHERE Id = 2").Rows.Single()[0]);
     }
 
+    // An INSERT never waits for a data page another user holds: ACE puts the row on the next page of the table's free map
+    // that has room, in page order, and with all of those held on a page it appends — the full tail's bit cleared as
+    // usual, each held page's bit left set — and once they are let go the next INSERT goes back to the first. No error,
+    // no wait (9–10 ms, as with nothing held), the slot one higher and the AutoNumbers contiguous (measured, ACE 16, this
+    // table: 204 rows of 50 characters on six data pages, five rows deleted from each of the first three).
+    [Fact]
+    public void An_INSERT_puts_its_row_beside_data_pages_another_user_holds_without_waiting()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var engine = new QueryEngine(database);
+            int[] pages = CreateRoomOnThreePages(engine, database);
+            Assert.Equal([pages[0], pages[1], pages[2], pages[5]], FreePages(database));
+            using JetLockFile other = OtherUserOf(copy.Path);
+            int id = 204;
+            int Insert()
+            {
+                var wait = Stopwatch.StartNew();
+                Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO BT (Kv, Wide) VALUES (1000, String(50, 'z'))"));
+                wait.Stop();
+                Assert.True(wait.ElapsedMilliseconds < 1000, $"The INSERT took {wait.ElapsedMilliseconds} ms.");
+                Assert.Equal(++id, Convert.ToInt32(engine.ExecuteQuery("SELECT @@IDENTITY").Rows.Single()[0]));
+                return PageOf(database, id);
+            }
+
+            HoldExclusive(other, pages[0]);
+            Assert.Equal(pages[1], Insert());
+            Assert.Equal(pages[1], Insert());
+            HoldExclusive(other, pages[1]);
+            Assert.Equal(pages[2], Insert());
+            HoldExclusive(other, pages[2]);
+            int appended = Insert();
+            Assert.DoesNotContain(appended, pages);
+            Assert.Equal(appended, Insert());
+            Assert.Equal([pages[0], pages[1], pages[2], appended], FreePages(database));
+            TestDatabases.AssertPageOwnership(database);
+
+            foreach (int page in pages[..3]) ReleaseExclusive(other, page);
+            Assert.Equal(pages[0], Insert());
+            AssertNothingLocked(other, copy.Path);
+            other.Dispose();
+        }
+
+        using JetDatabase reopened = JetDatabase.Open(copy.Path);
+        TestDatabases.AssertPageOwnership(reopened);
+        Assert.Equal(195, Convert.ToInt32(new QueryEngine(reopened).ExecuteQuery("SELECT COUNT(*) FROM BT").Rows.Single()[0]));
+    }
+
+    // An UPDATE that grows a row out of its page moves it as an INSERT places a row: past a held page to the next in the
+    // free map with room, and with those held to a page it appends. No error, no wait (about 9 ms, as with nothing held)
+    // (measured, ACE 16, this table: the row of Id 103, on a full page, set to 250 characters).
+    [Fact]
+    public void An_UPDATE_moving_a_row_puts_it_beside_data_pages_another_user_holds_without_waiting()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var engine = new QueryEngine(database);
+            int[] pages = CreateRoomOnThreePages(engine, database);
+            using JetLockFile other = OtherUserOf(copy.Path);
+            int MovedTo(int id)
+            {
+                var wait = Stopwatch.StartNew();
+                Assert.Equal(1, engine.ExecuteNonQuery($"UPDATE BT SET Wide = String(250, 'y') WHERE Id = {id}"));
+                wait.Stop();
+                Assert.True(wait.ElapsedMilliseconds < 1000, $"The UPDATE took {wait.ElapsedMilliseconds} ms.");
+                Assert.Equal(new string('y', 250), engine.ExecuteQuery($"SELECT Wide FROM BT WHERE Id = {id}").Rows.Single()[0]);
+                return database.ReadConsistent(() =>
+                {
+                    Storage.Table table = database.OpenTable("BT");
+                    var at = table.Rows().WithIds().Single(r => Convert.ToInt32(r.Values[0]) == id).Id;
+                    Assert.True(Pages.DataPage.TryReadRow(database.Channel.ReadPageShared(at.Page), database.Channel.Format, at.Row,
+                        out Pages.DataPage.RowSlot slot, out ReadOnlySpan<byte> bytes) && slot.HasOverflow);
+                    return Pages.DataPage.ResolveRelocation(database.Channel, table.Definition.DefinitionPage, slot, bytes)
+                        .Buffer.PageNumber;
+                });
+            }
+
+            HoldExclusive(other, pages[0]);
+            Assert.Equal(pages[1], MovedTo(103));
+            HoldExclusive(other, pages[1]);
+            HoldExclusive(other, pages[2]);
+            int appended = MovedTo(104);
+            Assert.DoesNotContain(appended, pages);
+            TestDatabases.AssertPageOwnership(database);
+            foreach (int page in pages[..3]) ReleaseExclusive(other, page);
+            AssertNothingLocked(other, copy.Path);
+            other.Dispose();
+        }
+
+        using JetDatabase reopened = JetDatabase.Open(copy.Path);
+        TestDatabases.AssertPageOwnership(reopened);
+    }
+
+    // The table ACE's INSERT and UPDATE beside a held data page were measured on: BT, 204 rows of 50 characters filling six
+    // data pages, five rows then deleted from each of the first three, so those three and the tail are in its free map;
+    // returns the six data pages in page order.
+    private static int[] CreateRoomOnThreePages(QueryEngine engine, JetDatabase database)
+    {
+        engine.ExecuteNonQuery("CREATE TABLE BT (Id AUTOINCREMENT PRIMARY KEY, Kv LONG, Wide TEXT(250))");
+        for (int i = 1; i <= 204; i++) engine.ExecuteNonQuery($"INSERT INTO BT (Kv, Wide) VALUES ({i}, String(50, 'x'))");
+        int[] onPage = [.. Enumerable.Range(1, 204).Select(id => PageOf(database, id))];
+        int[] pages = [.. onPage.Distinct().Order()];
+        Assert.Equal(6, pages.Length);
+        foreach (int page in pages[..3])
+        {
+            int[] ids = [.. Enumerable.Range(1, 204).Where(id => onPage[id - 1] == page).Take(5)];
+            Assert.Equal(5, engine.ExecuteNonQuery($"DELETE FROM BT WHERE Id IN ({string.Join(", ", ids)})"));
+        }
+        return pages;
+    }
+
+    private static int PageOf(JetDatabase database, int id) => database.ReadConsistent(() =>
+        database.OpenTable("BT").Rows().WithIds().Single(r => Convert.ToInt32(r.Values[0]) == id).Id.Page);
+
+    private static int[] FreePages(JetDatabase database) => database.ReadConsistent(() =>
+        new Storage.UsageMap(database.Channel, database.Catalog.FindTable("BT")!).FreeDataPages().Order().ToArray());
+
     // A DELETE whose chained memo another user is reading waits out the retries and deletes the row anyway, leaving the
     // chain where it is: still allocated, still the column's — as ACE's DELETE does (measured, byte for byte, in
     // PageLockAccessTests).

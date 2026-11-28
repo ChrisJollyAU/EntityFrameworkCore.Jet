@@ -811,7 +811,7 @@ public sealed class JetDatabase : IDisposable
             ?? throw new ArgumentException(
                 $"The Microsoft Access database engine cannot find the input table or query '{name}'. Make sure it "
                 + "exists and that its name is spelled correctly.", nameof(name));
-        _channel.LockTable(def.DefinitionPage, def.Name, forWriting ? TableUse.Write : TableUse.Read)?.Dispose();
+        _channel.LockTable(def.DefinitionPage, def.Name, forWriting ? TableUse.Insert : TableUse.Read)?.Dispose();
         return new Table(_channel, def, Catalog, locked: true);
     }
 

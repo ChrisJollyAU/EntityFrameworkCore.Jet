@@ -171,14 +171,19 @@ public sealed class PageChannel : IDisposable
     internal void RefuseIfReadOnly(ReadOnlyWrite write, string? objectName = null)
     {
         if (!_readOnly) return;
-        throw new InvalidOperationException(write switch
-        {
-            ReadOnlyWrite.Row => "Operation must use an updateable query.",
-            ReadOnlyWrite.RowDelete => "Could not delete from specified tables.",
-            ReadOnlyWrite.Design => $"Cannot modify the design of table '{objectName}'. It is in a read-only database.",
-            _ => "Cannot update. Database or object is read-only.",
-        });
+        throw new InvalidOperationException(CannotWriteMessage(write, objectName));
     }
+
+    /// <summary>ACE's message for <paramref name="write"/> refused: on a read-only database
+    /// (<see cref="RefuseIfReadOnly"/>), and for an <c>UPDATE</c>'s and a <c>DELETE</c>'s table-write lock refused
+    /// (<see cref="JetUserRegistration.Lock"/>) — the same text (measured).</summary>
+    internal static string CannotWriteMessage(ReadOnlyWrite write, string? objectName = null) => write switch
+    {
+        ReadOnlyWrite.Row => "Operation must use an updateable query.",
+        ReadOnlyWrite.RowDelete => "Could not delete from specified tables.",
+        ReadOnlyWrite.Design => $"Cannot modify the design of table '{objectName}'. It is in a read-only database.",
+        _ => "Cannot update. Database or object is read-only.",
+    };
 
     /// <summary>Holds a freed page until this channel closes. Inside a transaction the page is staged with it —
     /// released only if the transaction commits; outside one it is committed at once.</summary>
@@ -678,7 +683,7 @@ public sealed class PageChannel : IDisposable
     /// <see cref="JetLockPurpose.CatalogRewrite"/> for a catalog definition page written as it is
     /// (<see cref="RewriteCatalog"/>); <see cref="JetLockPurpose.DefinitionCounts"/> for a table's definition page a
     /// statement only counts on; <see cref="JetLockPurpose.GiveBack"/> for the global maps' holder page when pages are
-    /// given back.</param>
+    /// given back; <see cref="JetLockPurpose.RowPlacement"/> for a data page a row is to go on.</param>
     /// <returns>False when <paramref name="purpose"/> is one whose refusal ends in no lock and another user holds the
     /// page: nothing is locked, and the page is not the transaction's. True otherwise.</returns>
     internal bool LockForUpdate(int pageNumber, bool refuseStale = true, JetLockPurpose purpose = JetLockPurpose.PageWrite)
@@ -841,10 +846,13 @@ public sealed class PageChannel : IDisposable
     /// refuses a connection's own design change on an exclusive open as on a shared one (measured) — but for the
     /// caller-owned read, which an unregistered channel does not record. A read-only channel takes its read locks
     /// only.</para>
-    /// <para>Refused, each lock is retried as ACE retries and then refused with ACE's 3211 naming
-    /// <paramref name="name"/> — the read byte with 3008, after two rounds when the table is opened for reading and one
-    /// when it is opened for writing, as ACE retries a <c>SELECT</c>, <c>UPDATE</c> or <c>DELETE</c> and an
-    /// <c>INSERT</c> (measured). One newly taken after another user's slot has moved since the statement's scope
+    /// <para>Refused, each lock is retried as ACE retries and then refused with ACE's error for the lock and the
+    /// statement (measured): the read byte with 3008 naming <paramref name="name"/>, after two rounds when the table is
+    /// opened for reading and one when it is opened for writing, as ACE retries a <c>SELECT</c>, <c>UPDATE</c> or
+    /// <c>DELETE</c> and an <c>INSERT</c>; the deny-write lock and the table-write byte after one round, an
+    /// <c>UPDATE</c>'s with 3073 and a <c>DELETE</c>'s with 3086 — the texts of <see cref="RefuseIfReadOnly"/> — an
+    /// <c>INSERT</c>'s with 3211 for the deny-write lock and 3008 for the table-write byte; a design lock, and any other
+    /// write's lock, with 3211. One newly taken after another user's slot has moved since the statement's scope
     /// looked throws <see cref="StaleReadException"/>, with what this call took let go: the other user may have changed
     /// the table's design, and what the statement planned against is older than the file. A caller-owned one, with no
     /// statement to run again, drops the cache instead, so the rows are read as the file has them.</para>
@@ -853,6 +861,7 @@ public sealed class PageChannel : IDisposable
     {
         JetUserRegistration? user = _user;
         if (_readOnly && use != TableUse.Read) return null;
+        bool write = use is not (TableUse.Read or TableUse.Design);
         bool statement = _scopeDepth > 0 && (_active is null || use == TableUse.Read);
         bool callers = _scopeDepth == 0 && use == TableUse.Read;
         if (!statement && (callers ? user is null : _active is null)) return null;
@@ -875,12 +884,20 @@ public sealed class PageChannel : IDisposable
                     use == TableUse.Read ? JetLockPurpose.TableRead : JetLockPurpose.Table, name) == true;
                 owner.Add((JetLockRegion.TableRead, tdefPage, use == TableUse.Design));
             }
-            if (use == TableUse.Write && !Holds(JetLockRegion.TableWrite, exclusive: false))
+            if (write && !Holds(JetLockRegion.TableWrite, exclusive: false))
             {
-                user?.Lock(JetLockRegion.TableDenyWrite, tdefPage, exclusive: true, JetLockPurpose.Table, name);
+                // ACE reports a refusal of these two by the statement (measured).
+                JetLockPurpose purpose = use switch
+                {
+                    TableUse.Insert => JetLockPurpose.TableInsert,
+                    TableUse.Update => JetLockPurpose.TableUpdate,
+                    TableUse.Delete => JetLockPurpose.TableDelete,
+                    _ => JetLockPurpose.Table,
+                };
+                user?.Lock(JetLockRegion.TableDenyWrite, tdefPage, exclusive: true, purpose, name);
                 try
                 {
-                    took |= user?.Lock(JetLockRegion.TableWrite, tdefPage, exclusive: false, JetLockPurpose.Table, name) == true;
+                    took |= user?.Lock(JetLockRegion.TableWrite, tdefPage, exclusive: false, purpose, name) == true;
                     owner.Add((JetLockRegion.TableWrite, tdefPage, false));
                 }
                 finally { user?.Unlock(JetLockRegion.TableDenyWrite, tdefPage, exclusive: true); }
@@ -904,7 +921,7 @@ public sealed class PageChannel : IDisposable
         // cascade and its join setting both tables lock it (measured). A table it only reads — a subquery's, a foreign
         // key's parent — does not count, as ACE's UPDATE reading one rewrites nothing (measured); an UPDATE through a
         // join writing one table asks for it itself (the SQL engine's UPDATE).
-        if (_catalogWritten && use == TableUse.Write && !callers && _active is { } transaction
+        if (_catalogWritten && write && !callers && _active is { } transaction
             && _transactionLocks.Skip(transaction.TableLockCountAt(new Savepoint(transaction.Depth - 1)))
                 .Where(l => l.Region == JetLockRegion.TableWrite).Select(l => l.Page).Distinct().Count() >= 2)
             RewriteCatalog(last: true);
@@ -1938,8 +1955,19 @@ internal enum TableUse
 {
     /// <summary>Reads its rows.</summary>
     Read,
-    /// <summary>Writes its rows.</summary>
+    /// <summary>Writes its rows: a write through the Core API (<see cref="Storage.Table"/>'s own writes) to a table
+    /// opened for reading, or one a statement makes to a table other than its target (a cascade, a complex column's
+    /// tables).</summary>
     Write,
+    /// <summary>Writes its rows as a table opened for writing (<see cref="JetDatabase.OpenTable"/>'s
+    /// <c>forWriting</c>): the SQL engine's <c>INSERT</c> target, its only caller in LibRed — and any Core API caller
+    /// that opens a table so, which then meets an <c>INSERT</c>'s errors (chosen: ACE has no such API, and DAO's is not
+    /// measured).</summary>
+    Insert,
+    /// <summary>Writes its rows as an <c>UPDATE</c>'s target.</summary>
+    Update,
+    /// <summary>Writes its rows as a <c>DELETE</c>'s target.</summary>
+    Delete,
     /// <summary>Changes its design, creates it or drops it.</summary>
     Design,
 }

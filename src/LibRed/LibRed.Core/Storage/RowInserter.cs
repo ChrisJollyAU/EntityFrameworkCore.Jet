@@ -1009,8 +1009,13 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             // already holds MaxRowsPerPage rows has no addressable slot left however much room it has. Narrow rows
             // hit this long before they fill the page.
             int rowCount = DataPage.ReadRowCount(page, format);
+            // A page with room that another user holds is passed over at once, its bit left set, and the row goes to
+            // the next one or to a page appended, as ACE's INSERT and its UPDATE moving a row do (measured).
             if (freeSpace >= needed && rowCount < format.MaxRowsPerPage)
+            {
+                if (!_channel.LockForUpdate(pageNumber, purpose: JetLockPurpose.RowPlacement)) continue;
                 return (pageNumber, page);
+            }
             // Access clears a page from the free-pages map when an insert finds it too full and moves on, so only
             // the page being appended to stays marked free (page-05).
             UpdateUsageBit(format.TdefFreePagesOffset, pageNumber, set: false);

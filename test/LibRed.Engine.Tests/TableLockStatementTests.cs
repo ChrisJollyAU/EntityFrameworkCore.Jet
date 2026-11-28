@@ -261,6 +261,51 @@ public class TableLockStatementTests
     private static string OpenedExclusively(string table) =>
         $"The table '{table}' is already opened exclusively by another user, or it is already open through the user interface and cannot be manipulated programmatically.";
 
+    // Another user holding the table's table-write range (region 5) or its deny-write range (region 6): every write is
+    // refused after one round of retries, each with its own error, and a reader with neither (measured, ACE 16, this
+    // table and these statements, each hold confirmed: INSERT 3008 beside region 5 and 3211 beside region 6, UPDATE 3073
+    // and DELETE 3086 beside either, about 2.2 s each; the SELECT at once).
+    [Theory]
+    [InlineData(5, "INSERT INTO W (Kv) VALUES (95)", "3008")]
+    [InlineData(5, "UPDATE W SET Kv = Kv + 1 WHERE Id = 1", "3073")]
+    [InlineData(5, "DELETE FROM W WHERE Id = 2", "3086")]
+    [InlineData(6, "INSERT INTO W (Kv) VALUES (96)", "3211")]
+    [InlineData(6, "UPDATE W SET Kv = Kv + 1 WHERE Id = 1", "3073")]
+    [InlineData(6, "DELETE FROM W WHERE Id = 2", "3086")]
+    public void A_write_to_a_table_whose_write_or_deny_write_range_another_user_holds_fails_with_aces_error_after_one_round(
+        int region, string write, string error)
+    {
+        var held = (JetLockRegion)region;
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-tablelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE W (Id AUTOINCREMENT PRIMARY KEY, Kv LONG)");
+        for (int i = 0; i < 3; i++) engine.ExecuteNonQuery($"INSERT INTO W (Kv) VALUES ({i})");
+        int tdef = database.Catalog.FindTable("W")!.DefinitionPage;
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        (long offset, long length) = JetLockLayout.ExclusiveRange(held, tdef, OtherUser);
+        Assert.True(other.TryLock(offset, length));
+        Assert.Equal(3, engine.ExecuteQuery("SELECT * FROM W").Rows.Count());
+
+        var wait = Stopwatch.StartNew();
+        var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(write));
+        wait.Stop();
+        Assert.Equal(error switch
+        {
+            "3008" => OpenedExclusively("W"),
+            "3211" => InUse("W"),
+            "3073" => "Operation must use an updateable query.",
+            _ => "Could not delete from specified tables.",
+        }, refused.Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 3800);
+        other.Unlock(offset, length);
+
+        Assert.Equal(1, engine.ExecuteNonQuery(write));
+        AssertTableFree(other, tdef);
+    }
+
     // Two connections of one process are two Jet users, as ACE's are. ACE, this sequence on this table (measured, two
     // OLE DB connections in one process): with A's reader open in its transaction, B's ALTER TABLE is refused with
     // 3211 after about 2.2 s, and A's own CREATE INDEX with 3211 at once; with the reader closed A's CREATE INDEX goes

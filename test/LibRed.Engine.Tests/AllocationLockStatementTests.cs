@@ -93,6 +93,9 @@ public class AllocationLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
+    // ACE 16 on this table (measured): with the primary key's index page held, the INSERT is refused 3218 after one round
+    // (2.2 s), the counter written as 3 and the row count left at 2; once let go the next INSERT draws 4. With the data page
+    // held instead it is not refused at all: the row goes on another page at once, as Id 3.
     [Fact]
     public void An_INSERT_refused_a_page_another_user_holds_keeps_the_AutoNumber_it_drew()
     {
@@ -100,7 +103,8 @@ public class AllocationLockStatementTests
         using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
         using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
         var engine = new QueryEngine(database);
-        (int tdef, int data) = CreateTwoRows(engine, database);
+        (int tdef, _) = CreateTwoRows(engine, database);
+        int data = database.Catalog.FindTable("T")!.Indexes.Single(i => i.IsPrimaryKey).RootPage;
 
         using JetLockFile other = OtherUserOf(copy.Path);
         HoldExclusive(other, data);

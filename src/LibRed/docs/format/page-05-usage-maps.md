@@ -89,7 +89,9 @@ free = row 1); an index's map spills the same way rather than being squeezed in.
 >   of every page in the free map it finds too full** on its way to one with room, and a page it allocates is
 >   set when its first row leaves room for another, leaving at most the tail marked free. That holds when the page with room is not the last one tried
 >   too: a catalog insert that passes over a full `MSysObjects` page to a later one clears the full page's bit
->   (verified).
+>   (verified). A page **with room** that another user holds locked is passed over too, and keeps its bit (verified,
+>   ACE 16 beside a held page: the row went to the next page with room, or to an appended page with them all held,
+>   and the next insert once it was let go went back to it — [locking.md §4](locking.md)); LibRed does the same.
 > - **A delete puts the bit back.** Space freed in a page that had none makes that page a candidate again, so
 >   its free bit is set when the row's space is reclaimed — otherwise the space is there and nothing looks at
 >   it. Verified vs ACE: deleting a row from the **first** of many data pages (full, so its bit had been

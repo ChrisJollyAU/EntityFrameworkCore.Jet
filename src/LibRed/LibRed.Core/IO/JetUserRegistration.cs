@@ -319,13 +319,15 @@ internal sealed class JetUserRegistration : IDisposable
     }
 
     /// <summary>ACE's error 3211, for a table lock refused once the retries are spent (measured for <c>ALTER
-    /// TABLE</c> and <c>CREATE INDEX</c>, locking.md §7).</summary>
+    /// TABLE</c> and <c>CREATE INDEX</c>, and for an <c>INSERT</c> refused the table's deny-write lock, locking.md
+    /// §7).</summary>
     public static string TableInUseMessage(string table) =>
         $"The database engine could not lock table '{table}' because it is already in use by another person or process.";
 
     /// <summary>ACE's error 3008, for a table's read byte refused once the retries are spent: another user holds the
     /// table for a design change (measured: a <c>SELECT</c> beside another connection's <c>ALTER TABLE</c> in an open
-    /// transaction, locking.md §7).</summary>
+    /// transaction, locking.md §7); and for an <c>INSERT</c> refused its shared byte in the table-write region
+    /// (measured).</summary>
     public static string TableOpenedExclusivelyMessage(string table) =>
         $"The table '{table}' is already opened exclusively by another user, or it is already open through the user interface and cannot be manipulated programmatically.";
 
@@ -335,15 +337,17 @@ internal sealed class JetUserRegistration : IDisposable
     /// apart; 63 for a long-value read, 42 for the read byte of a table opened for reading — and then refused with
     /// ACE's outcome for the purpose: an <see cref="InvalidOperationException"/> with 3218 for a page write, 3624 for a
     /// long-value read and for a foreign key's referenced key, 3202 for an <c>UPDATE</c> replacing a chained long
-    /// value, for a table 3211 naming <paramref name="table"/> — 3008 when it is its read byte that is refused; for a
+    /// value, for a table 3211 naming <paramref name="table"/> — 3008 when it is its read byte that is refused, and for
+    /// an <c>INSERT</c>'s table-write byte; 3073 and 3086, ACE's texts for a read-only database's <c>UPDATE</c> and
+    /// <c>DELETE</c>, for an <c>UPDATE</c>'s and a <c>DELETE</c>'s deny-write lock and table-write byte; for a
     /// <c>DELETE</c> removing a chained long value and for page 1 locked to give pages back, no exception — the caller
-    /// goes ahead without the lock; for a catalog definition page written unchanged and a definition page only counted
-    /// on, one attempt and no exception.</summary>
+    /// goes ahead without the lock; for a catalog definition page written unchanged, a definition page only counted on
+    /// and a data page a row is to go on, one attempt and no exception.</summary>
     /// <returns>True when this call took an operating-system lock; false when the connection already held the lock and
     /// the caller has only joined it — it has then been held throughout, and no other user can have taken it
     /// meanwhile; null when <see cref="JetLockPurpose.LongValueRemove"/>, <see cref="JetLockPurpose.CatalogRewrite"/>,
-    /// <see cref="JetLockPurpose.DefinitionCounts"/> or <see cref="JetLockPurpose.GiveBack"/> was refused, and nothing
-    /// is held.</returns>
+    /// <see cref="JetLockPurpose.DefinitionCounts"/>, <see cref="JetLockPurpose.GiveBack"/> or
+    /// <see cref="JetLockPurpose.RowPlacement"/> was refused, and nothing is held.</returns>
     /// <remarks>
     /// <para>Pair every call that returns true or false with one <see cref="Unlock"/> of the same lock.</para>
     /// <para>Windows refuses an exclusive range overlapping a byte the same handle holds. So the connection's own
@@ -367,7 +371,7 @@ internal sealed class JetUserRegistration : IDisposable
         {
             JetLockPurpose.LongValueRead => LongValueReadAttempts,
             JetLockPurpose.TableRead => TableReadAttempts,
-            JetLockPurpose.CatalogRewrite or JetLockPurpose.DefinitionCounts => 1,
+            JetLockPurpose.CatalogRewrite or JetLockPurpose.DefinitionCounts or JetLockPurpose.RowPlacement => 1,
             _ => LockAttempts,
         };
         for (int attempt = 1; ; attempt++)
@@ -385,10 +389,14 @@ internal sealed class JetUserRegistration : IDisposable
                 return purpose switch
                 {
                     JetLockPurpose.LongValueRemove or JetLockPurpose.CatalogRewrite or JetLockPurpose.DefinitionCounts
-                        or JetLockPurpose.GiveBack => null,
+                        or JetLockPurpose.GiveBack or JetLockPurpose.RowPlacement => null,
                     _ when tableRead => throw new InvalidOperationException(
                         TableOpenedExclusivelyMessage(table ?? throw new ArgumentNullException(nameof(table)))),
-                    JetLockPurpose.Table => throw new InvalidOperationException(
+                    JetLockPurpose.TableUpdate => throw new InvalidOperationException(PageChannel.CannotWriteMessage(ReadOnlyWrite.Row)),
+                    JetLockPurpose.TableDelete => throw new InvalidOperationException(PageChannel.CannotWriteMessage(ReadOnlyWrite.RowDelete)),
+                    JetLockPurpose.TableInsert when region == JetLockRegion.TableWrite => throw new InvalidOperationException(
+                        TableOpenedExclusivelyMessage(table ?? throw new ArgumentNullException(nameof(table)))),
+                    JetLockPurpose.Table or JetLockPurpose.TableInsert => throw new InvalidOperationException(
                         TableInUseMessage(table ?? throw new ArgumentNullException(nameof(table)))),
                     JetLockPurpose.LongValueRead or JetLockPurpose.ReferencedKey => throw new InvalidOperationException(CouldNotReadMessage),
                     JetLockPurpose.LongValueReplace => throw new InvalidOperationException(CouldNotSaveMessage),
@@ -615,6 +623,18 @@ internal enum JetLockPurpose
     /// is the read byte of a table opened for writing (an <c>INSERT</c>'s target), after one round of retries.</summary>
     Table,
 
+    /// <summary>The deny-write lock (region 6) and the table-write byte (region 5) of an <c>INSERT</c>'s target: refused
+    /// after one round of retries with 3211 for region 6 and 3008 for region 5, naming the table (measured).</summary>
+    TableInsert,
+
+    /// <summary>The deny-write lock and the table-write byte of an <c>UPDATE</c>'s target: refused after one round of
+    /// retries with 3073, <i>"Operation must use an updateable query."</i> (measured).</summary>
+    TableUpdate,
+
+    /// <summary>The deny-write lock and the table-write byte of a <c>DELETE</c>'s target: refused after one round of
+    /// retries with 3086, <i>"Could not delete from specified tables."</i> (measured).</summary>
+    TableDelete,
+
     /// <summary>The read byte of a table opened for reading — a query's, an <c>UPDATE</c>'s or a <c>DELETE</c>'s tables,
     /// which ACE opens twice: region 4, shared; refused with 3008 naming the table after two rounds of retries.</summary>
     TableRead,
@@ -650,4 +670,9 @@ internal enum JetLockPurpose
     /// close: region 2, exclusive; refused once the retries are spent, nothing is raised — the caller holds the pages,
     /// or leaves them, as ACE does (measured).</summary>
     GiveBack,
+
+    /// <summary>A data page with room that a row is to go on — an <c>INSERT</c>'s, or one an <c>UPDATE</c> moves out of
+    /// its page: region 2, exclusive; tried once, and refused, the page is passed over and nothing is raised, as ACE puts
+    /// the row on another page at once (measured).</summary>
+    RowPlacement,
 }

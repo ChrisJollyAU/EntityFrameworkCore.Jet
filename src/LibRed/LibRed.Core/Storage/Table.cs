@@ -339,10 +339,12 @@ public sealed class Table
     /// <summary>The table's write locks (<see cref="PageChannel.LockTable"/>), taken by each write, and by a statement
     /// for its target before it reads a row: ACE opens the table an <c>UPDATE</c> or <c>DELETE</c> names for writing
     /// whether or not a row is then written — after one matching no row, the transaction has the table in use
-    /// (measured).</summary>
-    internal void LockForWrite()
+    /// (measured). <paramref name="use"/> is the statement's — <see cref="TableUse.Update"/> or
+    /// <see cref="TableUse.Delete"/> for its target, whose refused lock ACE reports by the statement — or
+    /// <see cref="TableUse.Write"/>.</summary>
+    internal void LockForWrite(TableUse use = TableUse.Write)
     {
-        if (_locked) Channel.LockTable(Definition.DefinitionPage, Name, TableUse.Write);
+        if (_locked) Channel.LockTable(Definition.DefinitionPage, Name, use);
     }
 
     /// <summary>Removes a deleted row's entry from one index.</summary>
