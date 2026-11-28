@@ -588,6 +588,101 @@ public class JetUserRegistrationTests
         Assert.False(File.Exists(lockPath));
     }
 
+    // ACE 16 with the lock file there and read-only (measured: an empty .laccdb with the read-only attribute): the open
+    // goes ahead and the database is read-only for every user — a design change refused with 3370, data writes with
+    // 3073 — a second user opens and reads it too, no user byte is held, the database file is shared for reading only
+    // (another handle's read/write open refused, a read-only one not), and the lock file is left as it was.
+    [Fact]
+    public void With_a_read_only_lock_file_a_shared_open_is_read_only_and_registers_nothing()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-register-");
+        string lockPath = JetLockFile.PathFor(copy.Path)!;
+        File.WriteAllBytes(lockPath, []);
+        File.SetAttributes(lockPath, FileAttributes.ReadOnly);
+        try
+        {
+            byte[] before = File.ReadAllBytes(copy.Path);
+            using (JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false))
+            using (JetDatabase second = JetDatabase.Open(copy.Path, readOnly: false))
+            {
+                foreach (JetDatabase user in (JetDatabase[])[database, second])
+                {
+                    Assert.True(user.Channel.IsReadOnly);
+                    Assert.Null(user.Channel.UserNumber);
+                    var refused = Assert.Throws<InvalidOperationException>(() => user.CreateTable("T10",
+                        [new Catalog.ColumnSpec("Id", Catalog.JetDataType.Int32, 4, IsFixedLength: true)]));
+                    Assert.Equal("Cannot modify the design of table 'T10'. It is in a read-only database.", refused.Message);
+                    Assert.NotEmpty(user.OpenTable("Customers").Rows());
+                }
+
+                // Shared for reading only, as ACE holds it: a read/write handle is refused, a read-only one is not.
+                var refusedWrite = Assert.Throws<IOException>(() =>
+                    new FileStream(copy.Path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite).Dispose());
+                Assert.Equal(unchecked((int)0x80070020), refusedWrite.HResult);
+                new FileStream(copy.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite).Dispose();
+            }
+
+            Assert.Equal(before, File.ReadAllBytes(copy.Path));
+            Assert.Equal(0, new FileInfo(lockPath).Length);
+            Assert.True(File.GetAttributes(lockPath).HasFlag(FileAttributes.ReadOnly));
+        }
+        finally
+        {
+            File.SetAttributes(lockPath, FileAttributes.Normal);
+            File.Delete(lockPath);
+        }
+    }
+
+    // ACE 16 with the lock file held open by another process sharing nothing (measured): the first open goes ahead as an
+    // exclusive one — the database file held with no sharing, its writes counted in slot 0 — and the lock file is left as
+    // it was; another open is refused (ACE: 3045, "Could not use '<path>'; file already in use.").
+    [Fact]
+    public void With_the_lock_file_held_by_another_process_a_shared_open_is_exclusive()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-register-");
+        string lockPath = JetLockFile.PathFor(copy.Path)!;
+        byte[] slots = CommitSlots(copy.Path);
+        using (new FileStream(lockPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+        {
+            using (JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false))
+            {
+                Assert.True(database.Channel.IsExclusive);
+                Assert.False(database.Channel.IsReadOnly);
+                Assert.Null(database.Channel.UserNumber);
+                database.CreateTable("T10", [new Catalog.ColumnSpec("Id", Catalog.JetDataType.Int32, 4, IsFixedLength: true)]);
+                Assert.Throws<IOException>(() => JetDatabase.Open(copy.Path));
+                Assert.Throws<IOException>(() => new FileStream(copy.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite).Dispose());
+            }
+
+            // Slot 0 moved, and no user's slot.
+            byte[] after = CommitSlots(copy.Path);
+            Assert.NotEqual(slots[..2], after[..2]);
+            Assert.Equal(slots[2..], after[2..]);
+
+            // Another process already has the database open: the exclusive open cannot be had, and the open fails.
+            using (new FileStream(copy.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                Assert.Throws<IOException>(() => JetDatabase.Open(copy.Path, readOnly: false));
+        }
+
+        Assert.Equal(0, new FileInfo(lockPath).Length);
+        File.Delete(lockPath);
+        using JetDatabase reopened = JetDatabase.Open(copy.Path);
+        Assert.NotNull(reopened.Catalog.FindTable("T10"));
+    }
+
+    // The page-0 commit-slot table as the file holds it: slot 0, the exclusive holder's, first.
+    private static byte[] CommitSlots(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        Formats.JetFormatBase format = Formats.JetFormatBase.Detect(stream);
+        byte[] slots = new byte[512];
+        stream.Seek(format.CommitByteTableOffset, SeekOrigin.Begin);
+        stream.ReadExactly(slots);
+        return slots;
+    }
+
     [Fact]
     public void Off_Windows_a_shared_open_registers_nothing()
     {

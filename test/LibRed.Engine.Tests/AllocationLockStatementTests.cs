@@ -709,6 +709,110 @@ public class AllocationLockStatementTests
         LibRed.Core.Tests.TestDatabases.AssertPageOwnership(reopened);
     }
 
+    // Page 1 held by another user past the retries, as ACE 16 met it (measured: a session's INSERTs that fit the table's
+    // data page went ahead and wrote no map; then an INSERT … SELECT of 100 rows of about 250 bytes, needing a new run of
+    // pages once the data page was full): 3218 after one round of retries, about 2.2 s; the AutoNumbers drawn and the rows
+    // counted before the refusal kept — the counter on by one more than the row count, the refused row having drawn its
+    // number — the rows themselves gone, the slot two higher, page 1 untouched.
+    [Fact]
+    public void An_INSERT_SELECT_refused_page_1_fails_after_one_round_and_keeps_its_counters()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        int tdef;
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE U (Id AUTOINCREMENT PRIMARY KEY, Kv LONG, Pd TEXT(255))");
+            setup.ExecuteNonQuery("INSERT INTO U (Kv, Pd) VALUES (1, 'one')");
+            setup.ExecuteNonQuery("CREATE TABLE S (Id LONG, Txt TEXT(50))");
+            for (int i = 1; i <= 100; i++) setup.ExecuteNonQuery($"INSERT INTO S (Id, Txt) VALUES ({i}, 'row {i}')");
+            tdef = earlier.Catalog.FindTable("U")!.DefinitionPage;
+        }
+
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        JetFormatBase format = FormatOf(copy.Path);
+        int holder = MapHolder(copy.Path, format);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, holder);
+        byte[] page1 = ReadRaw(copy.Path, holder, format);
+        Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO U (Kv, Pd) VALUES (2, 'two')"));
+        Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO U (Kv, Pd) VALUES (3, 'three')"));
+        Assert.Equal(page1, ReadRaw(copy.Path, holder, format));
+        (int counter, int rows, int slot) = (LastAutoNumber(copy.Path, tdef), RowCount(copy.Path, tdef), Slot(copy.Path, LibRedUser));
+
+        var wait = Stopwatch.StartNew();
+        var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(
+            "INSERT INTO U (Kv, Pd) SELECT Id + 1000, @pad & Txt FROM S", new Dictionary<string, object?> { ["@pad"] = new string('x', 200) }));
+        wait.Stop();
+        Assert.Equal(CurrentlyLocked, refused.Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 4000);
+
+        int drawn = LastAutoNumber(copy.Path, tdef) - counter;
+        Assert.True(drawn > 1, $"The INSERT … SELECT drew {drawn} AutoNumbers before it was refused.");
+        Assert.Equal(rows + drawn - 1, RowCount(copy.Path, tdef));
+        Assert.Equal(slot + 2, Slot(copy.Path, LibRedUser));
+        Assert.Equal(page1, ReadRaw(copy.Path, holder, format));
+        Assert.Equal(3, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM U").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture));
+        LibRed.Core.Tests.TestDatabases.AssertPageOwnership(database);
+
+        ReleaseExclusive(other, holder);
+        AssertNothingLocked(other, copy.Path);
+        database.Dispose();
+        using JetDatabase reopened = JetDatabase.Open(copy.Path, readOnly: false);
+        LibRed.Core.Tests.TestDatabases.AssertPageOwnership(reopened);
+    }
+
+    // An UPDATE replacing a chained memo with a new chain, page 1 held by another user past the retries, as ACE 16 met it
+    // (measured: UPDATE LockT SET Notes = Left(Notes, 2500) & 'zz' WHERE Id = 7, the session's first statement): 3218
+    // after one round of retries, about 2.2 s, nothing written — no page, no slot; once page 1 is let go the same UPDATE
+    // goes ahead.
+    [Fact]
+    public void An_UPDATE_replacing_a_chained_memo_refused_page_1_fails_after_one_round_writing_nothing()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE LockT (Id LONG PRIMARY KEY, Notes MEMO)");
+            for (int i = 1; i <= 8; i++)
+                setup.ExecuteNonQuery($"INSERT INTO LockT (Id, Notes) VALUES ({i}, @n)",
+                    new Dictionary<string, object?> { ["@n"] = new string((char)('a' + i), 3000) });
+        }
+
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        JetFormatBase format = FormatOf(copy.Path);
+        int holder = MapHolder(copy.Path, format);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, holder);
+        byte[] file = ReadFile(copy.Path);
+
+        const string update = "UPDATE LockT SET Notes = Left(Notes, 2500) & 'zz' WHERE Id = 7";
+        var wait = Stopwatch.StartNew();
+        var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(update));
+        wait.Stop();
+        Assert.Equal(CurrentlyLocked, refused.Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 4000);
+        Assert.Equal(file, ReadFile(copy.Path));
+
+        ReleaseExclusive(other, holder);
+        Assert.Equal(1, engine.ExecuteNonQuery(update));
+        Assert.Equal(new string('h', 2500) + "zz", engine.ExecuteQuery("SELECT Notes FROM LockT WHERE Id = 7").Rows.Single()[0]);
+        AssertNothingLocked(other, copy.Path);
+        LibRed.Core.Tests.TestDatabases.AssertPageOwnership(database);
+    }
+
+    private static byte[] ReadFile(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        byte[] bytes = new byte[stream.Length];
+        stream.ReadExactly(bytes);
+        return bytes;
+    }
+
     private const int LibRedUser = 1;
 
     // Long enough to need more pages than one run of 32 holds, so the INSERT reserves a new run inside the transaction.

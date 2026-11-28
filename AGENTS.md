@@ -379,7 +379,10 @@ parser: the lexer/parser are pre-generated and committed under `LibRed.Sql/Gramm
 >   its publish gate are still the process's. `ILockManager` / `MonitorLockManager` are only the in-process seam.
 > - **What takes no part:** an exclusive open (no lock file, no range locks — the OS share mode does it, as
 >   ACE's does); every non-Windows platform; and a channel whose lock file could not be opened. There LibRed is
->   still a **single-writer** engine, and two processes writing one file corrupt it.
+>   still a **single-writer** engine, and two processes writing one file corrupt it. Two of those lock files are
+>   met as ACE meets them (measured): a read-only `.laccdb` makes a writable shared open read-only, and one another
+>   process holds open sharing nothing makes it exclusive; for any other reason the channel stays unregistered and
+>   writable.
 > - **Inside one process, connections are users of their own:** on a shared open on Windows a page or table one
 >   connection holds in a transaction refuses another connection's *statement* — ACE's retries, then 3218, 3211 or
 >   3008 — exactly as between two ACE connections in one process (measured), and no longer its COMMIT. A

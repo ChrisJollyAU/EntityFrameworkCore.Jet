@@ -102,7 +102,7 @@ public sealed class PageChannel : IDisposable
     private readonly HashSet<object> _dependencyKeys = [];
 
     private PageChannel(FileStream stream, JetFormatBase format, bool readOnly, bool exclusive, string path,
-        IPageCodec? codec, ILockManager? locks)
+        IPageCodec? codec, ILockManager? locks, JetUserRegistration? user)
     {
         _stream = stream;
         _readOnly = readOnly;
@@ -111,11 +111,7 @@ public sealed class PageChannel : IDisposable
         _path = path;
         _codec = codec;
         _identity = FileIdentity.Key(path);
-        // A shared open, read-only included, registers this channel as a Jet user of the file, as each ACE connection
-        // is one — two connections in one process included (measured, locking.md §3). An exclusive one takes no lock
-        // file, as ACE. First, before anything is acquired: another user barring new connections refuses the open
-        // here (IOException), and Open disposes the stream.
-        _user = exclusive ? null : JetUserRegistration.Connect(path);
+        _user = user;   // registered by Open, before the file was opened
         // A test may inject its own manager; otherwise share the per-path one (refcounted, released on Dispose).
         _ownsLocks = locks is null;
         _locks = locks ?? MonitorLockManager.AcquireKey(_identity);
@@ -283,11 +279,37 @@ public sealed class PageChannel : IDisposable
         // is exactly what the caller of one asks for. Coexisting handles stay coherent by sharing a single
         // per-file write-through buffer pool (PageCache) rather than each caching independently — one pool
         // means one connection's writes are seen by the others, as the old straight-to-disk reads guaranteed.
-        var stream = new FileStream(
-            path,
-            FileMode.Open,
-            readOnly ? FileAccess.Read : FileAccess.ReadWrite,
-            exclusive ? FileShare.None : FileShare.ReadWrite);
+        //
+        // A shared open, read-only included, registers the channel as a Jet user of the file first, as each ACE
+        // connection is one — two connections in one process included (measured, locking.md §3); an exclusive one
+        // takes no lock file, as ACE. Another user barring new connections refuses the open here (IOException). And a
+        // writable open whose lock file cannot be had in one of the ways ACE is measured meeting opens the file as ACE
+        // then does (locking.md §1): read-only, the lock file being read-only; exclusively, the lock file being held
+        // open by another process — the open failing as an exclusive one does when another process has the file open.
+        LockFileUnavailable unavailable = LockFileUnavailable.None;
+        JetUserRegistration? user = exclusive ? null : JetUserRegistration.Connect(path, out unavailable);
+        if (!readOnly)
+        {
+            readOnly = unavailable == LockFileUnavailable.ReadOnly;
+            exclusive |= unavailable == LockFileUnavailable.InUse;
+        }
+        else unavailable = LockFileUnavailable.None;   // an open asked to be read-only goes on as it is (not measured)
+
+        FileStream stream;
+        try
+        {
+            stream = new FileStream(
+                path,
+                FileMode.Open,
+                readOnly ? FileAccess.Read : FileAccess.ReadWrite,
+                // The read-only lock file's open shares the file for reading only, as ACE's (measured).
+                exclusive ? FileShare.None : unavailable == LockFileUnavailable.ReadOnly ? FileShare.Read : FileShare.ReadWrite);
+        }
+        catch
+        {
+            user?.Dispose();
+            throw;
+        }
 
         try
         {
@@ -321,11 +343,12 @@ public sealed class PageChannel : IDisposable
             if (databaseKey != 0 && codec is null)
                 throw new NotSupportedException("The database is encrypted with an unsupported scheme.");
 
-            return new PageChannel(stream, format, readOnly, exclusive, path, codec, locks);
+            return new PageChannel(stream, format, readOnly, exclusive, path, codec, locks, user);
         }
         catch
         {
             stream.Dispose();
+            user?.Dispose();
             throw;
         }
     }

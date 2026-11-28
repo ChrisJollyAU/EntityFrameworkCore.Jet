@@ -2033,10 +2033,12 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // ACE's session rewrites MSysObjects' definition page for an ADD COLUMN that stores a property, for any ADD
         // COLUMN in a file of format version 3 (ACE 14) or later, and in an ACE 12 file for one to a table that already
         // has a Memo column (measured: whatever column is added; an OLE column alone does not). A Jet 4 file's Memo
-        // does not. Where it is locked: LocksCatalogBeforeDefinition.
-        JetVersion version = format.Version;
-        bool memoTable = LocksCatalogBeforeDefinition(version, table);
-        if (!memoTable && (props.Count > 0 || version >= JetVersion.Version14_2010))
+        // does not. The version is the file's once this statement has raised it (measured: a BIGINT column added to a
+        // plain table of an ACE 12 file raises it to 5 and rewrites the page, last); whether the page goes before the
+        // definition page is asked of the file as the statement found it (a raise of a Memo table's file not measured).
+        // Where it is locked: LocksCatalogBeforeDefinition.
+        bool memoTable = LocksCatalogBeforeDefinition(format.Version, table);
+        if (!memoTable && (props.Count > 0 || _channel.Format.Version >= JetVersion.Version14_2010))
             _channel.RewriteCatalog(last: true);
         // A Memo or OLE column's map records first: ACE locks the table's usage-map page before the catalog row's page
         // and the definition page (measured: the first long-value column of a table, and a second Memo).

@@ -39,6 +39,10 @@ internal sealed class JetUserRegistration : IDisposable
     /// old chain's first page once the retries are spent (measured, locking.md §7).</summary>
     public const string CouldNotSaveMessage = "Could not save; currently locked by another user.";
 
+    // The HRESULT of Windows' ERROR_SHARING_VIOLATION: the lock file is held open by another process that does not share
+    // it for reading and writing.
+    private const int SharingViolation = unchecked((int)0x80070020);
+
     // ACE's retry of a refused lock: 21 attempts in all, about 108 ms apart (measured, locking.md §7); a long-value read
     // makes three such rounds back to back, 63 attempts (measured). The delay is the sleep between attempts; ACE's
     // measured spacing includes its own work between them.
@@ -82,20 +86,35 @@ internal sealed class JetUserRegistration : IDisposable
 
     /// <summary>Registers as a user of <paramref name="databasePath"/>, or returns null — and changes nothing a later
     /// open would trip over — where it cannot: off Windows, for an extension Jet/ACE does not lock, when the lock
-    /// file cannot be created or opened (a read-only directory, say), and when every user number is taken. What ACE
-    /// does in the last two cases is not measured; this continues unregistered rather than refusing the open.</summary>
+    /// file cannot be created or opened, and when every user number is taken. <paramref name="unavailable"/> says when
+    /// it is a lock file that cannot be opened for writing in one of the two ways ACE is measured meeting (locking.md
+    /// §1): there and read-only, where ACE opens the database read-only; held open by another process that shares
+    /// nothing, where ACE opens it exclusively. What ACE does for any other lock file it cannot open (a missing
+    /// directory, access denied on creating it) and when every user number is taken is not measured; there it is
+    /// <see cref="LockFileUnavailable.None"/>, and the open continues unregistered rather than being refused.</summary>
     /// <exception cref="IOException">Another user has barred new connections (connection control,
     /// <see cref="PassConnectionControl"/>): ACE's 3734 naming that user from its record, or 3733 when no connected
     /// user is found holding the bar. The open is refused, with this connection's bytes let go first.</exception>
-    public static JetUserRegistration? Connect(string databasePath)
+    public static JetUserRegistration? Connect(string databasePath, out LockFileUnavailable unavailable)
     {
+        unavailable = LockFileUnavailable.None;
         if (!OperatingSystem.IsWindows()) return null;
         string? lockFilePath = JetLockFile.PathFor(databasePath);
         if (lockFilePath is null) return null;
 
         JetLockFile lockFile;
         try { lockFile = JetLockFile.Open(lockFilePath, createIfMissing: true); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            unavailable = e switch
+            {
+                UnauthorizedAccessException when File.Exists(lockFilePath)
+                    && File.GetAttributes(lockFilePath).HasFlag(FileAttributes.ReadOnly) => LockFileUnavailable.ReadOnly,
+                IOException when e.HResult == SharingViolation => LockFileUnavailable.InUse,
+                _ => LockFileUnavailable.None,
+            };
+            return null;
+        }
 
         string refusal;
         try
@@ -567,6 +586,22 @@ internal sealed class JetUserRegistration : IDisposable
         if (User < JetLockLayout.MaxUserNumber)
             _lockFile.Unlock(JetLockLayout.UserByte(User + 1), JetLockLayout.MaxUserNumber - User);
     }
+}
+
+/// <summary>Why a shared open on Windows has no lock file to register in, when it is one of the ways ACE is measured
+/// meeting (<see cref="JetUserRegistration.Connect"/>; locking.md §1).</summary>
+internal enum LockFileUnavailable
+{
+    /// <summary>A lock file was had, or none is used, or it cannot be had for a reason ACE is not measured meeting: the
+    /// open goes on as it is, registered or not.</summary>
+    None,
+
+    /// <summary>The lock file is there and read-only: ACE opens the database read-only, for every user.</summary>
+    ReadOnly,
+
+    /// <summary>The lock file is held open by another process that shares nothing: ACE opens the database
+    /// exclusively.</summary>
+    InUse,
 }
 
 /// <summary>What a lock is taken for, which decides how long ACE retries it when refused and what the refusal ends in

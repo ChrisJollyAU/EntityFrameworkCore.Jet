@@ -20,7 +20,7 @@ public class TableLockTests
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
         using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-tablelock-");
-        using JetUserRegistration registration = JetUserRegistration.Connect(copy.Path)!;
+        using JetUserRegistration registration = JetUserRegistration.Connect(copy.Path, out _)!;
         using JetLockFile other = OtherUserOf(copy.Path);
         Assert.Equal(1, registration.User);
         long window = JetLockLayout.PageWindow(JetLockRegion.TableRead, Page);
@@ -54,7 +54,7 @@ public class TableLockTests
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
         using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-tablelock-");
-        using JetUserRegistration registration = JetUserRegistration.Connect(copy.Path)!;
+        using JetUserRegistration registration = JetUserRegistration.Connect(copy.Path, out _)!;
         using JetLockFile other = OtherUserOf(copy.Path);
         long window = JetLockLayout.PageWindow(JetLockRegion.TableRead, Page);
 
@@ -82,7 +82,7 @@ public class TableLockTests
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
         using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-tablelock-");
-        using JetUserRegistration registration = JetUserRegistration.Connect(copy.Path)!;
+        using JetUserRegistration registration = JetUserRegistration.Connect(copy.Path, out _)!;
         using JetLockFile other = OtherUserOf(copy.Path);
         long window = JetLockLayout.PageWindow(JetLockRegion.TableRead, Page);
 
@@ -104,7 +104,7 @@ public class TableLockTests
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
         using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-tablelock-");
-        using JetUserRegistration registration = JetUserRegistration.Connect(copy.Path)!;
+        using JetUserRegistration registration = JetUserRegistration.Connect(copy.Path, out _)!;
         using JetLockFile other = OtherUserOf(copy.Path);
         (long offset, long length) = JetLockLayout.ExclusiveRange(JetLockRegion.WriteRead, Page, registration.User);
 
@@ -121,7 +121,7 @@ public class TableLockTests
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
         using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-tablelock-");
-        using JetUserRegistration registration = JetUserRegistration.Connect(copy.Path)!;
+        using JetUserRegistration registration = JetUserRegistration.Connect(copy.Path, out _)!;
         using JetLockFile other = OtherUserOf(copy.Path);
         long shared = JetLockLayout.SharedByte(JetLockRegion.TableRead, Page, OtherUser);
         Assert.True(other.TryLock(shared, 1));

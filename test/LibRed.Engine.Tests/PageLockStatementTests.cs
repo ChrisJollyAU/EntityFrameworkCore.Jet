@@ -531,13 +531,16 @@ public class PageLockStatementTests
 
     // The format version decides it (measured, ACE 16): in a Jet 4 file (version byte 1) an ADD COLUMN rewrites the page for no
     // table, a Memo table's included; from version 3 (ACE 14) up it rewrites it for every table, a plain one and an OLE one too.
+    // It is the version the file has once the statement has raised it: an ADD COLUMN … BIGINT of a plain table in an ACE 12
+    // file raises the version byte to 5 and rewrites the page, last (measured: ALTER TABLE T12 ADD COLUMN B BIGINT).
     [Theory]
-    [InlineData((byte)0x01, ".mdb", false)]
-    [InlineData((byte)0x03, ".accdb", true)]
-    [InlineData((byte)0x05, ".accdb", true)]
-    [InlineData((byte)0x06, ".accdb", true)]
+    [InlineData((byte)0x01, ".mdb", "LONG", false)]
+    [InlineData((byte)0x02, ".accdb", "BIGINT", true)]
+    [InlineData((byte)0x03, ".accdb", "LONG", true)]
+    [InlineData((byte)0x05, ".accdb", "LONG", true)]
+    [InlineData((byte)0x06, ".accdb", "LONG", true)]
     public void Once_switched_on_the_file_format_version_decides_whether_an_ADD_COLUMN_rewrites_the_catalog_definition_page(
-        byte version, string extension, bool rewrites)
+        byte version, string extension, string type, bool rewrites)
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
         string path = TemporaryDatabase.CreatePath("libred-stmtlock-", extension);
@@ -550,12 +553,14 @@ public class PageLockStatementTests
         engine.ExecuteNonQuery("CREATE TABLE P (Id LONG)");
         int objects = CatalogDefinition(database, "MSysObjects");
 
-        foreach (string table in (string[])["M", "O", "P"])
+        // The plain table first: in the raising case its ADD COLUMN is the one that raises the file.
+        foreach (string table in (string[])["P", "O", "M"])
         {
             byte marked = MarkLastByte(path, objects);
-            engine.ExecuteNonQuery($"ALTER TABLE {table} ADD COLUMN Count LONG");
+            engine.ExecuteNonQuery($"ALTER TABLE {table} ADD COLUMN Count {type}");
             Assert.Equal(rewrites, marked != LastByte(path, objects));
         }
+        Assert.Equal(type == "BIGINT" ? (byte)0x05 : version, (byte)database.Format.Version);
     }
 
     // Once switched on, an UPDATE that only reads another table — in a subquery, or a foreign key's parent it checks — does

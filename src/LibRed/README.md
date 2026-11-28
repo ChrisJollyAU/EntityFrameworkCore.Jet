@@ -388,7 +388,10 @@ Format-level detail on each on-disk gap lives in `docs/format/`.
   query's **table locks are held by its result** until the reader is closed, as an open Access reader holds
   them, so Access cannot redesign or drop a table LibRed is still reading, and a table read through the Core API
   is locked while it is read (`docs/format/locking.md` §4, §5). After any user's `CREATE INDEX`, Access refuses reads of that table with 3159
-  for up to 5 s — Access's own behaviour between two Access users. Off Windows it registers nothing, watches no
+  for up to 5 s — Access's own behaviour between two Access users. On Windows a writable shared open whose
+  `.laccdb` is read-only opens the database read-only, and one whose `.laccdb` another process holds open sharing
+  nothing opens it exclusively, as Access does (measured); one whose lock file cannot be opened for any other
+  reason registers nothing, as off Windows. Off Windows it registers nothing, watches no
   slot and takes no lock: two processes there are unsafe, and the connections of one process are checked against
   each other only at `COMMIT`, the second to commit a page both wrote being refused with a write conflict. Safe: any number of readers with no writer; one
   writer plus readers when access is **serialized**; concurrent row `UPDATE`s, concurrent `INSERT`s, and a
@@ -396,7 +399,8 @@ Format-level detail on each on-disk gap lives in `docs/format/`.
   measured). Unmeasured against Access: concurrent `UPDATE`s that move a row, index page splits and DDL that
   allocates beside another user's writes, `DELETE`s that free pages, and the close-time release of held pages
   with another user connected (each follows the same page-1 rule). Unsafe: anything off Windows with a second
-  process. What the deferred-write overlay already rules out — a
+  process, and on Windows a writer registered as no user because its lock file could not be opened for a reason
+  other than those two. What the deferred-write overlay already rules out — a
   reader seeing another handle's uncommitted pages, a rollback discarding another channel's committed work,
   and a stale writer corrupting silently rather than failing its commit — is described in
   `docs/design/transactions.md`.
