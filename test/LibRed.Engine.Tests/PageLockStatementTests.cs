@@ -529,6 +529,35 @@ public class PageLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
+    // The format version decides it (measured, ACE 16): in a Jet 4 file (version byte 1) an ADD COLUMN rewrites the page for no
+    // table, a Memo table's included; from version 3 (ACE 14) up it rewrites it for every table, a plain one and an OLE one too.
+    [Theory]
+    [InlineData((byte)0x01, ".mdb", false)]
+    [InlineData((byte)0x03, ".accdb", true)]
+    [InlineData((byte)0x05, ".accdb", true)]
+    [InlineData((byte)0x06, ".accdb", true)]
+    public void Once_switched_on_the_file_format_version_decides_whether_an_ADD_COLUMN_rewrites_the_catalog_definition_page(
+        byte version, string extension, bool rewrites)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        string path = TemporaryDatabase.CreatePath("libred-stmtlock-", extension);
+        JetDatabase.Create(path, version);
+        using JetDatabase database = TemporaryDatabase.OpenTracked(path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE S (Id LONG)");
+        engine.ExecuteNonQuery("CREATE TABLE M (Id LONG, N MEMO)");
+        engine.ExecuteNonQuery("CREATE TABLE O (Id LONG, B LONGBINARY)");
+        engine.ExecuteNonQuery("CREATE TABLE P (Id LONG)");
+        int objects = CatalogDefinition(database, "MSysObjects");
+
+        foreach (string table in (string[])["M", "O", "P"])
+        {
+            byte marked = MarkLastByte(path, objects);
+            engine.ExecuteNonQuery($"ALTER TABLE {table} ADD COLUMN Count LONG");
+            Assert.Equal(rewrites, marked != LastByte(path, objects));
+        }
+    }
+
     // Once switched on, an UPDATE that only reads another table — in a subquery, or a foreign key's parent it checks — does
     // not rewrite MSysObjects' definition page; one through a join does, writing one of the tables or both (measured, ACE
     // 16: UPDATE … WHERE Id IN (SELECT Id FROM U15) and UPDATE C15 SET P = 2 left page 2 alone; UPDATE … INNER JOIN U15

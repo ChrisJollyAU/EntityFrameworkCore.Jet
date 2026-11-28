@@ -592,7 +592,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     /// another user has the table in use. A Jet user that has added or removed a row of a system table then rewrites
     /// MSysObjects' definition page (<see cref="PageChannel.RewriteCatalog"/>), as ACE's session does for every design
     /// change but most of <c>ADD COLUMN</c>s (measured): that passes <paramref name="rewritesCatalog"/> false and rewrites
-    /// it only when it stores a property or the table already has a Memo column (locking.md §4). Otherwise the page is
+    /// it only when it stores a property, the file is ACE 14 or later, or it is ACE 12 and the table already has a Memo
+    /// column (locking.md §4). Otherwise the page is
     /// locked as the statement ends, after the pages the change writes, where ACE's <c>CREATE INDEX</c> locks it
     /// (measured).</remarks>
     private TableDefinition DesignTable(string name, bool rewritesCatalog = true)
@@ -2028,10 +2029,14 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         props.AddRange(CalculatedProperties(spec));
 
         RaiseFormatFor([spec]);
-        // ACE's session rewrites MSysObjects' definition page for an ADD COLUMN that stores a property and for any
-        // ADD COLUMN to a table that already has a Memo column (measured: whatever column is added, an OLE column
-        // alone does not), locking it before the table's definition page is written (DesignTable).
-        if (props.Count > 0 || table.Columns.Any(c => c.Type == JetDataType.Memo)) _channel.RewriteCatalog();
+        // ACE's session rewrites MSysObjects' definition page for an ADD COLUMN that stores a property, for any ADD
+        // COLUMN in a file of format version 3 (ACE 14) or later, and in an ACE 12 file for one to a table that already
+        // has a Memo column (measured: whatever column is added; an OLE column alone does not). A Jet 4 file's Memo
+        // does not. It is locked before the table's definition page is written (DesignTable).
+        JetVersion version = format.Version;
+        if (props.Count > 0 || version >= JetVersion.Version14_2010
+            || (version >= JetVersion.Version12_2007 && table.Columns.Any(c => c.Type == JetDataType.Memo)))
+            _channel.RewriteCatalog();
         WriteTdef(table.DefinitionPage, parts);
 
         if (lvMaps is { } placed) WriteLongValueMaps(placed);
