@@ -1634,6 +1634,9 @@ public sealed class TableDefinition : Page
         // Write across the first page and continuation pages as needed (fresh ones, the old released) — handles a
         // definition that shrinks to one page, stays multi-page, or grows past a page (e.g. ADD COLUMN).
         WriteChain(channel, allocator, tdefPage, def, parts.Continuations, rewrite: true);
+        // Outside a transaction this write is its own commit: the old continuation pages go back to the free map now, as
+        // a statement's commit gives them back (PageAllocator.ReturnGroups).
+        if (!channel.InTransaction) allocator.ReturnHeldUntilCommit();
 
     }
 

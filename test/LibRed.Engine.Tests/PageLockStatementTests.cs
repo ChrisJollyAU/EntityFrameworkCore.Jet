@@ -591,13 +591,15 @@ public class PageLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
-    // The lock is held for the statement: a row-by-row DELETE waiting on its second row (a chained memo another user is
-    // reading) holds MSysObjects' definition page meanwhile, taken for its first row; before the session's CREATE TABLE it
-    // holds none.
+    // A row-by-row DELETE of several rows locks MSysObjects' definition page, and then the table's definition page for its
+    // counts, once, after every row's pages, as ACE's does (measured, ACE 16: DELETE FROM Bulk WHERE Id MOD 7 = 0 locked
+    // page 2 and then the table's TDEF page after the last row's data and index pages): waiting on its second row (a
+    // chained memo another user is reading) it holds neither. Its batch writes MSysObjects' definition page once the session
+    // has created a table, and not before.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void A_row_by_row_DELETE_holds_the_catalog_definition_page_for_the_statement_once_switched_on(bool created)
+    public void A_row_by_row_DELETE_of_several_rows_locks_the_catalog_and_table_definition_pages_after_its_rows(bool created)
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
         using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
@@ -609,6 +611,8 @@ public class PageLockStatementTests
         var engine = new QueryEngine(database);
         if (created) engine.ExecuteNonQuery("CREATE TABLE S (Id INTEGER)");
         int objects = CatalogDefinition(database, "MSysObjects");
+        int definition = CatalogDefinition(database, "M");
+        byte marked = MarkLastByte(copy.Path, objects);
         using JetLockFile other = OtherUserOf(copy.Path);
         long reading = JetLockLayout.SharedByte(JetLockRegion.WriteRead, first, OtherUser);
         Assert.True(other.TryLock(reading, 1));
@@ -617,10 +621,120 @@ public class PageLockStatementTests
         Thread delete = OnOwnThread(() => affected = engine.ExecuteNonQuery("DELETE FROM M WHERE Id > 0"));
         Thread.Sleep(600);
         Assert.True(delete.IsAlive);
-        Assert.Equal(!created, ExclusiveIsFree(other, objects));
+        Assert.True(ExclusiveIsFree(other, objects));
+        Assert.True(ExclusiveIsFree(other, definition));
         other.Unlock(reading, 1);
         delete.Join();
         Assert.Equal(2, affected);
+        Assert.Equal(created, marked != LastByte(copy.Path, objects));
+        Assert.Equal(0, database.ReadConsistent(() => database.OpenTable("M").RowCount));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // A cascading UPDATE and one through a join setting columns of both tables lock MSysObjects' definition page after both
+    // tables' data and index pages, as ACE's do (measured): waiting on the second table's data page, the statement holds
+    // no lock on it yet.
+    [Theory]
+    [InlineData("UPDATE CP SET Id = 9 WHERE Id = 1")]
+    [InlineData("UPDATE CP INNER JOIN CC ON CP.Id = CC.P SET CP.V = 5, CC.W = 6")]
+    public void A_statement_writing_two_tables_locks_the_catalog_definition_page_after_both_tables_rows(string update)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE CP (Id INTEGER CONSTRAINT pkCP PRIMARY KEY, V INTEGER)");
+        engine.ExecuteNonQuery("CREATE TABLE CC (Id INTEGER, P INTEGER, W INTEGER, "
+            + "CONSTRAINT fkCC FOREIGN KEY (P) REFERENCES CP (Id) ON UPDATE CASCADE)");
+        engine.ExecuteNonQuery("INSERT INTO CP (Id, V) VALUES (1, 0)");
+        engine.ExecuteNonQuery("INSERT INTO CC (Id, P, W) VALUES (1, 1, 0)");
+        int objects = CatalogDefinition(database, "MSysObjects");
+        int child = database.ReadConsistent(() =>
+            database.OpenTable("CC").Rows().WithIds().Select(r => r.Id.Page).Distinct().Single());
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, child);
+
+        int affected = -1;
+        Thread statement = OnOwnThread(() => affected = engine.ExecuteNonQuery(update));
+        Thread.Sleep(600);
+        Assert.True(statement.IsAlive);
+        Assert.True(ExclusiveIsFree(other, objects));
+        ReleaseExclusive(other, child);
+        statement.Join();
+        Assert.Equal(1, affected);
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // A design change locks its table's catalog row's page before the table's definition page, as ACE's do (measured); an
+    // ADD COLUMN or an ALTER COLUMN of a table with a Memo column in an ACE 12 file locks MSysObjects' definition page
+    // between the two, one storing a property to a table with none, and an ALTER COLUMN of one, only as the statement ends
+    // (measured, ACE 16: ALTER TABLE Audit ALTER COLUMN LoggedOn DOUBLE once Audit had a Memo, ALTER TABLE Audit ALTER
+    // COLUMN Detail MEMO before): waiting on the definition page, the statement holds the catalog row's page, and
+    // MSysObjects' definition page only in the first cases.
+    [Theory]
+    [InlineData("CREATE TABLE M (Id LONG, N MEMO)", "ALTER TABLE M ADD COLUMN Q LONG", true)]
+    [InlineData("CREATE TABLE M (Id LONG, N MEMO)", "ALTER TABLE M ALTER COLUMN Id DOUBLE", true)]
+    [InlineData("CREATE TABLE S (Id LONG)", "ALTER TABLE S ADD COLUMN N TEXT(5) NOT NULL", false)]
+    [InlineData("CREATE TABLE S (Id LONG)", "ALTER TABLE S ALTER COLUMN Id DOUBLE", false)]
+    public void A_column_change_locks_the_catalog_row_before_the_definition_page_and_the_catalog_definition_page_where_ACE_does(
+        string create, string alter, bool beforeDefinition)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery(create);
+        string name = create.Split(' ')[2];
+        int objects = CatalogDefinition(database, "MSysObjects");
+        int definition = CatalogDefinition(database, name);
+        int row = database.ReadConsistent(() =>
+        {
+            var catalog = database.OpenTable("MSysObjects");
+            int id = catalog.Definition.RequireColumn("Id").Index;
+            return catalog.Rows().WithIds()
+                .First(r => Convert.ToInt32(r.Values[id], System.Globalization.CultureInfo.InvariantCulture) == definition).Id.Page;
+        });
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, definition);
+
+        Thread statement = OnOwnThread(() => engine.ExecuteNonQuery(alter));
+        Thread.Sleep(600);
+        Assert.True(statement.IsAlive);
+        Assert.False(ExclusiveIsFree(other, row));
+        Assert.Equal(beforeDefinition, !ExclusiveIsFree(other, objects));
+        ReleaseExclusive(other, definition);
+        statement.Join();
+        Assert.NotNull(database.Catalog.FindTable(name)!.FindColumn(alter.Split(' ')[5]));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // An ADD COLUMN of a Memo or OLE column locks the table's usage-map page, where the column's two map records go, before
+    // the catalog row's page and the table's definition page, as ACE's does (measured, ACE 16: the first Memo of a table,
+    // its first OLE column, and a second Memo): waiting on the definition page, the statement holds the usage-map page.
+    [Theory]
+    [InlineData("CREATE TABLE P (Id LONG)", "ALTER TABLE P ADD COLUMN N MEMO")]
+    [InlineData("CREATE TABLE P (Id LONG)", "ALTER TABLE P ADD COLUMN B LONGBINARY")]
+    [InlineData("CREATE TABLE P (Id LONG, N MEMO)", "ALTER TABLE P ADD COLUMN N2 MEMO")]
+    public void An_ADD_COLUMN_of_a_long_value_column_locks_the_usage_map_page_before_the_definition_page(string create, string alter)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery(create);
+        int definition = CatalogDefinition(database, "P");
+        int map = database.ReadConsistent(() => PageBuffer.ReadRecordPointer(
+            database.Channel.ReadPage(definition).Span, database.Channel.Format.TdefOwnedPagesOffset).Page);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, definition);
+
+        Thread statement = OnOwnThread(() => engine.ExecuteNonQuery(alter));
+        Thread.Sleep(600);
+        Assert.True(statement.IsAlive);
+        Assert.False(ExclusiveIsFree(other, map));
+        ReleaseExclusive(other, definition);
+        statement.Join();
+        Assert.NotNull(database.Catalog.FindTable("P")!.FindColumn(alter.Split(' ')[5]));
         AssertNothingLocked(other, copy.Path);
     }
 

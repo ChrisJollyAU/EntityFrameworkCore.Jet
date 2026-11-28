@@ -375,12 +375,17 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
                 $"Data page {pageNumber} declares room for a {record.Length}-byte row, but its rows leave none.");
 
     /// <summary>
-    /// Deletes the row at <paramref name="id"/> and reclaims its space, then decrements the TDEF row count
-    /// (0x10). The caller removes the row's index entries first. A relocated row's hidden target is reclaimed
-    /// too, and its long values are freed as ACE frees a delete's (see <see cref="FreeLongValue"/>). A page
+    /// Deletes the row at <paramref name="id"/> and reclaims its space, then counts it on the definition page
+    /// (<see cref="CountRemoved"/>). The caller removes the row's index entries first. A relocated row's hidden target is
+    /// reclaimed too, and its long values are freed as ACE frees a delete's (see <see cref="FreeLongValue"/>). A page
     /// whose last live row this was is released outright (<see cref="WriteReclaimedPage"/>).
     /// </summary>
-    public void Delete(RowId id)
+    /// <param name="id">The row.</param>
+    /// <param name="atStatementEnd">The row is one of those a statement deletes from a table it opened: inside the
+    /// statement its counting is left to the statement's end, which counts all its rows of the table at once, as ACE's
+    /// DELETE counts them (<see cref="PageChannel.CountAtStatementEnd"/>). Outside a statement, and otherwise, the row is
+    /// counted now.</param>
+    public void Delete(RowId id, bool atStatementEnd = false)
     {
         JetFormatBase format = _channel.Format;
 
@@ -434,18 +439,29 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         }
         finally { ArrayPool<byte>.Shared.Return(page); }
 
-        // The counts last, locked, then read (see Insert). ACE's DELETE tries the definition page once, after the row's
-        // pages; another user holding it, the row goes all the same and the counts are left as the file has them — one
-        // row too many, and each index's total one too high, for good: a later statement counts on from the file's
-        // value, and no close puts it right (measured).
-        // MSysObjects' definition page before it, as ACE's INSERT and its UPDATE through a join lock it before the TDEF.
+        if (!atStatementEnd || !_channel.CountAtStatementEnd(_table.DefinitionPage, lastKeyLost, CountRemoved))
+            CountRemoved([lastKeyLost]);
+    }
+
+    /// <summary>Counts rows <see cref="Delete"/> removed on the table's definition page — <paramref name="rows"/>, for
+    /// each, the real indexes it was the last holder of a key in — in one write, after their pages.</summary>
+    private void CountRemoved(IReadOnlyList<HashSet<int>> rows)
+    {
+        if (rows.Count == 0) return;
+        JetFormatBase format = _channel.Format;
+
+        // The counts last, locked, then read (see Insert), and MSysObjects' definition page before them: ACE's DELETE
+        // locks both once, after every row's data and index pages, one row or many (measured). It tries the definition
+        // page once; another user holding it, the rows go all the same and the counts are left as the file has them —
+        // the row count too high by the rows deleted, and each index's total with it, for good: a later statement
+        // counts on from the file's value, and no close puts it right (measured).
         _channel.RowAddedOrRemoved(_table.IsSystem);
         byte[] tdef = ArrayPool<byte>.Shared.Rent(format.PageSize);
         try
         {
             if (!_channel.LockForUpdate(_table.DefinitionPage, purpose: JetLockPurpose.DefinitionCounts)) return;
             _channel.ReadPage(_table.DefinitionPage, tdef);
-            TableDefinition.WriteRowCount(tdef, format, TableDefinition.ReadRowCount(tdef, format) - 1);
+            TableDefinition.WriteRowCount(tdef, format, TableDefinition.ReadRowCount(tdef, format) - rows.Count);
 
             // ACE's index entry counts on delete, measured against a DAO delete of the same row
             // (ComplexDeleteByteParityProbeTest): the TOTAL count (+0) drops by one on every real index, and
@@ -463,14 +479,17 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             // key move holds it (CountKeyMoved). Measured by whole-file diff (WholeFileParityProbeTest, DELETE FROM
             // Customer): an index reading total 6 and unique 7 over twelve rows of distinct keys ends 0 and 0 in ACE;
             // the sixth delete takes the total to 0 and the unique count with it, and the six after it touch nothing.
-            // Its sibling at total 0 and unique 13 stayed 0 and 13.
-            foreach (IndexDef index in _table.Indexes.GroupBy(i => i.RealIndexOrdinal).Select(g => g.First()))
-            {
-                (int total, int unique) = TableDefinition.ReadIndexCounts(tdef, format, index.RealIndexOrdinal);
-                if (total == 0) continue;
-                TableDefinition.WriteIndexCounts(tdef, format, index.RealIndexOrdinal, total - 1,
-                    Math.Min(lastKeyLost.Contains(index.RealIndexOrdinal) ? unique - 1 : unique, total - 1));
-            }
+            // Its sibling at total 0 and unique 13 stayed 0 and 13. Rows are counted one after another, in the order
+            // they went.
+            IndexDef[] realIndexes = [.. _table.Indexes.GroupBy(i => i.RealIndexOrdinal).Select(g => g.First())];
+            foreach (HashSet<int> lastKeyLost in rows)
+                foreach (IndexDef index in realIndexes)
+                {
+                    (int total, int unique) = TableDefinition.ReadIndexCounts(tdef, format, index.RealIndexOrdinal);
+                    if (total == 0) continue;
+                    TableDefinition.WriteIndexCounts(tdef, format, index.RealIndexOrdinal, total - 1,
+                        Math.Min(lastKeyLost.Contains(index.RealIndexOrdinal) ? unique - 1 : unique, total - 1));
+                }
 
             WriteDefinitionCounters(tdef.AsSpan(0, format.PageSize));
         }
@@ -517,7 +536,10 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         byte[] tdef = ArrayPool<byte>.Shared.Rent(format.PageSize);
         try
         {
-            _channel.LockForUpdate(_table.DefinitionPage);   // its counters: locked, then read (see Insert)
+            // Its counters: locked, then read (see Insert) — tried once, after the pages it gives back, as ACE's emptying
+            // DELETE tries it; another user holding it, the rows go all the same and the counts are left as the file has
+            // them (measured), as a row-by-row delete's are.
+            if (!_channel.LockForUpdate(_table.DefinitionPage, purpose: JetLockPurpose.DefinitionCounts)) return;
             _channel.ReadPage(_table.DefinitionPage, tdef);
             TableDefinition.WriteRowCount(tdef, format, 0);
             foreach (IndexDef index in realIndexes)
@@ -530,11 +552,16 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
     /// <summary>Counts an UPDATE's key change in <paramref name="index"/>'s statistics as ACE does (verified): the
     /// total drops by one, as on a delete, and the unique count is then held to no more than the total. Whether the
     /// old key had another holder does not matter, and the new key advances nothing. A total already reading 0 is
-    /// left alone, as a delete leaves it. The definition page is tried once, as ACE's UPDATE tries it, and another user
-    /// holding it leaves the counts as the file has them, as a delete's are (see <see cref="Delete"/>).</summary>
+    /// left alone, as a delete leaves it — and then the definition page is not locked at all, as ACE's key-moving UPDATE
+    /// of such an index does not try it (measured). Otherwise it is tried once, as ACE's UPDATE tries it, and another
+    /// user holding it leaves the counts as the file has them, as a delete's are (see <see cref="Delete"/>); granted,
+    /// they go with the statement's batch, as ACE's do (measured).</summary>
     public void CountKeyMoved(IndexDef index)
     {
         JetFormatBase format = _channel.Format;
+        // A zero total is never raised again but by building the index, so the page as it stands answers that.
+        if (TableDefinition.ReadIndexCounts(_channel.ReadPageShared(_table.DefinitionPage).Span, format, index.RealIndexOrdinal).Total == 0)
+            return;
         byte[] tdef = ArrayPool<byte>.Shared.Rent(format.PageSize);
         try
         {

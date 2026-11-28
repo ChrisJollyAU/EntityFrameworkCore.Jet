@@ -309,7 +309,7 @@ user). Alone, a `DELETE` freeing a chain is granted the probe and refused page 1
 user connected. Its close, alone, tries page 1 in rounds of retries; given page 1, it sets the held pages in the free
 map. Beside another user, a close refused page 1 for one round of retries writes nothing: the pages it held are in
 **neither map**, and the last user's close does not find them — they stay unusable, in no map and out of the column's
-maps, until the file is compacted. How many rounds a close alone makes before it gives up is not measured.
+maps, until the file is compacted. A close alone refused page 1 for three rounds of retries gives up the same way.
 
 Measured for each route:
 
@@ -466,7 +466,7 @@ This is allocation policy, not an on-disk requirement; see `docs/design/page-all
 > map to the free map and clears the released map; beside another user it sets the held pages in the released map
 > and leaves the rest of it as it is; either way it first sizes the map as above, gives the reservation back to the
 > free map, and runs in one transaction. A close with nothing held, no reservation and an empty released map writes
-> nothing. Refused page 1 — three rounds of retries alone (a number chosen: ACE's limit is not measured), one beside
+> nothing. Refused page 1 — three rounds of retries alone, the third without the probe, as ACE's, one beside
 > another user — the close writes nothing of the maps and the pages it held, and its reservation's, are left in
 > neither map, as ACE leaves them. A connection that is no Jet user — exclusive, off Windows, no lock file — is alone by definition; two
 > connections of one process are two users and find each other through the probe.

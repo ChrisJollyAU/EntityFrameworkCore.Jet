@@ -595,7 +595,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     /// it only when it stores a property, the file is ACE 14 or later, or it is ACE 12 and the table already has a Memo
     /// column (locking.md §4). Otherwise the page is
     /// locked as the statement ends, after the pages the change writes, where ACE's <c>CREATE INDEX</c> locks it
-    /// (measured).</remarks>
+    /// (measured) — unless the change has locked it already, before the table's definition page
+    /// (<see cref="LocksCatalogBeforeDefinition"/>).</remarks>
     private TableDefinition DesignTable(string name, bool rewritesCatalog = true)
     {
         TableDefinition table = _catalog.FindTable(name) ?? throw new InvalidOperationException("Cannot find table or constraint.");
@@ -2032,14 +2033,16 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // ACE's session rewrites MSysObjects' definition page for an ADD COLUMN that stores a property, for any ADD
         // COLUMN in a file of format version 3 (ACE 14) or later, and in an ACE 12 file for one to a table that already
         // has a Memo column (measured: whatever column is added; an OLE column alone does not). A Jet 4 file's Memo
-        // does not. It is locked before the table's definition page is written (DesignTable).
+        // does not. Where it is locked: LocksCatalogBeforeDefinition.
         JetVersion version = format.Version;
-        if (props.Count > 0 || version >= JetVersion.Version14_2010
-            || (version >= JetVersion.Version12_2007 && table.Columns.Any(c => c.Type == JetDataType.Memo)))
-            _channel.RewriteCatalog();
-        WriteTdef(table.DefinitionPage, parts);
-
+        bool memoTable = LocksCatalogBeforeDefinition(version, table);
+        if (!memoTable && (props.Count > 0 || version >= JetVersion.Version14_2010))
+            _channel.RewriteCatalog(last: true);
+        // A Memo or OLE column's map records first: ACE locks the table's usage-map page before the catalog row's page
+        // and the definition page (measured: the first long-value column of a table, and a second Memo).
         if (lvMaps is { } placed) WriteLongValueMaps(placed);
+        WriteTdef(table.DefinitionPage, parts, rewriteCatalog: memoTable);
+
         if (props.Count > 0) SetColumnProperties(table.DefinitionPage, spec.Name, props);
 
         _catalog.Invalidate();
@@ -2059,7 +2062,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
 
     /// <summary>
     /// Gives a column that has become Memo/OLE its §3.3.2 usage-map entry in <paramref name="parts"/> and says where
-    /// its owned and free map records go — for <see cref="WriteLongValueMaps"/> to write once the TDEF is. ACE
+    /// its owned and free map records go — for <see cref="WriteLongValueMaps"/> to write, before the TDEF is. ACE
     /// appends the two maps to the table's existing usage-map page right after the maps already there (verified,
     /// for ADD COLUMN and for an ALTER COLUMN to Memo alike), and adds the column's long-value map entry before the
     /// list's terminator.
@@ -2088,8 +2091,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         return placement;
     }
 
-    /// <summary>Writes the two empty map records <see cref="PlaceLongValueMaps"/> placed. The TDEF already names
-    /// their rows, so appending them anywhere else is refused rather than left pointing at another map.</summary>
+    /// <summary>Writes the two empty map records <see cref="PlaceLongValueMaps"/> placed. The definition it placed them
+    /// in names their rows, so appending them anywhere else is refused rather than left pointing at another map.</summary>
     private void WriteLongValueMaps(LongValueMapPlacement placement)
     {
         JetFormatBase format = _channel.Format;
@@ -2592,6 +2595,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         if (ownTx) _channel.BeginTransaction();
         try
         {
+            // As ADD COLUMN asks it, of the file as the statement found it.
+            bool catalogBeforeDefinition = LocksCatalogBeforeDefinition(_channel.Format.Version, oldDef);
             RaiseFormatFor([newSpec]);
             JetFormatBase format = _channel.Format;
 
@@ -2633,7 +2638,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
                 TableDefinition.RemoveLongValueMapEntry(_channel.Format, parts, oldTargetId);
             }
 
-            WriteTdef(oldDef.DefinitionPage, parts);
+            // The statement-end lock DesignTable asked for then finds MSysObjects' definition page held already.
+            WriteTdef(oldDef.DefinitionPage, parts, rewriteCatalog: catalogBeforeDefinition);
             _catalog.Invalidate();
 
             if (oldMaps is not null)
@@ -3116,17 +3122,34 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     /// with no catalog row yet, which is every table mid-CREATE.</summary>
     private void TouchObject(int objectId)
     {
-        // Stamping MSysObjects from its own update path would recurse.
-        if (_catalog.FindTable("MSysObjects") is { } msys && msys.DefinitionPage == objectId) return;
+        // Stamping MSysObjects from its own update path would recurse. Its definition is read by page 0's pointer, not
+        // by name: the name's lookup goes through an index the bootstrap is still writing.
+        if (_catalog.MSysObjects.DefinitionPage == objectId) return;
         UpdateCatalogRows("MSysObjects", "Id", objectId, required: false, ("DateUpdate", DateTime.Now));
     }
 
-    private void WriteTdef(int tdefPage, TableDefinition.Parts parts)
+    /// <summary>Writes a table's definition, its catalog row's timestamp first (<see cref="TouchObject"/>): ACE's design
+    /// changes lock the catalog row's page before the table's definition page (measured: <c>ADD</c>, <c>ALTER</c> and
+    /// <c>DROP COLUMN</c>, <c>CREATE</c> and <c>DROP INDEX</c>). <paramref name="rewriteCatalog"/> locks MSysObjects'
+    /// definition page between the two (<see cref="PageChannel.RewriteCatalog"/>), where ACE's <c>ADD COLUMN</c> and
+    /// <c>ALTER COLUMN</c> lock it (<see cref="LocksCatalogBeforeDefinition"/>).</summary>
+    private void WriteTdef(int tdefPage, TableDefinition.Parts parts, bool rewriteCatalog = false)
     {
-        TableDefinition.WriteParts(_channel, _allocator, tdefPage, parts);
         // Every definition edit also advances its catalog timestamp.
         TouchObject(tdefPage);
+        if (rewriteCatalog) _channel.RewriteCatalog();
+        TableDefinition.WriteParts(_channel, _allocator, tdefPage, parts);
     }
+
+    /// <summary>Whether a column change of <paramref name="table"/> — <c>ADD COLUMN</c>, <c>ALTER COLUMN</c> — locks
+    /// MSysObjects' definition page between the table's catalog row's page and its definition page
+    /// (<see cref="WriteTdef"/>) rather than as the statement ends: a table that has a Memo column, as the statement
+    /// finds it, in a file of format version <paramref name="version"/> 2 (ACE 12), as ACE's do (measured: an
+    /// <c>ADD COLUMN</c> to a table that has one; an <c>ALTER COLUMN</c> of a table that has one, and of one that gains
+    /// its first by it, which locks it last). An OLE column does not count, as it does not for whether an
+    /// <c>ADD COLUMN</c> rewrites the page at all (measured there).</summary>
+    private static bool LocksCatalogBeforeDefinition(JetVersion version, TableDefinition table) =>
+        version == JetVersion.Version12_2007 && table.Columns.Any(c => c.Type == JetDataType.Memo);
 
     /// <summary>The data-block ordinal of a table's own index over the FK's referenced columns (for a
     /// self-reference — normally the primary key).</summary>

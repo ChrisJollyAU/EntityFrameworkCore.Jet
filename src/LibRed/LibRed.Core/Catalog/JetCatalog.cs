@@ -353,8 +353,9 @@ public sealed class JetCatalog
     }
 
     /// <summary>MSysObjects' own definition, read from the TDEF page page 0's catalog root names — what every
-    /// catalog lookup reads it by.</summary>
-    private TableDefinition MSysObjects
+    /// catalog lookup reads it by. Needs no index of its own: the bootstrap reads it before its first index is
+    /// written.</summary>
+    internal TableDefinition MSysObjects
     {
         get
         {

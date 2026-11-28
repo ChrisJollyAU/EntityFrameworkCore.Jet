@@ -131,7 +131,7 @@ internal sealed class PageAllocator
     internal PageAllocator(PageChannel channel) => _channel = channel;
 
     // How many rounds of retries a close alone on the file makes for page 1 before it gives up (ReturnReleasedPages):
-    // ACE's made three and was granted in the third (measured); how many it makes in all is not measured.
+    // three, as ACE's (measured).
     private const int CloseRounds = 3;
 
     /// <summary>
@@ -394,6 +394,14 @@ internal sealed class PageAllocator
         _groups.Clear();
         _otherGroups.Clear();
         _dataGroups.Clear();
+        ReturnHeldUntilCommit();
+    }
+
+    /// <summary>Returns the pages held until commit (<see cref="Release"/>) to the free map: at statement commit, and as a
+    /// definition written outside a transaction is written (<see cref="TableDefinition.WriteParts"/>), that write being
+    /// its own commit.</summary>
+    internal void ReturnHeldUntilCommit()
+    {
         foreach (int page in _heldUntilCommit) Free(page);
         _heldUntilCommit.Clear();
     }
@@ -485,8 +493,8 @@ internal sealed class PageAllocator
     /// free map — or, with another user connected, into the released-pages map — only when
     /// <see cref="ReturnReleasedPages"/> runs at close. Inside a transaction it is released
     /// only if the transaction commits. With <paramref name="untilCommit"/> it is held only until the statement's
-    /// transaction commits, as ACE holds a rewritten definition's old continuation pages — or, outside one, until
-    /// close.
+    /// transaction commits, as ACE holds a rewritten definition's old continuation pages — or, outside one, until the
+    /// definition's write ends (<see cref="ReturnHeldUntilCommit"/>).
     /// </summary>
     public void Release(int page, bool untilCommit = false)
     {
@@ -530,14 +538,18 @@ internal sealed class PageAllocator
                 // Page 1 locked before it is read, as ACE locks it at close (locking.md §3): nothing used here was read
                 // before, so a lock taken after another user committed only means reading it afresh. Alone, ACE's probe
                 // of the other users' bytes is held across that lock and read (measured). Refused past the retries, ACE
-                // alone tries again, a round of retries at a time — three rounds at least (measured; how many in all is
-                // not, and LibRed makes three); with another user connected it makes one. Then it closes writing
-                // nothing: the pages it held are in neither map, unusable until a compact, as ACE leaves them (measured).
+                // alone tries again, a round of retries at a time — three rounds, the last without the probe, which it
+                // takes again once it has page 1 — and with another user connected one. Then it closes writing nothing:
+                // the pages it held are in neither map, unusable until a compact, as ACE leaves them (measured).
                 bool? claimedAlone = null;
                 for (int round = 0; round < CloseRounds && claimedAlone is null; round++)
                 {
                     bool claimed = false;
-                    if (_channel.WhileAlone(() => claimed = ClaimToGiveBack(refuseStale: false)))
+                    if (round == CloseRounds - 1)
+                    {
+                        if (ClaimToGiveBack(refuseStale: false)) claimedAlone = _channel.WhileAlone();
+                    }
+                    else if (_channel.WhileAlone(() => claimed = ClaimToGiveBack(refuseStale: false)))
                         claimedAlone = claimed ? true : null;
                     else
                     {

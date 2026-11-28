@@ -210,4 +210,40 @@ public class PageChannelTests
         }
         finally { TemporaryDatabase.Delete(path); }
     }
+
+    // The rows a statement deletes are counted as it ends, and each savepoint frame owns the counting of the rows deleted
+    // inside it: a rollback to an inner savepoint drops only its own rows' counting, and the release of one writes only its
+    // own — the rows deleted before either are still counted when the statement commits.
+    [Fact]
+    public void A_savepoint_inside_a_statement_owns_the_counting_of_the_rows_deleted_inside_it()
+    {
+        string path = TemporaryDatabase.CopyPath(TestDatabases.NorthwindAccdb, "libred-spcount-");
+        try
+        {
+            using JetDatabase db = JetDatabase.Open(path, readOnly: false);
+            int before = db.OpenTable("Shippers").RowCount;
+            Assert.True(before >= 3);
+            db.WriteExclusive(() =>
+            {
+                db.BeginTransaction();
+                Storage.Table shippers = db.OpenTable("Shippers");
+                Storage.RowId[] ids = [.. shippers.Rows().WithIds().Take(3).Select(r => r.Id)];
+                shippers.Delete(ids[0]);
+                Savepoint undone = db.CreateSavepoint();
+                shippers.Delete(ids[1]);
+                db.RollbackToSavepoint(undone);
+                db.ReleaseSavepoint(undone);
+                Savepoint kept = db.CreateSavepoint();
+                shippers.Delete(ids[2]);
+                db.ReleaseSavepoint(kept);
+                db.Commit();
+                return 0;
+            });
+
+            Storage.Table table = db.OpenTable("Shippers");
+            Assert.Equal(before - 2, table.Rows().Count());
+            Assert.Equal(before - 2, table.RowCount);
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
 }

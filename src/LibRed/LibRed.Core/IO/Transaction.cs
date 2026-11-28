@@ -31,6 +31,8 @@ public sealed class Transaction
         public int StartDependencyCount;
         // How many table and referenced-key locks the transaction held when this frame opened.
         public int StartTableLockCount;
+        // How many deleted rows' counting the transaction had left to the statement's end when this frame opened.
+        public int StartStatementCountCount;
         public PageAllocator.AllocationState? Allocation;
     }
 
@@ -61,7 +63,7 @@ public sealed class Transaction
     /// <summary>Opens a savepoint over the given current logical page count; returns a handle for
     /// <see cref="TakeForRollbackTo"/> / <see cref="Release"/>.</summary>
     internal Savepoint Save(int currentPageCount, int currentReleaseCount = 0, int currentDependencyCount = 0,
-        PageAllocator.AllocationState? allocation = null, int currentTableLockCount = 0)
+        PageAllocator.AllocationState? allocation = null, int currentTableLockCount = 0, int currentStatementCountCount = 0)
     {
         _frames.Add(new Frame
         {
@@ -69,9 +71,19 @@ public sealed class Transaction
             StartReleaseCount = currentReleaseCount,
             StartDependencyCount = currentDependencyCount,
             StartTableLockCount = currentTableLockCount,
+            StartStatementCountCount = currentStatementCountCount,
             Allocation = allocation,
         });
         return new Savepoint(_frames.Count - 1);
+    }
+
+    /// <summary>How many deleted rows' counting had been left to the statement's end when <paramref name="sp"/> was
+    /// created (<c>PageChannel.CountAtStatementEnd</c>): a rollback to it drops the later ones, and its release writes
+    /// them.</summary>
+    internal int StatementCountCountAt(Savepoint sp)
+    {
+        ValidateFrame(sp.Index);
+        return _frames[sp.Index].StartStatementCountCount;
     }
 
     /// <summary>How many table and referenced-key locks the transaction held when <paramref name="sp"/> was created —

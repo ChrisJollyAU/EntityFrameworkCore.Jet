@@ -300,7 +300,9 @@ public sealed class Table
             }
             foreach (IndexDef index in Definition.RealIndexes)
                 RemoveIndexEntry(index, values, id);
-            new RowInserter(Channel, Definition).Delete(id);
+            // A table opened for a statement has its rows counted as the statement ends; a complex column's flat table,
+            // opened here, counts each as it goes (RowInserter.Delete).
+            new RowInserter(Channel, Definition).Delete(id, atStatementEnd: _locked);
         });
     }
 

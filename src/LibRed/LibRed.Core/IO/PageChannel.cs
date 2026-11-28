@@ -87,6 +87,9 @@ public sealed class PageChannel : IDisposable
     // whether its COMMIT is to lock and write MSysObjects' — a statement inside an explicit transaction asked for it.
     private readonly HashSet<int> _rewrites = [];
     private bool _rewriteAtCommit;
+    // The rows the open statement deleted whose counting its end writes (CountAtStatementEnd), in the order they went:
+    // each row's table definition page, its counting, and what writes it. A savepoint frame owns those added inside it.
+    private readonly List<(int Page, HashSet<int> Row, Action<IReadOnlyList<HashSet<int>>> Count)> _countsAtStatementEnd = [];
 
     // What the open transaction's writes depend on being TRUE of OTHER rows — a foreign key's parent row
     // existing, say. Reading a row writes no page, so such a dependency is invisible to the page-conflict
@@ -373,6 +376,32 @@ public sealed class PageChannel : IDisposable
         RewriteCatalog();
     }
 
+    /// <summary>Leaves the counting of a row the open statement deleted — <paramref name="row"/>, the real indexes it was
+    /// the last holder of a key in — to the statement's end, where <paramref name="count"/> writes every such row of the
+    /// table on definition page <paramref name="definitionPage"/> in one write, in the order they went, the tables in
+    /// the order their first rows went: as the statement commits, or as its savepoint is released inside a transaction
+    /// (<see cref="WriteStatementCounts"/>). ACE's DELETE locks MSysObjects' definition page and the table's definition
+    /// page once, after every row's pages (measured: one row and many); its order across the tables a cascade reaches is
+    /// not measured. Each savepoint frame owns the rows left to it: a rollback to the savepoint drops them with the rows,
+    /// and its release writes them and no earlier frame's. Returns false, leaving the row to be counted now, outside a
+    /// statement's transaction.</summary>
+    internal bool CountAtStatementEnd(int definitionPage, HashSet<int> row, Action<IReadOnlyList<HashSet<int>>> count)
+    {
+        if (_active is null || _scopeDepth == 0) return false;
+        _countsAtStatementEnd.Add((definitionPage, row, count));
+        return true;
+    }
+
+    /// <summary>Writes the counting left to the statement's end (<see cref="CountAtStatementEnd"/>) from the
+    /// <paramref name="from"/>th row on — a table's rows in one write, the tables in the order their first rows went.</summary>
+    private void WriteStatementCounts(int from)
+    {
+        var counts = _countsAtStatementEnd.Skip(from).GroupBy(c => c.Page)
+            .Select(g => (Rows: (IReadOnlyList<HashSet<int>>)[.. g.Select(c => c.Row)], g.First().Count)).ToList();
+        _countsAtStatementEnd.RemoveRange(from, _countsAtStatementEnd.Count - from);
+        foreach ((IReadOnlyList<HashSet<int>> rows, Action<IReadOnlyList<HashSet<int>>> count) in counts) count(rows);
+    }
+
     /// <summary>Once this Jet user has added or removed a row of a system table (<see cref="RowAddedOrRemoved"/>): locks
     /// MSysObjects' definition page for the open statement and writes it with the statement's batch whether or not the
     /// statement changes it, as ACE's session does from then on for every statement that adds or removes a row, writes
@@ -383,7 +412,7 @@ public sealed class PageChannel : IDisposable
     /// transaction.</summary>
     /// <param name="last">Locked as the statement ends, after every other page it locks, rather than now — as ACE's
     /// design change locks it after the table's definition page (measured: <c>CREATE INDEX</c>, <c>ADD COLUMN … NOT
-    /// NULL</c>).</param>
+    /// NULL</c>), and its cascade and its join setting both tables after both tables' data and index pages.</param>
     internal void RewriteCatalog(bool last = false)
     {
         if (!_catalogWritten || _active is null) return;
@@ -848,13 +877,14 @@ public sealed class PageChannel : IDisposable
 
         // A statement writing two tables — an UPDATE cascading to another table, or one through a join setting columns of
         // both — rewrites the catalog's definition page as one adding a row does (RewriteCatalog): the tables its frame
-        // has taken write locks on. A table it only reads — a subquery's, a foreign key's parent — does not count, as
-        // ACE's UPDATE reading one rewrites nothing (measured); an UPDATE through a join writing one table asks for it
-        // itself (the SQL engine's UPDATE).
+        // has taken write locks on. Locked as the statement ends, after both tables' data and index pages, where ACE's
+        // cascade and its join setting both tables lock it (measured). A table it only reads — a subquery's, a foreign
+        // key's parent — does not count, as ACE's UPDATE reading one rewrites nothing (measured); an UPDATE through a
+        // join writing one table asks for it itself (the SQL engine's UPDATE).
         if (_catalogWritten && use == TableUse.Write && !callers && _active is { } transaction
             && _transactionLocks.Skip(transaction.TableLockCountAt(new Savepoint(transaction.Depth - 1)))
                 .Where(l => l.Region == JetLockRegion.TableWrite).Select(l => l.Page).Distinct().Count() >= 2)
-            RewriteCatalog();
+            RewriteCatalog(last: true);
 
         // A design change reads the definition page and lays it out afresh, which can move the counters on it (a dropped
         // index's entry goes from the real-index block): a page let go after an early publication is locked again
@@ -1431,6 +1461,7 @@ public sealed class PageChannel : IDisposable
     public void CommitTransaction(bool flush = true)
     {
         if (_active is null) return;
+        WriteStatementCounts(0);
         Allocator.ReturnGroups();
         ReclaimRetiredRecords();
         PublishTransaction();
@@ -1631,6 +1662,7 @@ public sealed class PageChannel : IDisposable
         _reclaimAtCommit.Clear();
         _rewrites.Clear();
         _rewriteAtCommit = false;
+        _countsAtStatementEnd.Clear();
         _overlay.Clear();
         _overlayParsed.Clear();
         _commitBaselines.Clear();
@@ -1705,7 +1737,8 @@ public sealed class PageChannel : IDisposable
     {
         if (_active is null)
             throw new InvalidOperationException("No transaction is in progress.");
-        return _active.Save(_txPageCount, _releasing.Count, _dependencies.Count, Allocator.State, _transactionLocks.Count);
+        return _active.Save(_txPageCount, _releasing.Count, _dependencies.Count, Allocator.State, _transactionLocks.Count,
+            _countsAtStatementEnd.Count);
     }
 
     /// <summary>Rolls the transaction back to <paramref name="savepoint"/>: undoes every write made since it was
@@ -1715,6 +1748,9 @@ public sealed class PageChannel : IDisposable
     {
         if (_active is null)
             throw new InvalidOperationException("No transaction is in progress.");
+        int statementCounts = _active.StatementCountCountAt(savepoint);
+        // The rows deleted since it are back.
+        _countsAtStatementEnd.RemoveRange(statementCounts, _countsAtStatementEnd.Count - statementCounts);
         int releaseCount = _active.ReleaseCountAt(savepoint);
         int dependencyCount = _active.DependencyCountAt(savepoint);
         Storage.PageAllocator.AllocationState? allocation = _active.AllocationAt(savepoint);
@@ -1756,6 +1792,7 @@ public sealed class PageChannel : IDisposable
     {
         if (_active is null)
             throw new InvalidOperationException("No transaction is in progress.");
+        WriteStatementCounts(_active.StatementCountCountAt(savepoint));   // into the frame it ends, as its other writes are
         _active.Release(savepoint);
     }
 

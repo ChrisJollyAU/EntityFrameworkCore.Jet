@@ -170,6 +170,38 @@ public class AllocationLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
+    // A DELETE with no WHERE that empties the table at once, with its definition page held (ACE 16, measured: DELETE FROM
+    // Other, two rows): one attempt at the page, refused, and the statement goes on at once — the rows gone, the row
+    // count left at 2 over no rows, after the hold too. A later statement does not make up what it could not write
+    // (measured: ACE's row count stayed one off through an UPDATE, a DELETE and an INSERT after a refused DELETE).
+    [Fact]
+    public void With_the_definition_page_held_an_emptying_DELETE_goes_ahead_at_once_and_leaves_the_counts()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE P (Id LONG, A TEXT(20))");
+        engine.ExecuteNonQuery("INSERT INTO P (Id, A) VALUES (1, 'one')");
+        engine.ExecuteNonQuery("INSERT INTO P (Id, A) VALUES (2, 'two')");
+        int tdef = database.Catalog.FindTable("P")!.DefinitionPage;
+        using JetLockFile other = OtherUserOf(copy.Path);
+        JetFormatBase format = FormatOf(copy.Path);
+
+        byte[] before = ReadRaw(copy.Path, tdef, format);
+        HoldExclusive(other, tdef);
+        var quick = Stopwatch.StartNew();
+        Assert.Equal(2, engine.ExecuteNonQuery("DELETE FROM P"));
+        Assert.InRange(quick.ElapsedMilliseconds, 0, 1500);
+        Assert.Equal(before, ReadRaw(copy.Path, tdef, format));
+        ReleaseExclusive(other, tdef);
+
+        Assert.Empty(engine.ExecuteQuery("SELECT Id FROM P").Rows.ToList());
+        Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO P (Id, A) VALUES (3, 'three')"));
+        Assert.Equal(3, RowCount(copy.Path, tdef));
+        AssertNothingLocked(other, copy.Path);
+    }
+
     // An INSERT inside a transaction, as ACE's (measured, locking.md §5): the table's definition page is written with the
     // AutoNumber drawn and nothing else — not the row count, not the index counts — one more on the slot, and let go,
     // before COMMIT; the row's data page stays held. LibRed writes it as the statement returns, where ACE writes it about
