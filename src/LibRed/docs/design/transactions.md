@@ -89,9 +89,28 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > attempts, 100 ms apart, then ACE's 3218 *"Could not update; currently locked."*), with the statement's publish
 > gate held throughout: in-process readers and writers of the file wait with it, up to about 2 s. A lock newly
 > taken after another user's slot has moved since the statement's scope looked throws `StaleReadException` with
-> the cache already dropped; `QueryEngine` rolls the statement back (its implicit transaction or savepoint frame,
-> keeping nothing a failure keeps) and runs it again, up to three runs. A caller writing through the Core API
-> cannot be re-run and sees the exception. And it takes **ACE's table locks**: `JetDatabase.OpenTable` — where
+> the cache already dropped, and the channel notes it as the statement's (`PageChannel.StaleRead`) — so it is
+> answered whether or not the exception reaches the scope: something in between may catch it and carry on, as the
+> SQL engine's trial of a subquery once for the whole statement does before it runs the subquery per row. From then
+> until the scope ends, the commit of the statement's implicit transaction, or the release of its savepoint frame,
+> is refused with the same exception until the frame has been rolled back and not written since, and the rollback
+> of such a frame keeps nothing only a failure keeps, whatever its caller says of it (`PageChannel.StaleReadIn`);
+> the statement's caller rolls it back, and the statement's
+> `JetDatabase.ReadConsistent`/`WriteExclusive` scope runs it again, up to three runs — whether the run ended in
+> that exception, in another, or in a result. A write made with no transaction open is refused the same way once
+> the stale read is noted, since it would go straight to the file. A scope opened inside one that has already asked
+> the database for something — consulted the catalog, taken a table's lock, opened a transaction or a savepoint
+> (`PageChannel.Asked`) — is part of that scope's statement and is not run again on its own: an `EXEC` has looked
+> its stored query up and read its arguments before the query runs, so the whole `EXEC` is run again. One opened
+> inside a scope that has asked for nothing yet — a caller's scope round several statements — is run again on its
+> own, inside the enclosing scope, which may then run the whole again. A scope in which a transaction has been
+> committed that wrote something is not run again — the commit cannot be undone, and a second run would do it twice
+> — and the exception stands; a commit that left every page as committed stops nothing. A write
+> into another file through `IN` externaldatabase is part of the statement that reaches it
+> (`PageChannel.StatementsFrom`): a stale read met there is that statement's, it is not run again on its own, and
+> the statement's run keeps nothing a failure keeps in any file it is writing — its own database's or the external
+> one's, wherever the stale lock was taken — since the whole statement is run again and counts its rows again. A caller writing through the Core API outside every scope cannot be
+> re-run and sees the exception, and neither is a scope Core opens for itself — a close's writes. And it takes **ACE's table locks**: `JetDatabase.OpenTable` — where
 > every table a statement reads or writes is opened, and the catalog's own reads are not — takes the region-4
 > shared byte, and `Table`'s write path the region-5 byte under a momentary region-6 lock; the schema editor's
 > table resolution (`DesignTable`, and `DropTable`, `RenameTable`, `Create`) takes region 4 exclusively.
@@ -100,8 +119,9 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > and not at a savepoint rollback, as ACE keeps a table a failed or rolled-back statement wrote in use until the
 > transaction ends (measured); a statement's read locks, a writing statement's source tables included, belong to
 > the statement, the outermost `ReadConsistent`/`WriteExclusive` scope, as does every lock outside a transaction.
-> An `UPDATE` and a `DELETE` take their target's write locks before reading a row (`Table.LockForWrite`), as ACE
-> holds a table whose `UPDATE` matched nothing. The channel's lock table
+> An `UPDATE` and a `DELETE` take their target's write locks before reading a row (`Table.BeginUpdate`,
+> `Table.BeginDelete`), as ACE holds a table whose `UPDATE` matched nothing; an `INSERT` opens its target for
+> writing (`JetDatabase.BeginInsert`). The channel's lock table
 > (`JetUserRegistration`) carries every lock by region and page with its shared and exclusive holder counts, and
 > takes a table's exclusive lock over the channel's own shared byte, as ACE's upgrade. The per-frame lock count
 > `Transaction` keeps says which of the transaction's locks earlier statements took: a design change of a table
@@ -109,8 +129,8 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > refused at once with 3211 (`PageChannel.InUseByThisConnection`), as ACE refuses it on shared and exclusive
 > opens alike — so every channel keeps these lists, registered or not, and only the OS locks are a registered
 > user's. A table lock newly taken after another user's slot moved throws
-> `StaleReadException` too, and `QueryEngine` re-runs every statement — reads included — in a new scope, bound
-> and planned afresh on the re-read catalog. A page lock newly taken after another user's commit is narrower:
+> `StaleReadException` too, and the statement's scope re-runs every statement — reads included — in a new scope,
+> bound and planned afresh on the re-read catalog. A page lock newly taken after another user's commit is narrower:
 > `PageCache.RefreshAtLock` sets the dropped images aside for the rest of the writing scope rather than discarding
 > them, and `LockForWrite` re-runs the statement only when the locked page, read again, differs from the image the
 > process held before (or that image is unknowable: an eviction since the scope began, a read-only scope) — ACE's

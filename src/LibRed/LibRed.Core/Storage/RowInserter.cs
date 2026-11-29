@@ -90,7 +90,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         // only there — the refused row has taken its page by then (measured), which the statement's rollback frees.
         if (updateIndexes)
         {
-            reference?.Invoke(values);
+            if (reference is not null) _channel.CheckReferences(reference, values);
             EnforceUniqueIndexes(values);
         }
 

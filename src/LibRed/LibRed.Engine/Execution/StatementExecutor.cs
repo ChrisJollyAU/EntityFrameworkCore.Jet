@@ -309,9 +309,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
                 && KeyEquals(values, ends.ParentColumns, target))
                 continue;
 
-            // The parent's key is found under ACE's lock on the index page holding it, held for the transaction: another
-            // user's DELETE of a parent row on that page is refused until it ends (locking.md §4).
-            if (partialNull || !ParentRowExists(ends, target, referencedKey: true))
+            if (partialNull || !ParentRowExists(ends, target))
             {
                 // ACE refuses the row at the relationship's index, the keys it gave the indexes ahead of it counted.
                 if (!update && table.Definition.Indexes.FirstOrDefault(i => i.Name.Equals(fk.Name, StringComparison.OrdinalIgnoreCase))
@@ -322,11 +320,9 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
                     + $"no matching row in '{fk.ReferencedTable}'.");
             }
 
-            // Where no lock holds the parent — a connection that is no Jet user — finding it now is not enough:
-            // reading it writes no page, so the commit's page-conflict check cannot see the dependency, and a
-            // concurrent transaction is free to delete that parent and commit — each having checked the other's
-            // precondition, leaving a child row referencing nothing. The condition is re-checked when this
-            // transaction commits, once per relationship and key however many rows relied on it.
+            // Inside a transaction, finding the parent now writes no page, so the commit's page-conflict check cannot
+            // see that this row depends on it. The condition is re-checked when this transaction commits, once per
+            // relationship and key however many rows relied on it.
             DependOnRelationship(fk, target,
                 $"Transaction conflict on foreign key '{fk.Name}': the row in '{fk.ReferencedTable}' that "
                 + $"'{childTable}' was checked against no longer exists.");
@@ -452,20 +448,16 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             Relationship, System.Collections.StructuralComparisons.StructuralEqualityComparer.GetHashCode(Key));
     }
 
-    /// <summary>Whether a parent row holds the key a child row references; with <paramref name="referencedKey"/>, for
-    /// the child row's own check, found under ACE's lock on the index page holding it (<see cref="RowsHoldingKey"/>).</summary>
-    private bool ParentRowExists(RelationshipEnds ends, object?[] key, bool referencedKey = false) =>
-        RowsHoldingKey(ends.Parent, ends.ParentColumns, key, referencedKey).Any();
+    /// <summary>Whether a parent row holds the key a child row references.</summary>
+    private bool ParentRowExists(RelationshipEnds ends, object?[] key) =>
+        RowsHoldingKey(ends.Parent, ends.ParentColumns, key).Any();
 
     /// <summary>The rows of <paramref name="table"/> whose <paramref name="columns"/> hold <paramref name="key"/>
     /// on <see cref="KeyEquals"/>'s terms, read in full: seeked through an index on those columns when the key
     /// can be sought (every value in its column's kind, as a query's <c>column = value</c> seek requires), else
     /// scanned. A relationship's parent side always has one — its referenced columns are a primary or unique
-    /// key — so the check every child INSERT makes, which scanned the whole parent table, is a seek.
-    /// <paramref name="referencedKey"/>: the key a child row references, whose index page is locked as ACE locks it
-    /// (<see cref="Table.RowsWithKey"/>).</summary>
-    private IEnumerable<(RowId Id, object?[] Values)> RowsHoldingKey(Table table, int[] columns, object?[] key,
-        bool referencedKey = false)
+    /// key — so the check every child INSERT makes, which scanned the whole parent table, is a seek.</summary>
+    private IEnumerable<(RowId Id, object?[] Values)> RowsHoldingKey(Table table, int[] columns, object?[] key)
     {
         bool Holds(object?[] values) => KeyEquals(values, columns, key);
 
@@ -482,7 +474,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             }
         }
 
-        return table.RowsWithKey(columns, seekKey, Holds, referencedKey);
+        return table.RowsWithKey(columns, seekKey, Holds);
     }
 
     /// <summary>The enforced relationships for which <paramref name="parentTable"/> is the referenced
@@ -705,7 +697,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
 
         // Child side: a changed FK column must still reference an existing parent (like an insert).
         if (ForeignKeysOf(table.Name).Any(f => EndsOf(f).ChildColumns.Any(changed.Contains)))
-            EnforceReferentialIntegrity(table.Name, table, values, update: true);
+            table.CheckReferences(values, row => EnforceReferentialIntegrity(table.Name, table, row, update: true));
 
         // A changed UNIQUE/PRIMARY key must not collide with another row (null keys are distinct — a
         // unique index permits multiple nulls, so they're skipped, matching the insert rule).
@@ -989,9 +981,9 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         bool Holds() => CurrentRelationship(identity) is not { } current || _database.ExistingRowsHaveParents(current);
 
         // ACE then holds both tables exclusively until the transaction ends, so nothing can delete a parent the
-        // check found (verified: another connection's DELETE is refused). LibRed's exclusive table locks keep another
-        // user out the same way, but the connections of one process are one user and share them, so the same check
-        // is made again when the transaction commits, for as long as the relationship survives.
+        // check found (verified: another connection's DELETE is refused). The check writes no page, so the commit's
+        // page-conflict check cannot see it: it is made again when the transaction commits, for as long as the
+        // relationship survives.
         _database.DependOn(
             Holds,
             $"Transaction conflict on foreign key '{added.Name}': a row in '{added.ReferencedTable}' that the "
@@ -1378,7 +1370,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
     private (int Affected, object? LastIdentity, bool Generates) AppendRows(
         string tableName, IReadOnlyList<string> targets, IEnumerable<object?[]> rows)
     {
-        Table table = _database.OpenTable(tableName, forWriting: true);   // as ACE opens an INSERT's target: once, for writing
+        Table table = _database.BeginInsert(tableName);
         var columns = table.Definition.Columns;
         RowDefaults defaults = DefaultsOf(table.Definition);
 
@@ -2131,9 +2123,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
 
         // Once the SET targets are resolved and before the joined rows are read: ACE refuses a read-only database
         // after a missing table or column and before the values it would write (verified).
-        _database.RefuseIfReadOnly(ReadOnlyWrite.Row);
-        // Each table it sets a column of is opened for writing before a row is read, as ACE opens it (Table.LockForWrite).
-        foreach (int ti in targets.Select(t => t.TableIndex).Distinct()) TargetTable(tables, ti).LockForWrite(TableUse.Update);
+        foreach (int ti in targets.Select(t => t.TableIndex).Distinct()) TargetTable(tables, ti).BeginUpdate(joins: tables.Count > 1);
         List<(RowId Id, object?[] Values)[]> joinRows = JoinRows(tables, kinds, ons, groupBases, statement.Where, columns);
         CompleteRows(joinRows, tables, targets.Select(t => t.TableIndex));
 
@@ -2188,11 +2178,6 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             InsertNewRow(table.Name, table, defaults, values, provided);
         }
 
-        // Through a join, once its rows are written, it rewrites the catalog's definition page in a session that has
-        // written a system table's rows — whether it writes one of the tables or both — as ACE's does, locking it after
-        // the rows' pages; an UPDATE reading another table in a subquery does not (measured, locking.md §4).
-        if (tables.Count > 1) _database.Channel.RewriteCatalog();
-
         int affected = joinRows.Count;
         if (_session is not null) _session.RowCount = affected;
         return affected;
@@ -2231,8 +2216,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         Table target = TargetTable(tables, ti);
         // Once the target is resolved and before the joined rows are read, as ACE refuses a read-only database after
         // a missing table (verified).
-        _database.RefuseIfReadOnly(ReadOnlyWrite.RowDelete);
-        target.LockForWrite(TableUse.Delete);   // opened for writing before a row is read, as ACE opens it
+        target.BeginDelete();
 
         // With no WHERE over one table, ACE empties the table in one go rather than row by row — unless an enforced
         // relationship names it as the parent, when it deletes row by row as below (measured, whole-file diff:

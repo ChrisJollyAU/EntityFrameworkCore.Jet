@@ -43,71 +43,19 @@ public sealed class QueryEngine
         // Parse outside the gate — it touches no pages, and holding a file-wide scope across it would
         // serialize parsing for no isolation benefit. The parsed shape then picks the scope.
         SqlStatement parsed = _parser.ParseStatement(sql);
-        return Scoped(CannotWrite(parsed), () => HeldWhileRead(ExecuteQueryCore(parsed, parameters)));
+        return Scoped(parsed, () => ExecuteQueryCore(parsed, parameters).HandedBack(_database));
     }
 
-    /// <summary><paramref name="result"/> with the table locks its statement took handed to its rows, which are read
-    /// lazily, after the statement returns: held until the enumeration reading them is disposed — an ADO reader's close
-    /// — whether or not every row has been read, as ACE's open reader holds the table's read byte until it is closed
-    /// (measured, <see cref="PageChannel.KeepStatementTableLocks"/>). Called last in the statement's scope.</summary>
-    private ResultSet HeldWhileRead(ResultSet result)
-    {
-        if (ReferenceEquals(result, ResultSet.Empty) || _database.Channel.KeepStatementTableLocks() is not { } held)
-            return result;
-        return new ResultSet(result.ColumnNames, new HeldRows(result.Rows, held), result.ColumnTypes, () => result.Columns);
-    }
-
-    /// <summary>A result's rows and the table locks they hold (<see cref="HeldWhileRead"/>): the first enumeration
-    /// begun keeps them until it is disposed; one after that reads as the Core API does, under locks of its own.</summary>
-    private sealed class HeldRows(IEnumerable<object?[]> rows, HeldTableLocks held) : IEnumerable<object?[]>
-    {
-        public IEnumerator<object?[]> GetEnumerator()
-        {
-            held.Start();
-            return new Enumerator(rows.GetEnumerator(), held);
-        }
-
-        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
-
-        private sealed class Enumerator(IEnumerator<object?[]> rows, HeldTableLocks held) : IEnumerator<object?[]>
-        {
-            public object?[] Current => rows.Current;
-            object System.Collections.IEnumerator.Current => rows.Current;
-            public bool MoveNext() => rows.MoveNext();
-            public void Reset() => rows.Reset();
-
-            public void Dispose()
-            {
-                try { rows.Dispose(); }
-                finally { held.Dispose(); }
-            }
-        }
-    }
-
-    /// <summary>Runs <paramref name="action"/> in the page scope its statement needs: shared (concurrent with other
-    /// readers) when it <paramref name="reads"/> only — a statement that cannot write (<see cref="CannotWrite"/>) —
-    /// exclusive otherwise so its pages publish as one unit. Anything not provably read-only takes the exclusive scope
-    /// — a shared scope that then writes is rejected, not silently upgraded.</summary>
-    /// <remarks>A statement that took a lock only after another user committed (<see cref="StaleReadException"/>) —
-    /// a page's write lock, or a table's lock — read or planned against what may be older than the file: a page the
-    /// other user changed, a table whose design it changed. A writing statement has been rolled back as though it had
-    /// never run (<see cref="RunAtomically"/>), and the statement is run again in a new scope, which looks at the other
-    /// users' slots, re-reads the catalog, and binds and plans afresh — as ACE in its place waits for the lock and goes
-    /// ahead on top of the other user's change. After <see cref="StaleReadAttempts"/> runs the exception stands, with
-    /// ACE's message for what could not be locked.</remarks>
-    private T Scoped<T>(bool reads, Func<T> action)
-    {
-        for (int attempt = 1; ; attempt++)
-        {
-            try { return reads ? _database.ReadConsistent(action) : _database.WriteExclusive(action); }
-            catch (StaleReadException) when (attempt < StaleReadAttempts) { }
-        }
-    }
-
-    /// <summary>Whether <paramref name="statement"/> is one that cannot write. A SELECT with INTO is a make-table
-    /// query: it looks like a read and writes a table, so it is not one.</summary>
-    private static bool CannotWrite(SqlStatement statement) =>
-        statement is SelectStatement { Into: null } or SetOperationStatement or SystemVariableSelectStatement or TransformStatement;
+    /// <summary>Runs <paramref name="action"/> in the page scope <paramref name="statement"/> needs: shared
+    /// (concurrent with other readers) for a statement that cannot write, exclusive otherwise so its pages
+    /// publish as one unit. Anything not provably read-only takes the exclusive scope — a shared scope that
+    /// then writes is rejected, not silently upgraded.</summary>
+    private T Scoped<T>(SqlStatement statement, Func<T> action) =>
+        // A SELECT with INTO is a make-table query: it looks like a read and writes a table, so it takes the
+        // exclusive scope with the other writers. The guard above caught this rather than letting it through.
+        statement is SelectStatement { Into: null } or SetOperationStatement or SystemVariableSelectStatement or TransformStatement
+            ? _database.ReadConsistent(action)
+            : _database.WriteExclusive(action);
 
     private ResultSet ExecuteQueryCore(SqlStatement parsed, IReadOnlyDictionary<string, object?>? parameters)
     {
@@ -143,7 +91,7 @@ public sealed class QueryEngine
         SqlStatement parsed = _parser.ParseStatement(sql);
         // The shared scope always: describing reads the catalog and writes nothing, whatever the statement
         // would have done had it run.
-        return Scoped(reads: true, () => DescribeCore(parsed, parameters));
+        return _database.ReadConsistent(() => DescribeCore(parsed, parameters));
     }
 
     private ResultSet DescribeCore(SqlStatement parsed, IReadOnlyDictionary<string, object?>? parameters)
@@ -160,7 +108,7 @@ public sealed class QueryEngine
 
         // Everything that writes — DML, DDL, a make-table SELECT, transaction control — returns no rows and
         // does not run.
-        if (!CannotWrite(parsed))
+        if (parsed is not (SelectStatement { Into: null } or SetOperationStatement or SystemVariableSelectStatement or TransformStatement))
             return ResultSet.Empty;
 
         BoundStatement bound = _binder.Bind(ViewExpander.Expand(parsed, _database, _parser));
@@ -186,14 +134,15 @@ public sealed class QueryEngine
     /// <summary>Executes a stored action query (a CREATE PROCEDURE body that is not a SELECT) by name — the
     /// read-back counterpart of <see cref="JetDatabase.CreateActionQuery"/>. The query is reconstructed from
     /// its catalog rows and run; a kind LibRed cannot execute (e.g. INSERT … SELECT) throws
-    /// <see cref="NotSupportedException"/>, and an unknown name throws <see cref="InvalidOperationException"/>.</summary>
-    public int ExecuteStoredActionQuery(string name)
+    /// <see cref="NotSupportedException"/>, and an unknown name throws <see cref="InvalidOperationException"/>.
+    /// One statement, in the exclusive scope an action query needs: finding the query is part of running it.</summary>
+    public int ExecuteStoredActionQuery(string name) => _database.WriteExclusive(() =>
     {
         StoredQuery query = Procedure(name);
         if (!query.IsAction)
             throw new InvalidOperationException($"No stored action query named '{name}'.");
         return ExecuteNonQuery(query.RequireSql());
-    }
+    });
 
     /// <summary>
     /// Parses and binds once, then routes by statement kind: a query (<c>SELECT</c> / set operation)
@@ -207,8 +156,8 @@ public sealed class QueryEngine
 
     /// <param name="sql">The statement.</param>
     /// <param name="parameters">Its parameter values.</param>
-    /// <param name="rowsRead">Whether the caller reads the rows: they then hold the statement's table locks until read
-    /// (<see cref="HeldWhileRead"/>); a caller that drops them lets them go with the statement.</param>
+    /// <param name="rowsRead">Whether the caller reads the rows the statement returns, which are then handed back to it
+    /// (<see cref="ResultSet.HandedBack"/>); a caller that drops them hands nothing back.</param>
     private CommandResult Run(string sql, IReadOnlyDictionary<string, object?>? parameters, bool rowsRead)
     {
         // As in ExecuteQuery: nothing to parse, nothing to run. Reported as zero rows affected rather than
@@ -216,10 +165,10 @@ public sealed class QueryEngine
         if (_parser.IsStatementless(sql)) return new CommandResult(ResultSet.Empty, RecordsAffected: 0);
 
         SqlStatement parsed = _parser.ParseStatement(sql);
-        return Scoped(CannotWrite(parsed), () =>
+        return Scoped(parsed, () =>
         {
             CommandResult result = ExecuteCore(parsed, parameters);
-            return rowsRead ? result with { Rows = HeldWhileRead(result.Rows) } : result;
+            return rowsRead ? result with { Rows = result.Rows.HandedBack(_database) } : result;
         });
     }
 
@@ -277,36 +226,28 @@ public sealed class QueryEngine
     /// an implicit transaction (commit on success, roll back on any failure — a late constraint/I/O error can
     /// never leave a half-written row, index, LVAL chain, or catalog entry); inside a user transaction it runs
     /// under a savepoint, so a statement failure undoes just that statement and leaves the user's transaction
-    /// intact. Only writing statements reach here — reads never open a transaction. A statement that took a lock only
-    /// after another user committed is rolled back as though it had never run — nothing a failure keeps is kept — and
-    /// <see cref="Scoped"/> runs it again.
+    /// intact. Only writing statements reach here — reads never open a transaction.
     /// </summary>
-    private CommandResult ExecuteWritingStatement(SqlStatement statement, IReadOnlyDictionary<string, object?>? parameters) =>
-        new(ResultSet.Empty, RunAtomically(() => new StatementExecutor(_database, parameters, _parser, _session).Execute(statement)));
-
-    /// <summary>How many times a statement is run when each run meets another user's commit (see
-    /// <see cref="Scoped"/>). Chosen, not measured: ACE waits for a lock rather than re-running.</summary>
-    private const int StaleReadAttempts = 3;
-
-    /// <summary>One run of a writing statement, atomic on its own (see <see cref="ExecuteWritingStatement"/>).</summary>
-    private int RunAtomically(Func<int> run)
+    private CommandResult ExecuteWritingStatement(SqlStatement statement, IReadOnlyDictionary<string, object?>? parameters)
     {
+        int Run() => new StatementExecutor(_database, parameters, _parser, _session).Execute(statement);
+
         if (_database.InTransaction)
         {
             Savepoint savepoint = _database.CreateSavepoint();
             try
             {
-                int affected = run();
+                int affected = Run();
                 _database.ReleaseSavepoint(savepoint);
-                return affected;
+                return new CommandResult(ResultSet.Empty, affected);
             }
-            catch (Exception failure)
+            catch
             {
                 // Rolling back to a savepoint leaves it open for reuse, so the statement's own frame has to be
                 // closed too. Left open it sits above the savepoint the enclosing BEGIN pushed, and that level's
                 // COMMIT then refuses — only the innermost savepoint can be released — so one failed statement
                 // makes every later nested COMMIT throw.
-                _database.RollbackToSavepoint(savepoint, failed: failure is not StaleReadException);
+                _database.RollbackToSavepoint(savepoint, failed: true);
                 _database.ReleaseSavepoint(savepoint);
                 throw;
             }
@@ -315,13 +256,13 @@ public sealed class QueryEngine
         _database.BeginTransaction();
         try
         {
-            int affected = run();
+            int affected = Run();
             _database.Commit(flush: false); // autocommit: durability stays on Dispose, as before transactions existed
-            return affected;
+            return new CommandResult(ResultSet.Empty, affected);
         }
-        catch (Exception failure)
+        catch
         {
-            _database.Rollback(failed: failure is not StaleReadException);
+            _database.Rollback(failed: true);
             throw;
         }
     }

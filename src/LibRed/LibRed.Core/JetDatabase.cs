@@ -33,7 +33,7 @@ public sealed class JetDatabase : IDisposable
 
         // Find MSysObjects via the page-0 bootstrap pointer: its page is also its own MSysObjects Id, but that row
         // can only be read once the table has been found.
-        Catalog = new JetCatalog(channel, DefinitionPage.CatalogRootPage);
+        _catalog = new JetCatalog(channel, DefinitionPage.CatalogRootPage);
     }
 
     /// <summary>The decoded database definition page (page 0) — re-read whenever the format version has moved
@@ -270,13 +270,15 @@ public sealed class JetDatabase : IDisposable
     }
 
     /// <summary>Runs a logical read without allowing a concurrent multi-page commit to publish halfway through.
-    /// Shared — reads on this file run concurrently with each other.</summary>
-    public T ReadConsistent<T>(Func<T> action) => _channel.ReadConsistent(action);
+    /// Shared — reads on this file run concurrently with each other. A statement: run again when it meets another
+    /// user's commit (<see cref="PageChannel.ReadConsistent{T}"/>).</summary>
+    public T ReadConsistent<T>(Func<T> action) => _channel.ReadConsistent(action, runAgain: true);
 
     /// <summary>Runs a logical write with every other reader and writer on this file excluded, so a reader
     /// never observes it half-published. Writing statements must use this rather than
-    /// <see cref="ReadConsistent{T}"/>: the shared scope cannot be upgraded.</summary>
-    public T WriteExclusive<T>(Func<T> action) => _channel.WriteExclusive(action);
+    /// <see cref="ReadConsistent{T}"/>: the shared scope cannot be upgraded. A statement, as
+    /// <see cref="ReadConsistent{T}"/> is.</summary>
+    public T WriteExclusive<T>(Func<T> action) => _channel.WriteExclusive(action, runAgain: true);
 
     /// <summary>Begins a page-level transaction; writes are undoable until <see cref="Commit"/>.</summary>
     public void BeginTransaction() => _channel.BeginTransaction();
@@ -372,8 +374,18 @@ public sealed class JetDatabase : IDisposable
         _txnDepth--;
     }
 
-    /// <summary>The system catalog, used to enumerate and resolve tables.</summary>
-    public JetCatalog Catalog { get; }
+    /// <summary>The system catalog, used to enumerate and resolve tables. Consulting it inside a scope is something
+    /// the scope's statement has asked for (<see cref="PageChannel.Asked"/>).</summary>
+    public JetCatalog Catalog
+    {
+        get
+        {
+            _channel.Asked();
+            return _catalog;
+        }
+    }
+
+    private readonly JetCatalog _catalog;
 
     /// <summary>
     /// The values a complex (multi-value / attachment) column holds for one record — the rows of the column's
@@ -788,6 +800,8 @@ public sealed class JetDatabase : IDisposable
             if (_external.TryGetValue(key, out JetDatabase? database) && (!writable || !database._channel.IsReadOnly))
                 return database;
             _external[key] = database = Open(path, readOnly: !writable, password);
+            // Its scopes are part of this database's statements (PageChannel.StatementsFrom).
+            database._channel.StatementsFrom = _channel;
             _externalOpened.Add(database);
             return database;
         }
@@ -801,19 +815,33 @@ public sealed class JetDatabase : IDisposable
     /// outside both, the table is locked for each read and enumeration of its rows instead
     /// (<see cref="Table.LockForRead"/>), and here only for the open itself. The catalog's own reads of its tables do
     /// not come here and take none.</remarks>
-    /// <param name="name">The table's name.</param>
-    /// <param name="forWriting">The table is an <c>INSERT</c>'s target, which ACE opens once, for writing — its
-    /// table-write locks taken here, inside a transaction, and its read byte, refused by another user's design change,
-    /// retried one round rather than the two of a table opened for reading (measured).</param>
-    public Table OpenTable(string name, bool forWriting = false)
+    public Table OpenTable(string name) => OpenTableFor(name, TableUse.Read);
+
+    /// <summary>States that an <c>INSERT</c> is about to add rows to the table <paramref name="name"/> names, its target,
+    /// and opens it, as <see cref="OpenTable(string)"/> opens a table, for them.</summary>
+    /// <remarks>ACE opens an <c>INSERT</c>'s target once, for writing — its table-write locks taken here, inside a
+    /// transaction, and its read byte, refused by another user's design change, retried one round rather than the two of
+    /// a table opened for reading (measured).</remarks>
+    public Table BeginInsert(string name) => OpenTableFor(name, TableUse.Insert);
+
+    /// <summary>The body of <see cref="OpenTable(string)"/> and <see cref="BeginInsert"/>: the table opened for
+    /// <paramref name="use"/>.</summary>
+    private Table OpenTableFor(string name, TableUse use)
     {
         TableDefinition def = Catalog.FindTable(name)
             ?? throw new ArgumentException(
                 $"The Microsoft Access database engine cannot find the input table or query '{name}'. Make sure it "
                 + "exists and that its name is spelled correctly.", nameof(name));
-        _channel.LockTable(def.DefinitionPage, def.Name, forWriting ? TableUse.Insert : TableUse.Read)?.Dispose();
+        _channel.LockTable(def.DefinitionPage, def.Name, use)?.Dispose();
         return new Table(_channel, def, Catalog, locked: true);
     }
+
+    /// <summary>The running statement hands back a result whose rows its caller reads after the statement has returned:
+    /// the handle through which the caller reports that reading — <see cref="OpenResult.BeginReading"/> as it begins,
+    /// <see cref="OpenResult.Dispose"/> as it ends — or null when there is nothing to keep for it. Called by the
+    /// statement last, inside its outermost scope (<see cref="ReadConsistent{T}"/>, <see cref="WriteExclusive{T}"/>).</summary>
+    /// <remarks>What is kept for it is the table locks the statement took (<see cref="PageChannel.HandBackResult"/>).</remarks>
+    internal OpenResult? HandBackResult() => _channel.HandBackResult();
 
     /// <summary>Closes the database. A writable handle first returns the pages it released to the global free
     /// map — or, with another user connected, puts them in the released-pages map — as ACE does only at close

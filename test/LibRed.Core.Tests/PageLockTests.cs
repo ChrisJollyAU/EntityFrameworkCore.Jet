@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using LibRed.Catalog;
 using LibRed.Formats;
 using LibRed.IO;
 using LibRed.Storage;
@@ -266,6 +267,489 @@ public class PageLockTests
         byte[] page = TestDatabases.ReadPage(copy.Path, 5);
         Assert.Equal(0x77, page[200]);
         Assert.Equal(0x51, page[100]);
+    }
+
+    // A statement — a scope the database's caller opens — that meets another user's commit is run again; a scope Core
+    // opens for itself, as a close does for its writes, is not, and the stale write's exception is its caller's.
+    [Fact]
+    public void A_statement_meeting_another_users_commit_runs_again_and_a_scope_Core_opens_for_itself_does_not()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        int runs = 0;
+        Func<int> work = WritesPageFiveStaleTheFirstTime(database.Channel, copy.Path, other);
+        Assert.Throws<StaleReadException>(() => database.Channel.WriteExclusive(() => { runs++; return work(); }));
+        Assert.Equal(1, runs);
+        Assert.NotEqual(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
+
+        runs = 0;
+        work = WritesPageFiveStaleTheFirstTime(database.Channel, copy.Path, other);
+        database.WriteExclusive(() => { runs++; return work(); });
+        Assert.Equal(2, runs);
+        Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
+        Assert.True(ExclusiveIsFree(other, 5));
+    }
+
+    // A stale read is the statement's whether or not its exception reaches the scope: a statement that catches it and
+    // carries on — as the SQL engine's trial of a subquery does — writes page 6 before it and page 7 after it, on its
+    // own and inside the caller's transaction. Its commit, or its savepoint's release, is refused; rolled back, it is
+    // run again, and only the second run's writes are in the file.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_writing_statement_that_catches_the_stale_read_and_goes_on_leaves_nothing_and_runs_again(bool inTransaction)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        PageChannel channel = database.Channel;
+
+        if (inTransaction) database.BeginTransaction();
+        int runs = 0;
+        database.WriteExclusive(() =>
+        {
+            runs++;
+            Savepoint? savepoint = inTransaction ? database.CreateSavepoint() : null;
+            if (savepoint is null) database.BeginTransaction();
+            try
+            {
+                WriteMarker(channel, 6, (byte)(0x60 + runs));
+                if (runs == 1)
+                {
+                    byte[] read = channel.ReadPage(5).Span.ToArray();
+                    using (var stream = new FileStream(copy.Path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                    {
+                        stream.Seek(5L * Format.PageSize + 200, SeekOrigin.Begin);
+                        int changed = stream.ReadByte() ^ 0x5A;
+                        stream.Seek(-1, SeekOrigin.Current);
+                        stream.WriteByte((byte)changed);
+                    }
+                    WriteSlot(copy.Path, OtherUser, (ushort)(Slot(copy.Path, OtherUser) + 1));
+                    read[100] = 0x51;
+                    Assert.Throws<StaleReadException>(() => channel.WritePage(5, read));
+                }
+                WriteMarker(channel, 7, (byte)(0x70 + runs));
+                if (savepoint is { } release) database.ReleaseSavepoint(release);
+                else database.Commit(flush: false);
+            }
+            catch
+            {
+                if (savepoint is { } undo)
+                {
+                    database.RollbackToSavepoint(undo, failed: true);
+                    database.ReleaseSavepoint(undo);
+                }
+                else database.Rollback(failed: true);
+                throw;
+            }
+            return 0;
+        });
+        Assert.Equal(2, runs);
+        if (inTransaction) database.Commit();
+        Assert.Equal(0x62, TestDatabases.ReadPage(copy.Path, 6)[100]);
+        Assert.Equal(0x72, TestDatabases.ReadPage(copy.Path, 7)[100]);
+        Assert.NotEqual(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
+    }
+
+    // And so for a statement that only reads: one that catches the stale read a table's lock meets and returns a
+    // result is run again, and its second run's result is the one returned.
+    [Fact]
+    public void A_reading_statement_that_catches_the_stale_read_and_returns_a_result_runs_again()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+
+        int runs = 0;
+        int result = database.ReadConsistent(() =>
+        {
+            if (++runs == 1)
+            {
+                WriteSlot(copy.Path, OtherUser, (ushort)(Slot(copy.Path, OtherUser) + 1));
+                Assert.Throws<StaleReadException>(() => database.OpenTable("Customers"));
+            }
+            return runs;
+        });
+        Assert.Equal((2, 2), (runs, result));
+    }
+
+    // A write made with no transaction open is refused once the statement has met a stale read, though the statement
+    // caught the exception and carried on: it would have gone straight to the file. The statement is run again, and
+    // only that run's write is in the file.
+    [Fact]
+    public void A_write_outside_a_transaction_after_a_stale_read_the_statement_caught_is_refused()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        PageChannel channel = database.Channel;
+
+        int runs = 0;
+        bool refused = false;
+        byte afterTheFirstRun = 0;
+        database.WriteExclusive(() =>
+        {
+            if (++runs == 1)
+            {
+                byte[] read = channel.ReadPage(5).Span.ToArray();
+                using (var stream = new FileStream(copy.Path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                {
+                    stream.Seek(5L * Format.PageSize + 200, SeekOrigin.Begin);
+                    int changed = stream.ReadByte() ^ 0x5A;
+                    stream.Seek(-1, SeekOrigin.Current);
+                    stream.WriteByte((byte)changed);
+                }
+                WriteSlot(copy.Path, OtherUser, (ushort)(Slot(copy.Path, OtherUser) + 1));
+                read[100] = 0x51;
+                try { channel.WritePage(5, read); }
+                catch (StaleReadException) { }
+                try { WriteMarker(channel, 7, 0x71); }
+                catch (StaleReadException) { refused = true; }
+                afterTheFirstRun = TestDatabases.ReadPage(copy.Path, 7)[100];
+                return 0;
+            }
+            WriteMarker(channel, 7, 0x72);
+            return 0;
+        });
+        Assert.True(refused);
+        Assert.NotEqual(0x71, afterTheFirstRun);
+        Assert.Equal(2, runs);
+        Assert.Equal(0x72, TestDatabases.ReadPage(copy.Path, 7)[100]);
+        Assert.NotEqual(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
+    }
+
+    // A statement inside another that has already asked the database for something — here the catalog, as an EXEC
+    // looks its stored query up before running it — is part of that statement: what the enclosing one read before it
+    // began is as old as what it read itself, so it is the enclosing statement that is run again, and the inner one
+    // with it.
+    [Fact]
+    public void A_statement_inside_another_that_has_consulted_the_catalog_is_run_again_with_it()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        int outer = 0, inner = 0;
+        Func<int> work = WritesPageFiveStaleTheFirstTime(database.Channel, copy.Path, other);
+        database.WriteExclusive(() =>
+        {
+            outer++;
+            Assert.NotNull(database.Catalog.FindTable("Customers"));
+            return database.WriteExclusive(() => { inner++; return work(); });
+        });
+        Assert.Equal((2, 2), (outer, inner));
+        Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
+        Assert.True(ExclusiveIsFree(other, 5));
+    }
+
+    // A statement inside another — an EXEC running a stored query — is run again on its own, the enclosing statement's
+    // scope held meanwhile; the enclosing one runs once.
+    [Fact]
+    public void A_statement_inside_another_meeting_another_users_commit_is_run_again_on_its_own()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        int outer = 0, inner = 0;
+        Func<int> work = WritesPageFiveStaleTheFirstTime(database.Channel, copy.Path, other);
+        database.WriteExclusive(() =>
+        {
+            outer++;
+            return database.WriteExclusive(() => { inner++; return work(); });
+        });
+        Assert.Equal((1, 2), (outer, inner));
+        Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
+        Assert.True(ExclusiveIsFree(other, 5));
+    }
+
+    // A write into another database file, which a statement reaches through IN externaldatabase, is part of that
+    // statement: meeting another user's commit there, it is not run again on its own — the statement is, and the write
+    // with it.
+    [Fact]
+    public void A_write_into_an_external_database_meeting_another_users_commit_runs_again_with_its_statement()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using var externalCopy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        JetDatabase external = database.External(externalCopy.Path, password: null, writable: true);
+        using JetLockFile other = OtherUserOf(externalCopy.Path);
+
+        int statement = 0, write = 0;
+        Func<int> work = WritesPageFiveStaleTheFirstTime(external.Channel, externalCopy.Path, other);
+        database.WriteExclusive(() =>
+        {
+            statement++;
+            return external.WriteExclusive(() => { write++; return work(); });
+        });
+        Assert.Equal((2, 2), (statement, write));
+        Assert.Equal(0x51, TestDatabases.ReadPage(externalCopy.Path, 5)[100]);
+        Assert.True(ExclusiveIsFree(other, 5));
+    }
+
+    // A statement that has committed its write into an external database and then meets another user's commit in its
+    // own file is not run again: the external commit cannot be undone, and a second run would write its row twice. The
+    // stale read is its caller's, with ACE's message, and the external file holds the row once.
+    [Fact]
+    public void A_statement_that_has_committed_in_an_external_database_is_not_run_again_and_its_row_is_there_once()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using var externalCopy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        JetDatabase external = database.External(externalCopy.Path, password: null, writable: true);
+        CreateCountedTables(external);
+        PageChannel channel = database.Channel;
+
+        int runs = 0;
+        var stale = Assert.Throws<StaleReadException>(() => AsStatement(database, () =>
+        {
+            runs++;
+            AsStatement(external, () => external.OpenTable("X").Insert([null, "x"]));
+            if (runs > 1)
+            {
+                WriteMarker(channel, 5, 0x51);
+                return;
+            }
+            byte[] read = channel.ReadPage(5).Span.ToArray();
+            using (var stream = new FileStream(copy.Path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+            {
+                stream.Seek(5L * Format.PageSize + 200, SeekOrigin.Begin);
+                int changed = stream.ReadByte() ^ 0x5A;
+                stream.Seek(-1, SeekOrigin.Current);
+                stream.WriteByte((byte)changed);
+            }
+            WriteSlot(copy.Path, OtherUser, (ushort)(Slot(copy.Path, OtherUser) + 1));
+            read[100] = 0x51;
+            channel.WritePage(5, read);
+        }));
+        Assert.Equal(CurrentlyLocked, stale.Message);
+        Assert.Equal(1, runs);
+        Assert.Equal(1, Counts(external, "X").Rows);
+        Assert.NotEqual(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
+    }
+
+    // Only a commit that wrote something stops the scope being run again: one that published no page — here a
+    // transaction with nothing in it — left nothing a second run would do twice, and the statement that then meets
+    // another user's commit is run again as any other.
+    [Fact]
+    public void A_commit_that_wrote_nothing_does_not_stop_its_scope_being_run_again()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        int runs = 0;
+        Func<int> work = WritesPageFiveStaleTheFirstTime(database.Channel, copy.Path, other);
+        database.WriteExclusive(() =>
+        {
+            runs++;
+            database.BeginTransaction();
+            database.Commit(flush: false);
+            return work();
+        });
+        Assert.Equal(2, runs);
+        Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
+        Assert.True(ExclusiveIsFree(other, 5));
+    }
+
+    // A statement that is run again after another user's commit keeps nothing of the abandoned run's counting — the row
+    // and index counts a failed statement keeps — in any file it wrote, an external database's as its own: its rows are
+    // counted again by the run that succeeds. The statement inserts a row into X, an AutoNumber table, then one into Y,
+    // whose data page another user has changed and committed in between, so the first run is refused as stale once X's
+    // row has been counted. Run on the database itself, in an external database it reaches, and with the external
+    // database written and the stale page in the database itself (as an INSERT … SELECT reading it does), X ends with
+    // the counts of its one live row each time, and the AutoNumber the abandoned run drew stays drawn, as every rollback
+    // keeps it.
+    [Fact]
+    public void A_statement_run_again_keeps_none_of_the_abandoned_runs_counts_in_any_file_it_wrote()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using var externalCopy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using var secondExternalCopy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        JetDatabase external = database.External(externalCopy.Path, password: null, writable: true);
+        JetDatabase secondExternal = database.External(secondExternalCopy.Path, password: null, writable: true);
+        foreach (JetDatabase db in (JetDatabase[])[database, external, secondExternal]) CreateCountedTables(db);
+
+        // On the database itself, an ordinary statement.
+        bool first = true;
+        AsStatement(database, () => InsertIntoXThenY(database, database, copy.Path, ref first, y: 2));
+        // Into an external database, the stale page there.
+        first = true;
+        AsStatement(database, () => AsStatement(external, () => InsertIntoXThenY(external, external, externalCopy.Path, ref first, y: 2)));
+        // Into an external database, the stale page in the database itself.
+        first = true;
+        AsStatement(database, () => AsStatement(secondExternal, () => InsertIntoXThenY(secondExternal, database, copy.Path, ref first, y: 3)));
+
+        // One live row, id 2: the abandoned run drew 1. Its counts are that row's alone.
+        var ordinary = Counts(database, "X");
+        Assert.Equal((1, "2", 1, 2), (ordinary.Rows, ordinary.Ids, ordinary.RowCount, ordinary.LastAutoNumber));
+        Assert.Equal(ordinary, Counts(external, "X"));
+        Assert.Equal(ordinary, Counts(secondExternal, "X"));
+    }
+
+    // X, an AutoNumber table with a primary key, empty; Y, with a primary key and one row.
+    private static void CreateCountedTables(JetDatabase database)
+    {
+        database.CreateTable("X",
+            [new("Id", JetDataType.Int32, 4, IsFixedLength: true, IsAutoNumber: true), new("A", JetDataType.Text, 100, IsFixedLength: false)],
+            primaryKey: ["Id"]);
+        database.CreateTable("Y",
+            [new("Id", JetDataType.Int32, 4, IsFixedLength: true), new("A", JetDataType.Text, 100, IsFixedLength: false)],
+            primaryKey: ["Id"]);
+        database.OpenTable("Y").Insert([1, "y"]);
+    }
+
+    // A writing statement on `database`, as the SQL engine runs one, and as it runs its write into an external database:
+    // in a transaction of its own, rolled back as a failed statement's is.
+    private static int AsStatement(JetDatabase database, Action write) => database.WriteExclusive(() =>
+    {
+        database.BeginTransaction();
+        try
+        {
+            write();
+            database.Commit(flush: false);
+        }
+        catch
+        {
+            database.Rollback(failed: true);
+            throw;
+        }
+        return 0;
+    });
+
+    // A row into X of `into`, counted, then one into Y of `staleIn` — the first time after another user has changed and
+    // committed Y's data page in the file at `path`.
+    private static void InsertIntoXThenY(JetDatabase into, JetDatabase staleIn, string path, ref bool first, int y)
+    {
+        into.OpenTable("X").Insert([null, "x"]);
+        into.AcceptCounters();
+        if (first)
+        {
+            first = false;
+            int page = staleIn.OpenTable("Y").Rows().WithIds().First().Id.Page;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+            {
+                stream.Seek((long)page * Format.PageSize + Format.PageSize / 2, SeekOrigin.Begin);
+                int changed = stream.ReadByte() ^ 0x5A;
+                stream.Seek(-1, SeekOrigin.Current);
+                stream.WriteByte((byte)changed);
+            }
+            WriteSlot(path, OtherUser, (ushort)(Slot(path, OtherUser) + 1));
+        }
+        staleIn.OpenTable("Y").Insert([y, "y"]);
+        staleIn.AcceptCounters();
+    }
+
+    // Table `name`'s live rows and AutoNumbers, and its definition page's row count, AutoNumber high-water and each real
+    // index's two counts.
+    private static (int Rows, string Ids, int RowCount, int LastAutoNumber, string Indexes) Counts(JetDatabase database, string name)
+    {
+        Table table = database.OpenTable(name);
+        byte[] tdef = database.Channel.ReadPage(table.Definition.DefinitionPage).Span.ToArray();
+        JetFormatBase format = database.Channel.Format;
+        return (table.Rows().Count(),
+            string.Join(",", table.Rows().Select(r => r[0])),
+            Catalog.TableDefinition.ReadRowCount(tdef, format),
+            Catalog.TableDefinition.ReadLastAutoNumber(tdef, format),
+            string.Join(";", table.Definition.Indexes.Select(i => i.RealIndexOrdinal).Distinct()
+                .Select(o => Catalog.TableDefinition.ReadIndexCounts(tdef, format, o))));
+    }
+
+    // How many times each kind of scope runs when every run meets another user's commit: a statement three times; one
+    // inside another three times for each of the enclosing one's three; a write into an external database once for
+    // each of its statement's three; a scope Core opens for itself once.
+    [Fact]
+    public void A_scope_meeting_another_users_commit_every_time_runs_as_often_as_its_kind_is_run_again()
+    {
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using var externalCopy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        JetDatabase external = database.External(externalCopy.Path, password: null, writable: true);
+        int outer = 0, inner = 0;
+        int Stale(ref int runs)
+        {
+            runs++;
+            throw new StaleReadException();
+        }
+
+        Assert.Throws<StaleReadException>(() => database.ReadConsistent(() => Stale(ref outer)));
+        Assert.Equal(3, outer);
+
+        (outer, inner) = (0, 0);
+        Assert.Throws<StaleReadException>(() => database.WriteExclusive(() =>
+        {
+            outer++;
+            return database.ReadConsistent(() => Stale(ref inner));
+        }));
+        Assert.Equal((3, 9), (outer, inner));
+
+        (outer, inner) = (0, 0);
+        Assert.Throws<StaleReadException>(() => database.WriteExclusive(() =>
+        {
+            outer++;
+            return external.WriteExclusive(() => Stale(ref inner));
+        }));
+        Assert.Equal((3, 3), (outer, inner));
+
+        outer = 0;
+        Assert.Throws<StaleReadException>(() => database.Channel.WriteExclusive(() => Stale(ref outer)));
+        Assert.Equal(1, outer);
+    }
+
+    // The work of a writing statement on `channel`, in a transaction of its own: it writes page 5. The first time, from
+    // the page as read while the other user holds it, which that user changes, commits and lets go of while LibRed
+    // waits for its lock — the write is refused as stale, and the transaction rolled back as a failed statement's is;
+    // every later time, from the page as the file then has it.
+    private static Func<int> WritesPageFiveStaleTheFirstTime(PageChannel channel, string path, JetLockFile other)
+    {
+        bool first = true;
+        return () =>
+        {
+            channel.BeginTransaction();
+            try
+            {
+                if (first)
+                {
+                    first = false;
+                    HoldExclusive(other, 5);
+                    byte[] read = channel.ReadPage(5).Span.ToArray();
+                    Thread otherWrites = OnOwnThread(() =>
+                    {
+                        Thread.Sleep(300);
+                        using (var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                        {
+                            stream.Seek(5L * Format.PageSize + 200, SeekOrigin.Begin);
+                            int changed = stream.ReadByte() ^ 0x5A;
+                            stream.Seek(-1, SeekOrigin.Current);
+                            stream.WriteByte((byte)changed);
+                        }
+                        WriteSlot(path, OtherUser, (ushort)(Slot(path, OtherUser) + 1));
+                        ReleaseExclusive(other, 5);
+                    });
+                    read[100] = 0x51;
+                    try { channel.WritePage(5, read); }
+                    finally { otherWrites.Join(); }
+                }
+                else WriteMarker(channel, 5, 0x51);
+                channel.CommitTransaction(flush: false);
+            }
+            catch
+            {
+                channel.RollbackTransaction(failed: true);
+                throw;
+            }
+            return 0;
+        };
     }
 
     [Fact]

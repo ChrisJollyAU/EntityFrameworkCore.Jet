@@ -148,6 +148,112 @@ public class PageLockStatementTests
         Assert.Equal("YQXJZQXJZQXJ", ValueOf(reader, 2));
     }
 
+    // The IN subquery is tried once for the whole statement (QueryExecutor.TryHoist), which takes U's table lock only
+    // after the statement has read row 1 of T. The other user changes row 1 meanwhile, so the lock is newly taken after
+    // its commit, and the trial's failure is caught there and the subquery run per row instead: the statement must
+    // still run again, and copy row 1 as the other user left it.
+    [Fact]
+    public void A_statement_whose_hoisted_subquery_meets_another_users_commit_runs_again()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        CreateTwoRows(engine, database);
+        engine.ExecuteNonQuery("CREATE TABLE U (Id INTEGER)");
+        engine.ExecuteNonQuery("INSERT INTO U (Id) VALUES (1)");
+        engine.ExecuteNonQuery("CREATE TABLE R (A TEXT(20))");
+
+        // The other user is changing U's design, and holds its table-read range until it has written.
+        using JetLockFile other = OtherUserOf(copy.Path);
+        (long offset, long length) = JetLockLayout.ExclusiveRange(JetLockRegion.TableRead, CatalogDefinition(database, "U"), OtherUser);
+        Assert.True(other.TryLock(offset, length));
+        int affected = -1;
+        Thread insert = OnOwnThread(() =>
+            affected = engine.ExecuteNonQuery("INSERT INTO R (A) SELECT A FROM T WHERE Id IN (SELECT Id FROM U)"));
+
+        Thread.Sleep(400);
+        Assert.True(insert.IsAlive);
+        RewriteInFile(copy.Path, RowOne, "BAAAAAAAAAAA");
+        WriteSlot(copy.Path, OtherUser, (ushort)(Slot(copy.Path, OtherUser) + 1));
+        other.Unlock(offset, length);
+
+        insert.Join();
+        Assert.Equal(1, affected);
+        Assert.Equal(["BAAAAAAAAAAA"], engine.ExecuteQuery("SELECT A FROM R").Rows.Select(r => (string?)r[0]).ToArray());
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // An EXEC is one statement with the stored query it runs: its argument is read from S before the stored UPDATE
+    // begins, which then waits for T's page and gets it only after the other user has changed both T's row 2 and S's
+    // row. The whole EXEC is run again — the argument read again, as the other user left it — and not the stored
+    // query alone on the argument read before.
+    [Fact]
+    public void An_EXEC_whose_stored_query_meets_another_users_commit_runs_again_from_its_arguments()
+    {
+        const string before = "SQSQSQSQSQSQ", after = "TQSQSQSQSQSQ";
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int page = CreateTwoRows(engine, database);
+        engine.ExecuteNonQuery("CREATE TABLE S (Id INTEGER, A TEXT(20))");
+        engine.ExecuteNonQuery($"INSERT INTO S (Id, A) VALUES (1, '{before}')");
+        engine.ExecuteNonQuery("CREATE PROCEDURE SetA p TEXT AS UPDATE T SET A = p WHERE Id = 1");
+
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, page);
+        int affected = -1;
+        Thread exec = OnOwnThread(() => affected = engine.ExecuteNonQuery("EXEC SetA (SELECT A FROM S WHERE Id = 1)"));
+
+        Thread.Sleep(400);
+        Assert.True(exec.IsAlive);
+        RewriteInFile(copy.Path, RowTwo, "YQXJZQXJZQXJ");
+        RewriteInFile(copy.Path, before, after);
+        WriteSlot(copy.Path, OtherUser, (ushort)(Slot(copy.Path, OtherUser) + 1));
+        ReleaseExclusive(other, page);
+
+        exec.Join();
+        Assert.Equal(1, affected);
+        Assert.Equal(after, ValueOf(engine, 1));
+        Assert.Equal("YQXJZQXJZQXJ", ValueOf(engine, 2));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // A stored action query run by name is one statement with the lookup of its text: the UPDATE it holds waits for
+    // T's page and gets it only after the other user has changed T's row 2 and the stored query itself — the value it
+    // sets, where the catalog keeps it. The whole is run again, the stored query read again as the other user left it,
+    // and not the UPDATE alone as it was read before.
+    [Fact]
+    public void A_stored_action_query_that_meets_another_users_commit_is_looked_up_again()
+    {
+        const string before = "BQBQBQBQBQBQ", after = "CQBQBQBQBQBQ";
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int page = CreateTwoRows(engine, database);
+        engine.ExecuteNonQuery($"CREATE PROCEDURE SetB AS UPDATE T SET A = '{before}' WHERE Id = 1");
+
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, page);
+        int affected = -1;
+        Thread run = OnOwnThread(() => affected = engine.ExecuteStoredActionQuery("SetB"));
+
+        Thread.Sleep(400);
+        Assert.True(run.IsAlive);
+        RewriteInFile(copy.Path, RowTwo, "YQXJZQXJZQXJ");
+        RewriteInFile(copy.Path, before, after);
+        WriteSlot(copy.Path, OtherUser, (ushort)(Slot(copy.Path, OtherUser) + 1));
+        ReleaseExclusive(other, page);
+
+        run.Join();
+        Assert.Equal(1, affected);
+        Assert.Equal(after, ValueOf(engine, 1));
+        Assert.Equal("YQXJZQXJZQXJ", ValueOf(engine, 2));
+        AssertNothingLocked(other, copy.Path);
+    }
+
     [Fact]
     public void An_autocommit_statement_and_a_failed_one_leave_no_lock_behind()
     {
@@ -312,6 +418,129 @@ public class PageLockStatementTests
         Assert.Equal(1, engine.ExecuteNonQuery("UPDATE C SET P = 2 WHERE Id = 10"));
         Assert.False(other.TryLock(libRedsByte, 1));
         engine.ExecuteNonQuery("ROLLBACK");
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // The lock a child row's check takes is on the parent's index page alone. B's primary key is its foreign key to A,
+    // and C references B: a row of B checked against A takes A's page, and no page of C; the lookup of a parent row's
+    // children, as its key changes or it is deleted, takes none — of C's rows under B's key, or of B's under A's, found
+    // or not — and neither does the commit's re-check of the key, which goes ahead beside another user holding every
+    // page of B; nor does a query's seek of a key inside the transaction.
+    [Fact]
+    public void A_reference_check_locks_only_the_parents_index_page_and_a_lookup_of_children_locks_none()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE A (Id INTEGER CONSTRAINT pkA PRIMARY KEY)");
+        engine.ExecuteNonQuery("CREATE TABLE B (Id INTEGER CONSTRAINT pkB PRIMARY KEY, CONSTRAINT fkBA FOREIGN KEY (Id) REFERENCES A (Id))");
+        engine.ExecuteNonQuery("CREATE TABLE C (Id INTEGER CONSTRAINT pkC PRIMARY KEY, B INTEGER, CONSTRAINT fkCB FOREIGN KEY (B) REFERENCES B (Id))");
+        foreach (int id in (int[])[1, 2, 3, 4]) engine.ExecuteNonQuery($"INSERT INTO A (Id) VALUES ({id})");
+        engine.ExecuteNonQuery("INSERT INTO B (Id) VALUES (1)");
+        engine.ExecuteNonQuery("INSERT INTO B (Id) VALUES (3)");
+        engine.ExecuteNonQuery("INSERT INTO C (Id, B) VALUES (10, 1)");
+        int[] IndexPages(string table) =>
+            [.. database.Catalog.FindTable(table)!.Indexes.Select(i => i.RootPage).Where(p => p > 0).Distinct()];
+        int a = Assert.Single(IndexPages("A"));
+        int[] b = IndexPages("B");
+        int[] c = IndexPages("C");
+        long libRedsByte = JetLockLayout.SharedByte(JetLockRegion.WriteRead, a, database.Channel.UserNumber!.Value);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        // A row of B inserted, and B's key changed: each is checked against A, and B's old key has no row of C.
+        foreach (string statement in (string[])["INSERT INTO B (Id) VALUES (2)", "UPDATE B SET Id = 2 WHERE Id = 3"])
+        {
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            Assert.Equal(1, engine.ExecuteNonQuery(statement));
+            Assert.False(other.TryLock(libRedsByte, 1));
+            Assert.All(c, page => Assert.True(ExclusiveIsFree(other, page), $"C's page {page} is locked after {statement}."));
+            engine.ExecuteNonQuery("ROLLBACK");
+            AssertNothingLocked(other, copy.Path);
+        }
+
+        // A parent row whose children are found refuses its DELETE or key change: the lookup that found them on the child
+        // table's index page took no lock there, which a failed statement inside a transaction would have kept.
+        foreach ((string statement, int[] children) in ((string, int[])[])[
+            ("DELETE FROM B WHERE Id = 1", c), ("DELETE FROM A WHERE Id = 1", b), ("UPDATE A SET Id = 9 WHERE Id = 1", b)])
+        {
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery(statement));
+            Assert.All(children, page => Assert.True(ExclusiveIsFree(other, page), $"Page {page} is locked after {statement}."));
+            engine.ExecuteNonQuery("ROLLBACK");
+            AssertNothingLocked(other, copy.Path);
+        }
+
+        // A query's seek of A's key inside the transaction is no reference check.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Single(engine.ExecuteQuery("SELECT Id FROM A WHERE Id = 1").Rows.ToList());
+        Assert.True(other.TryLock(libRedsByte, 1));
+        other.Unlock(libRedsByte, 1);
+        engine.ExecuteNonQuery("ROLLBACK");
+
+        // A's key changed and a row of A deleted, neither with a row of B under it: nothing of B is locked, and the
+        // COMMIT's re-check that no row of B holds either key goes ahead at once with the other user holding B's pages.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE A SET Id = 5 WHERE Id = 4"));
+        Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM A WHERE Id = 2"));
+        Assert.All(b, page => Assert.True(ExclusiveIsFree(other, page), $"B's page {page} is locked."));
+        foreach (int page in b) HoldExclusive(other, page);
+        var wait = Stopwatch.StartNew();
+        engine.ExecuteNonQuery("COMMIT");
+        wait.Stop();
+        foreach (int page in b) ReleaseExclusive(other, page);
+        Assert.True(wait.ElapsedMilliseconds < 1000, $"The COMMIT took {wait.ElapsedMilliseconds} ms.");
+        AssertNothingLocked(other, copy.Path);
+        Assert.Equal([1, 3, 5], engine.ExecuteQuery("SELECT Id FROM A ORDER BY Id").Rows.Select(r => Convert.ToInt32(r[0])).ToArray());
+    }
+
+    // A self-referencing relationship is no different: a row's check finds its parent among the table's own rows under
+    // the lock on the primary key's page, and the lookup of a row's children through the index on its foreign key takes
+    // none, nor does the COMMIT's re-check of the key it changed.
+    [Fact]
+    public void A_self_referencing_rows_check_locks_its_parents_index_page_and_a_lookup_of_its_children_locks_none()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE E (Id INTEGER CONSTRAINT pkE PRIMARY KEY, Boss INTEGER, CONSTRAINT fkEE FOREIGN KEY (Boss) REFERENCES E (Id))");
+        engine.ExecuteNonQuery("INSERT INTO E (Id) VALUES (1)");
+        engine.ExecuteNonQuery("INSERT INTO E (Id, Boss) VALUES (2, 1)");
+        engine.ExecuteNonQuery("INSERT INTO E (Id) VALUES (3)");
+        Catalog.TableDefinition table = database.Catalog.FindTable("E")!;
+        int primaryKey = table.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        int onBoss = table.Indexes.First(i => !i.IsPrimaryKey && i.RootPage > 0 && i.Columns.Any(c => c.Column.Name == "Boss")).RootPage;
+        Assert.NotEqual(primaryKey, onBoss);
+        long libRedsByte = JetLockLayout.SharedByte(JetLockRegion.WriteRead, primaryKey, database.Channel.UserNumber!.Value);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        // Its foreign key set: checked against row 1, found on the primary key's page, which the UPDATE does not write.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE E SET Boss = 1 WHERE Id = 3"));
+        Assert.False(other.TryLock(libRedsByte, 1));
+        Assert.True(SharedIsFree(other, primaryKey));
+        engine.ExecuteNonQuery("ROLLBACK");
+        AssertNothingLocked(other, copy.Path);
+
+        // Row 1 has a child, row 2, which refuses its DELETE: the lookup that found it took no lock on the index on Boss,
+        // which the failed statement would have kept in the transaction.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("DELETE FROM E WHERE Id = 1"));
+        Assert.True(ExclusiveIsFree(other, onBoss));
+        engine.ExecuteNonQuery("ROLLBACK");
+        AssertNothingLocked(other, copy.Path);
+
+        // Its key changed: no row has it as its Boss, and the index on Boss is neither locked nor needed by the COMMIT.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE E SET Id = 5 WHERE Id = 3"));
+        Assert.True(ExclusiveIsFree(other, onBoss));
+        HoldExclusive(other, onBoss);
+        var wait = Stopwatch.StartNew();
+        engine.ExecuteNonQuery("COMMIT");
+        wait.Stop();
+        ReleaseExclusive(other, onBoss);
+        Assert.True(wait.ElapsedMilliseconds < 1000, $"The COMMIT took {wait.ElapsedMilliseconds} ms.");
         AssertNothingLocked(other, copy.Path);
     }
 

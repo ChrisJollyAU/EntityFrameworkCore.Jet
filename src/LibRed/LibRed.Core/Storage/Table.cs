@@ -73,11 +73,11 @@ public sealed class Table
     /// <remarks>The key has to be in each column's own kind already, because an index answers only in its
     /// column's kind; a caller that cannot promise that uses <see cref="RowsWhere"/>. A null in the key scans,
     /// since how an index keys a null is not the question a key comparison asks.
-    /// <para><paramref name="referencedKey"/>: the key is one a foreign key references, sought for a child row's
-    /// check, and the index page it is found on is locked as ACE locks it, held for the transaction
-    /// (<see cref="IndexTree.Seek"/>).</para></remarks>
+    /// <para>Sought in a row's reference check (<see cref="CheckReferences"/>), the key is one a foreign key references,
+    /// and the index page it is found on is locked as ACE locks it, held for the transaction
+    /// (<see cref="SeekRowsWithIds"/>).</para></remarks>
     public IEnumerable<(RowId Id, object?[] Values)> RowsWithKey(
-        int[] columns, object?[] key, Func<object?[], bool> match, bool referencedKey = false)
+        int[] columns, object?[] key, Func<object?[], bool> match)
     {
         IndexDef? index = key.Any(k => k is null) ? null : Definition.Indexes.FirstOrDefault(i =>
             i.RootPage > 0 && i.Columns.Count == columns.Length && i.Columns.All(c => columns.Contains(c.Column.Index)
@@ -89,7 +89,7 @@ public sealed class Table
         var seekKey = new object?[Definition.Columns.Count];
         for (int i = 0; i < columns.Length; i++)
             seekKey[columns[i]] = key[i];
-        return SeekRowsWithIds(index, seekKey, referencedKey: referencedKey).Where(r => match(r.Values));
+        return SeekRowsWithIds(index, seekKey).Where(r => match(r.Values));
     }
 
     /// <summary>A row decoder over this table's columns — reuse one across a seek/scan rather than allocating
@@ -125,7 +125,7 @@ public sealed class Table
     /// yields row ids. <paramref name="decode"/> is as for <see cref="Rows"/>.</summary>
     public object?[]? GetRow(RowId id, bool[]? decode = null)
     {
-        using HeldTableLocks? held = LockForRead();
+        using OpenResult? held = LockForRead();
         return GetRow(id, decode is null ? SeekDecoder(null) : NewDecoder(decode));
     }
 
@@ -133,7 +133,7 @@ public sealed class Table
     /// taken, and owned by the caller, only outside every statement — a Core API read, or a query's rows read after it
     /// returned — and held until the read or the enumeration ends; inside a statement, the statement or its transaction
     /// already holds it. None for the catalog's own reads of its tables.</summary>
-    internal HeldTableLocks? LockForRead() =>
+    internal OpenResult? LockForRead() =>
         _locked ? Channel.LockTable(Definition.DefinitionPage, Name, TableUse.Read) : null;
 
     private object?[]? GetRow(RowId id, RowCodec decoder)
@@ -168,7 +168,7 @@ public sealed class Table
     /// the predicate. <paramref name="decode"/> is as for <see cref="Rows"/>.</summary>
     public IEnumerable<object?[]> SeekRows(IndexDef index, object?[] values, bool[]? decode = null)
     {
-        using HeldTableLocks? held = LockForRead();
+        using OpenResult? held = LockForRead();
         RowCodec decoder = SeekDecoder(decode);
         foreach (RowId id in IndexReader.Seek(index, values))
             if (GetRow(id, decoder) is { } row)
@@ -178,13 +178,14 @@ public sealed class Table
     /// <summary>Like <see cref="SeekRows"/> but yields each matching row together with its <see cref="RowId"/> —
     /// for an UPDATE/DELETE join that must know which physical row to rewrite/remove, not just its values.
     /// <paramref name="decode"/> is as for <see cref="Rows"/>: a row that is then written has to be read again
-    /// in full. <paramref name="referencedKey"/> is as for <see cref="RowsWithKey"/>.</summary>
-    public IEnumerable<(RowId Id, object?[] Values)> SeekRowsWithIds(IndexDef index, object?[] values, bool[]? decode = null,
-        bool referencedKey = false)
+    /// in full. In a row's reference check (<see cref="CheckReferences"/>), a seek of a table opened for a statement is
+    /// of the key a foreign key references, and locks the index page it is found on as ACE does
+    /// (<see cref="IndexTree.Seek"/>); the catalog's own tables take no such lock.</summary>
+    public IEnumerable<(RowId Id, object?[] Values)> SeekRowsWithIds(IndexDef index, object?[] values, bool[]? decode = null)
     {
-        using HeldTableLocks? held = LockForRead();
+        using OpenResult? held = LockForRead();
         RowCodec decoder = SeekDecoder(decode);
-        foreach (RowId id in IndexReader.Seek(index, values, referencedKey))
+        foreach (RowId id in IndexReader.Seek(index, values, referencedKey: _locked && Channel.CheckingReferences))
             if (GetRow(id, decoder) is { } row)
                 yield return (id, row);
     }
@@ -200,7 +201,7 @@ public sealed class Table
     public IEnumerable<(RowId Id, object?[] Values)> SeekRangeRowsWithIds(
         IndexDef index, object?[]? low, object?[]? high, bool[]? decode = null)
     {
-        using HeldTableLocks? held = LockForRead();
+        using OpenResult? held = LockForRead();
         RowCodec decoder = SeekDecoder(decode);
         foreach (RowId id in IndexReader.SeekRange(index, low, high))
             if (GetRow(id, decoder) is { } row)
@@ -336,13 +337,44 @@ public sealed class Table
         }
     }
 
+    /// <summary>States that an <c>UPDATE</c> is about to rewrite rows of this table — one it sets a column of — before
+    /// it reads a row, and whether its <c>FROM</c> <paramref name="joins"/> more than one source. Refused on a read-only
+    /// database with ACE's message for an <c>UPDATE</c>.</summary>
+    /// <remarks>The table is opened for writing, as ACE opens it (<see cref="LockForWrite"/>); through a join, the
+    /// statement rewrites the catalog's definition page as it ends (<see cref="PageChannel.RewriteCatalogAtStatementEnd"/>).</remarks>
+    public void BeginUpdate(bool joins)
+    {
+        Channel.RefuseIfReadOnly(ReadOnlyWrite.Row);
+        LockForWrite(TableUse.Update);
+        if (joins) Channel.RewriteCatalogAtStatementEnd();
+    }
+
+    /// <summary>States that a <c>DELETE</c> is about to remove rows of this table, its target, before it reads a row.
+    /// Refused on a read-only database with ACE's message for a <c>DELETE</c>.</summary>
+    /// <remarks>The table is opened for writing, as ACE opens it (<see cref="LockForWrite"/>).</remarks>
+    public void BeginDelete()
+    {
+        Channel.RefuseIfReadOnly(ReadOnlyWrite.RowDelete);
+        LockForWrite(TableUse.Delete);
+    }
+
+    /// <summary>Runs <paramref name="reference"/>, the caller's check of the references a row about to be rewritten by
+    /// <see cref="Update(RowId, object?[], IReadOnlySet{int})"/> makes to other tables' rows, on
+    /// <paramref name="values"/>, its new values — as <see cref="Insert"/> runs its <c>reference</c> check of a row it
+    /// inserts (<see cref="PageChannel.CheckReferences"/>).</summary>
+    public void CheckReferences(object?[] values, Action<object?[]> reference)
+    {
+        ArgumentNullException.ThrowIfNull(reference);
+        Channel.CheckReferences(reference, values);
+    }
+
     /// <summary>The table's write locks (<see cref="PageChannel.LockTable"/>), taken by each write, and by a statement
-    /// for its target before it reads a row: ACE opens the table an <c>UPDATE</c> or <c>DELETE</c> names for writing
-    /// whether or not a row is then written — after one matching no row, the transaction has the table in use
-    /// (measured). <paramref name="use"/> is the statement's — <see cref="TableUse.Update"/> or
-    /// <see cref="TableUse.Delete"/> for its target, whose refused lock ACE reports by the statement — or
-    /// <see cref="TableUse.Write"/>.</summary>
-    internal void LockForWrite(TableUse use = TableUse.Write)
+    /// for its target before it reads a row (<see cref="BeginUpdate"/>, <see cref="BeginDelete"/>): ACE opens the table
+    /// an <c>UPDATE</c> or <c>DELETE</c> names for writing whether or not a row is then written — after one matching no
+    /// row, the transaction has the table in use (measured). <paramref name="use"/> is the statement's —
+    /// <see cref="TableUse.Update"/> or <see cref="TableUse.Delete"/> for its target, whose refused lock ACE reports by
+    /// the statement — or <see cref="TableUse.Write"/>.</summary>
+    private void LockForWrite(TableUse use = TableUse.Write)
     {
         if (_locked) Channel.LockTable(Definition.DefinitionPage, Name, use);
     }
