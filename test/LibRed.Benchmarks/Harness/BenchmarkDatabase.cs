@@ -14,8 +14,12 @@ public static class BenchmarkDatabase
         Path.Combine(AppContext.BaseDirectory, "Data", "Northwind.accdb");
 
     /// <summary>Opens the corpus at <paramref name="scale"/> read-only, building it if this is its first use.</summary>
-    public static JetDatabase OpenSynthetic(int scale) =>
-        JetDatabase.Open(Corpus.EnsureBuilt(scale), readOnly: true);
+    public static JetDatabase OpenSynthetic(int scale, OpenMode mode = OpenMode.Shared) =>
+        Open(Corpus.EnsureBuilt(scale), readOnly: true, mode);
+
+    /// <summary>Opens <paramref name="path"/> in <paramref name="mode"/>.</summary>
+    public static JetDatabase Open(string path, bool readOnly, OpenMode mode) =>
+        JetDatabase.Open(path, readOnly, exclusive: mode == OpenMode.Exclusive);
 
     /// <summary>Opens the Northwind sample read-only.</summary>
     public static JetDatabase OpenNorthwind() =>
@@ -38,7 +42,8 @@ public static class BenchmarkDatabase
     /// write suite, which needs a database it can leave in any state — copying is what keeps one iteration's
     /// inserts out of the next one's numbers.
     /// </summary>
-    public static ScratchDatabase CheckoutWritable(int scale) => new(Corpus.EnsureBuilt(scale));
+    public static ScratchDatabase CheckoutWritable(int scale, OpenMode mode = OpenMode.Shared) =>
+        new(Corpus.EnsureBuilt(scale), mode);
 }
 
 /// <summary>A throwaway writable copy of a database file, with an engine over it.</summary>
@@ -46,12 +51,12 @@ public sealed class ScratchDatabase : IDisposable
 {
     private readonly string _path;
 
-    internal ScratchDatabase(string template)
+    internal ScratchDatabase(string template, OpenMode mode)
     {
         _path = Path.Combine(Path.GetTempPath(), "libred-bench", $"scratch-{Guid.NewGuid():N}.accdb");
         Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
         File.Copy(template, _path);
-        Database = JetDatabase.Open(_path, readOnly: false);
+        Database = BenchmarkDatabase.Open(_path, readOnly: false, mode);
         Engine = new QueryEngine(Database);
     }
 

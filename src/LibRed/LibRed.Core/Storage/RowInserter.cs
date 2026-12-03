@@ -39,7 +39,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
     /// <param name="validate">The caller's checks of the row, run once its ids are drawn (see <see cref="Table.Insert"/>).</param>
     /// <param name="reference">The caller's check of the row's references (see <see cref="Table.Insert"/>).</param>
     public void Insert(object?[] values, bool updateIndexes, object?[]? defaults = null, IReadOnlyList<int>? order = null,
-        Action<object?[]>? validate = null, Action<object?[]>? reference = null)
+        Action<object?[]>? validate = null, Func<object?[], LogicalIndexDef, string?>? reference = null)
     {
         JetFormatBase format = _channel.Format;
         RejectExplicitCalculatedValues(values, null);
@@ -87,22 +87,52 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         _channel.WritePage(pageNumber, page);
 
         // ACE writes the row before it gives the indexes its keys, and refuses a missing parent or a duplicate key
-        // only there — the refused row has taken its page by then (measured), which the statement's rollback frees.
-        if (updateIndexes)
-        {
-            if (reference is not null) _channel.CheckReferences(reference, values);
-            EnforceUniqueIndexes(values);
-        }
-
-        // Asked before the row's own entries go in, so an index "already has" a key only through another row.
-        HashSet<int> newKeys = updateIndexes ? IndexesGainingANewKey(values) : [];
+        // only there, at the index it is refused by — the refused row has taken its page, and the pages of the indexes
+        // ahead, by then (measured), which the statement's rollback gives back. MSysObjects' definition page, and the
+        // definition page of a table with no AutoNumber, are locked after them, in that order, once for every row a
+        // statement adds, after the last row's pages, as ACE locks them (measured: one row, and forty over several
+        // pages) — the counting left to the statement's end (CountAdded).
+        HashSet<int> newKeys = updateIndexes ? UpdateIndexes(values, new RowId(pageNumber, rowCount), reference) : [];
         if (counter) UpdateTdefCounters(format, tdef, values, generatedAutoNumbers, newKeys);
-        else if (_channel.LockForUpdate(_table.DefinitionPage, purpose: JetLockPurpose.DefinitionCounts))
-            UpdateTdefCounters(format, _channel.ReadPageShared(_table.DefinitionPage).Span.ToArray(), values, generatedAutoNumbers, newKeys);
-        if (updateIndexes)
-            UpdateIndexes(values, new RowId(pageNumber, rowCount));
-        _channel.RowAddedOrRemoved(_table.IsSystem);
+        // A system table's row is noted at once: the catalog's writers lock MSysObjects' definition page as they go.
+        if (_table.IsSystem || !_channel.CountAtStatementEnd(_table.DefinitionPage, newKeys, CountAdded))
+            CountAdded([newKeys], standing: 1, failed: false, last: true);
     }
+
+    /// <summary>Counts rows <see cref="Insert(object?[], bool, object?[], IReadOnlyList{int}, Action{object?[]}, Func{object?[], LogicalIndexDef, string?})"/>
+    /// added — <paramref name="rows"/>, for each, the real indexes it brought a new key to — once their pages are
+    /// written: MSysObjects' definition page first (<see cref="CatalogRewrite.RowAddedOrRemoved"/>), then, for a table
+    /// with no AutoNumber, the table's definition page in one write; a table with one counted each row as it drew its id
+    /// (<see cref="UpdateTdefCounters"/>). ACE's <c>INSERT</c> into a table with no AutoNumber tries the definition page
+    /// once and, refused, leaves the counts as the file has them (measured). Of a statement that
+    /// <paramref name="failed"/>, the rows it had finished with — the first <paramref name="standing"/> — are counted and
+    /// MSysObjects' page is left alone, as ACE's leaves it (measured).</summary>
+    private void CountAdded(IReadOnlyList<HashSet<int>> rows, int standing, bool failed, bool last)
+    {
+        // A system table's own counting comes first, as its writers have it: its row is noted after.
+        if (!failed && !_table.IsSystem) _channel.CatalogRewrite.RowAddedOrRemoved(systemTable: false, rewrite: last);
+        int counted = failed ? standing : rows.Count;
+        if (counted != 0 && !_table.Columns.Any(c => c.IsAutoNumber) && LockForCounts())
+        {
+            JetFormatBase format = _channel.Format;
+            byte[] tdef = _channel.ReadPageShared(_table.DefinitionPage).Span.ToArray();
+            TableDefinition.WriteRowCount(tdef, format, TableDefinition.ReadRowCount(tdef, format) + counted);
+            var gained = new Dictionary<int, int>();
+            for (int i = 0; i < counted; i++)
+                foreach (int root in rows[i]) gained[root] = gained.GetValueOrDefault(root) + 1;
+            WriteNewKeyCounts(tdef, gained);
+        }
+        if (!failed && _table.IsSystem) _channel.CatalogRewrite.RowAddedOrRemoved(systemTable: true, rewrite: false);
+    }
+
+    /// <summary>Locks the table's definition page for its counts (<see cref="JetLockPurpose.DefinitionCounts"/>): tried
+    /// once, false when another user holds it. A system table's is left to the commit — the statement's end, or the
+    /// transaction's <c>COMMIT</c> — where ACE's design changes lock the catalog tables' definition pages
+    /// (<see cref="PageChannel.LockAtCommit"/>): MSysObjects' is written there with the row counted on it, and takes
+    /// no rewrite beside (<see cref="CatalogRewrite.RowAddedOrRemoved"/>).</summary>
+    private bool LockForCounts() =>
+        _table.IsSystem && _channel.LockAtCommit(_table.DefinitionPage, counts: true)
+        || _channel.LockForUpdate(_table.DefinitionPage, purpose: JetLockPurpose.DefinitionCounts);
 
     /// <summary>
     /// Rewrites an existing row in place at its slot (page + row index preserved, matching Access, so
@@ -139,6 +169,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
     private void UpdateCore(RowId id, object?[] values, IReadOnlySet<int> changedColumns, byte[]? buffer)
     {
         JetFormatBase format = _channel.Format;
+        // The row's page first, before a long value's or an index's, as ACE locks them (measured, locking.md §4).
+        _channel.LockForUpdate(id.Page);
         RejectExplicitCalculatedValues(values, changedColumns);
         WrapBytes(values);
         EnforceNonNullKeys(values, changedColumns);
@@ -199,10 +231,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         // A chain goes back at once; a single-page value's page this empties is held, as a delete holds it (measured).
         foreach ((ColumnDef column, byte[] descriptor) in replaced)
             FreeLongValue(column, descriptor, releaseAtClose: true, JetLockPurpose.LongValueReplace);
-        // The page taken unwritten goes with the chain: free at once, or held to close (measured, page-05 §9.1).
-        if (unwritten.Count != 0 && (_channel.InUserTransaction
-            || !_channel.Allocator.FreeWhileAlone(() => { foreach (int page in unwritten) _channel.Allocator.Free(page); })))
-            foreach (int page in unwritten) _channel.Allocator.Release(page);
+        // The page taken unwritten goes with the chain: to the free map at the session's look (measured, page-05 §9.1).
+        foreach (int page in unwritten) _channel.Allocator.Release(page, atLook: true);
 
         PageBuffer srcPage = _channel.ReadPageShared(id.Page);
         // Written over the old row, as ACE writes it: its fixed bytes, its dropped columns' chunks and their bits
@@ -230,7 +260,13 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
                 out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
             DataPage.RelocatedRow target = DataPage.ResolveRelocation(
                 _channel, _table.DefinitionPage, sourceSlot, sourceBytes);
-            if (TryRewriteRowInPlace(target.Buffer.PageNumber, target.RowNumber, record)) return;
+            if (TryRewriteRowInPlace(target.Buffer.PageNumber, target.RowNumber, record, rewrite: true))
+            {
+                // The page holding the pointer is written with it, as it is: ACE's UPDATE of a relocated row writes
+                // both pages (measured).
+                _channel.WritePage(id.Page, srcPage.Span, parsed: null, rewrite: true);
+                return;
+            }
 
             // It has outgrown the page it was moved to as well, so it moves again. The old hidden row is
             // reclaimed first — through the same path a delete uses, and while the source slot still points at
@@ -242,7 +278,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         }
 
         // Normal row: rewrite in place if it still fits its page (row id preserved).
-        if (TryRewriteRowInPlace(id.Page, id.Row, record)) return;
+        if (TryRewriteRowInPlace(id.Page, id.Row, record, rewrite: true)) return;
 
         // It no longer fits: relocate the row to another page as a hidden ("deleted") record, and turn this
         // slot into a 4-byte forward pointer (row id preserved, so index entries stay valid) — Access's own
@@ -320,8 +356,11 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
 
     /// <summary>Rewrites the row at (page, slot) in place, repacking the page from the end in slot order so
     /// every row id is preserved and each slot keeps its flags (plus <paramref name="addFlags"/> on the
-    /// target). Returns false without writing if the row no longer fits the page.</summary>
-    private bool TryRewriteRowInPlace(int pageNumber, int slot, byte[] record, RowSlotFlags addFlags = RowSlotFlags.None)
+    /// target). Returns false without writing if the row no longer fits the page. <paramref name="rewrite"/>: the
+    /// page is written though the row comes out as it was (<see cref="PageChannel.WritePage(int, ReadOnlySpan{byte}, object?, bool)"/>)
+    /// — an UPDATE's row, whose page ACE writes, its slot one higher, when no byte differs (measured, locking.md §4).</summary>
+    private bool TryRewriteRowInPlace(int pageNumber, int slot, byte[] record, RowSlotFlags addFlags = RowSlotFlags.None,
+        bool rewrite = false)
     {
         JetFormatBase format = _channel.Format;
         // Pool the transient working page: read into a rented buffer, repack in place, write back, return it —
@@ -350,7 +389,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             flags[slot] |= addFlags;
 
             if (!DataPage.LayRows(page.AsSpan(0, format.PageSize), format, rows, flags)) return false;
-            _channel.WritePage(pageNumber, page.AsSpan(0, format.PageSize));
+            _channel.WritePage(pageNumber, page.AsSpan(0, format.PageSize), parsed: null, rewrite);
             return true;
         }
         finally { ArrayPool<byte>.Shared.Return(page); }
@@ -375,33 +414,32 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
                 $"Data page {pageNumber} declares room for a {record.Length}-byte row, but its rows leave none.");
 
     /// <summary>
-    /// Deletes the row at <paramref name="id"/> and reclaims its space, then counts it on the definition page
-    /// (<see cref="CountRemoved"/>). The caller removes the row's index entries first. A relocated row's hidden target is
-    /// reclaimed too, and its long values are freed as ACE frees a delete's (see <see cref="FreeLongValue"/>). A page
-    /// whose last live row this was is released outright (<see cref="WriteReclaimedPage"/>).
+    /// Deletes the row at <paramref name="id"/>: reclaims its space, removes its entry from every index, frees its long
+    /// values as ACE frees a delete's (see <see cref="FreeLongValue"/>), then counts it on the definition page
+    /// (<see cref="CountRemoved"/>) — in that order, as ACE's <c>DELETE</c> locks a row's pages: the data page — a
+    /// relocated row's pointer page, then the page it was moved to — and the table's usage-map page when the page's
+    /// free bit changes; each index's path, in index order; the first page of each chained long value, and the
+    /// column's usage-map page; one row after another (measured, locking.md §4). A relocated row's hidden target is
+    /// reclaimed too. A page whose last live row this was is released outright (<see cref="WriteReclaimedPage"/>).
     /// </summary>
     /// <param name="id">The row.</param>
+    /// <param name="values">The row's values, which its index keys are made of.</param>
     /// <param name="atStatementEnd">The row is one of those a statement deletes from a table it opened: inside the
     /// statement its counting is left to the statement's end, which counts all its rows of the table at once, as ACE's
     /// DELETE counts them (<see cref="PageChannel.CountAtStatementEnd"/>). Outside a statement, and otherwise, the row is
     /// counted now.</param>
-    public void Delete(RowId id, bool atStatementEnd = false)
+    public void Delete(RowId id, object?[] values, bool atStatementEnd = false)
     {
         JetFormatBase format = _channel.Format;
 
-        // Free the deleted row's long values — a chained value's pages at once, a packed value held until close,
-        // as ACE frees them.
+        // The row's page first, before an index's or a long value's, as ACE locks them (measured).
+        _channel.LockForUpdate(id.Page);
         byte[] rowBytes = ReadRowBytes(id);
         var oldDescriptors = RowCodec.LongValueDescriptors(_table, format, rowBytes);
 
-        // Which real indexes this row was the LAST holder of a key for. Asked before the row goes, and with
-        // the row itself excluded, so the answer is "does another row still carry this key" either way —
-        // the caller may or may not have removed this row's entries yet.
+        // Which real indexes this row was the LAST holder of a key for. Asked before the row and its entries go, with
+        // the row itself excluded, so the answer is "does another row still carry this key".
         HashSet<int> lastKeyLost = IndexesLosingTheirLastKey(format, rowBytes, id);
-        foreach (ColumnDef column in _table.Columns)
-            if ((column.Type is JetDataType.Memo or JetDataType.Ole || column.HasLongValueMap)
-                && oldDescriptors.TryGetValue(column.Index, out byte[]? d))
-                FreeLongValue(column, d, releaseAtClose: true, JetLockPurpose.LongValueRemove);
 
         byte[] page = ArrayPool<byte>.Shared.Rent(format.PageSize);
         try
@@ -439,13 +477,28 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         }
         finally { ArrayPool<byte>.Shared.Return(page); }
 
+        // Its index entries next, in index order, then its long values — a chained value's pages given back at once, a
+        // packed value held until close, as ACE frees them.
+        var tree = new IndexTree(_channel, _table);
+        foreach (IndexDef index in _table.RealIndexes)
+            tree.DeleteEntry(index, values, id);
+        foreach (ColumnDef column in _table.Columns)
+            if ((column.Type is JetDataType.Memo or JetDataType.Ole || column.HasLongValueMap)
+                && oldDescriptors.TryGetValue(column.Index, out byte[]? d))
+                FreeLongValue(column, d, releaseAtClose: true, JetLockPurpose.LongValueRemove);
+
         if (!atStatementEnd || !_channel.CountAtStatementEnd(_table.DefinitionPage, lastKeyLost, CountRemoved))
-            CountRemoved([lastKeyLost]);
+            CountRemoved([lastKeyLost], standing: 1, failed: false, last: true);
     }
 
     /// <summary>Counts rows <see cref="Delete"/> removed on the table's definition page — <paramref name="rows"/>, for
-    /// each, the real indexes it was the last holder of a key in — in one write, after their pages.</summary>
-    private void CountRemoved(IReadOnlyList<HashSet<int>> rows)
+    /// each, the real indexes it was the last holder of a key in — in one write, after their pages. Of a statement that
+    /// <paramref name="failed"/>, the first <paramref name="standing"/> are rows it had finished with, counted whole,
+    /// and of a row after them — one it was refused at, by a relationship — the index entries are counted and the row
+    /// is not: ACE's <c>DELETE</c> of five rows refused at the fourth leaves the row count three lower and each
+    /// counting index's total four lower, with all five rows there (measured); MSysObjects' definition page is then
+    /// left alone.</summary>
+    private void CountRemoved(IReadOnlyList<HashSet<int>> rows, int standing, bool failed, bool last)
     {
         if (rows.Count == 0) return;
         JetFormatBase format = _channel.Format;
@@ -455,13 +508,16 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         // page once; another user holding it, the rows go all the same and the counts are left as the file has them —
         // the row count too high by the rows deleted, and each index's total with it, for good: a later statement
         // counts on from the file's value, and no close puts it right (measured).
-        _channel.RowAddedOrRemoved(_table.IsSystem);
+        if (!failed) _channel.CatalogRewrite.RowAddedOrRemoved(_table.IsSystem, rewrite: last && !_table.IsSystem);
         byte[] tdef = ArrayPool<byte>.Shared.Rent(format.PageSize);
         try
         {
-            if (!_channel.LockForUpdate(_table.DefinitionPage, purpose: JetLockPurpose.DefinitionCounts)) return;
+            if (!LockForCounts()) return;
             _channel.ReadPage(_table.DefinitionPage, tdef);
-            TableDefinition.WriteRowCount(tdef, format, TableDefinition.ReadRowCount(tdef, format) - rows.Count);
+            // Never below 0: a count a failed DELETE left too low stops there, as ACE's does (measured: a count of 2
+            // over five rows reads 0 after a DELETE of all five, and after a second DELETE refused at its fourth row).
+            TableDefinition.WriteRowCount(tdef, format,
+                Math.Max(0, TableDefinition.ReadRowCount(tdef, format) - (failed ? standing : rows.Count)));
 
             // ACE's index entry counts on delete, measured against a DAO delete of the same row
             // (ComplexDeleteByteParityProbeTest): the TOTAL count (+0) drops by one on every real index, and
@@ -525,7 +581,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             if (owned.Page == 0) continue;
             definition.LongValueFreeMaps.TryGetValue(columnId, out (int Row, int Page) free);
             foreach (int page in maps.PagesInMap(owned.Row, owned.Page).ToList())
-                ReleaseLongValuePage(page, owned, free, releaseAtClose: true);
+                ReleaseLongValuePage(page, owned, free, atLook: false);
         }
 
         IndexDef[] realIndexes = [.. _table.Indexes.GroupBy(i => i.RealIndexOrdinal).Select(g => g.First())];
@@ -533,44 +589,77 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         foreach (IndexDef index in realIndexes)
             tree.Empty(index);
 
+        // Its counters after the pages it gives back — inside a caller's transaction, at its COMMIT, as ACE's emptying
+        // DELETE there locks the definition page at COMMIT (measured).
+        if (!_channel.CountAtStatementEnd(_table.DefinitionPage, [], CountEmptied))
+            CountEmptied([], standing: 0, failed: false, last: true);
+    }
+
+    /// <summary>Writes the counts of a table <see cref="Truncate"/> emptied: no row, and no entry in any index. A
+    /// statement that <paramref name="failed"/> keeps nothing of it.</summary>
+    private void CountEmptied(IReadOnlyList<HashSet<int>> rows, int standing, bool failed, bool last)
+    {
+        if (failed) return;
+        JetFormatBase format = _channel.Format;
         byte[] tdef = ArrayPool<byte>.Shared.Rent(format.PageSize);
         try
         {
-            // Its counters: locked, then read (see Insert) — tried once, after the pages it gives back, as ACE's emptying
-            // DELETE tries it; another user holding it, the rows go all the same and the counts are left as the file has
-            // them (measured), as a row-by-row delete's are.
+            // Its counters: locked, then read (see Insert) — tried once, as ACE's emptying DELETE tries it; another user
+            // holding it, the rows go all the same and the counts are left as the file has them (measured), as a
+            // row-by-row delete's are.
             if (!_channel.LockForUpdate(_table.DefinitionPage, purpose: JetLockPurpose.DefinitionCounts)) return;
             _channel.ReadPage(_table.DefinitionPage, tdef);
             TableDefinition.WriteRowCount(tdef, format, 0);
-            foreach (IndexDef index in realIndexes)
+            foreach (IndexDef index in _table.Indexes.GroupBy(i => i.RealIndexOrdinal).Select(g => g.First()))
                 TableDefinition.WriteIndexCounts(tdef, format, index.RealIndexOrdinal, 0, 0);
             WriteDefinitionCounters(tdef.AsSpan(0, format.PageSize));
         }
         finally { ArrayPool<byte>.Shared.Return(tdef); }
     }
 
-    /// <summary>Counts an UPDATE's key change in <paramref name="index"/>'s statistics as ACE does (verified): the
+    /// <summary>Counts an UPDATE's key move in <paramref name="index"/>'s statistics as ACE does (verified): the
     /// total drops by one, as on a delete, and the unique count is then held to no more than the total. Whether the
-    /// old key had another holder does not matter, and the new key advances nothing. A total already reading 0 is
-    /// left alone, as a delete leaves it — and then the definition page is not locked at all, as ACE's key-moving UPDATE
-    /// of such an index does not try it (measured). Otherwise it is tried once, as ACE's UPDATE tries it, and another
+    /// old key had another holder does not matter, the new key advances nothing, and a key set to the value it holds
+    /// is counted as one that moved (measured: <c>SET A = A</c> takes an index on <c>A</c> from 1024 and 1024 to 1023
+    /// and 1023). A total already reading 0 is
+    /// left alone, as a delete leaves it — and with no other to count the definition page is not locked at all, as ACE's
+    /// UPDATE of such an index does not try it (measured). Otherwise it is tried once, as ACE's UPDATE tries it, and another
     /// user holding it leaves the counts as the file has them, as a delete's are (see <see cref="Delete"/>); granted,
-    /// they go with the statement's batch, as ACE's do (measured).</summary>
-    public void CountKeyMoved(IndexDef index)
+    /// they go with the statement's batch, as ACE's do (measured). <paramref name="atStatementEnd"/> leaves the counting
+    /// to the statement's end, where every key it moved in the table is counted in one write: ACE's UPDATE locks the
+    /// definition page once, last, after every row's pages (measured).</summary>
+    public void CountKeyMoved(IndexDef index, bool atStatementEnd)
     {
+        HashSet<int> moved = [index.RealIndexOrdinal];
+        if (!atStatementEnd || !_channel.CountAtStatementEnd(_table.DefinitionPage, moved, CountKeysMoved))
+            CountKeysMoved([moved], standing: 1, failed: false, last: true);
+    }
+
+    /// <summary>Counts key moves on the table's definition page (<see cref="CountKeyMoved"/>) —
+    /// <paramref name="moves"/>, for each, the real index it was in — in one write. An <c>UPDATE</c> that
+    /// <paramref name="failed"/> keeps none: its rows are undone with it.</summary>
+    private void CountKeysMoved(IReadOnlyList<HashSet<int>> moves, int standing, bool failed, bool last)
+    {
+        if (failed) return;
         JetFormatBase format = _channel.Format;
-        // A zero total is never raised again but by building the index, so the page as it stands answers that.
-        if (TableDefinition.ReadIndexCounts(_channel.ReadPageShared(_table.DefinitionPage).Span, format, index.RealIndexOrdinal).Total == 0)
+        // A zero total is never raised again but by building the index, so the page as it stands answers that: ACE
+        // judges it from the page as the file has it at the statement (measured).
+        PageBuffer asItStands = _channel.ReadPageShared(_table.DefinitionPage);
+        if (moves.All(move => move.All(ordinal => TableDefinition.ReadIndexCounts(asItStands.Span, format, ordinal).Total == 0)))
             return;
         byte[] tdef = ArrayPool<byte>.Shared.Rent(format.PageSize);
         try
         {
             // Its counters: locked, then read (see Insert).
-            if (!_channel.LockForUpdate(_table.DefinitionPage, purpose: JetLockPurpose.DefinitionCounts)) return;
+            if (!LockForCounts()) return;
             _channel.ReadPage(_table.DefinitionPage, tdef);
-            (int total, int unique) = TableDefinition.ReadIndexCounts(tdef, format, index.RealIndexOrdinal);
-            if (total == 0) return;
-            TableDefinition.WriteIndexCounts(tdef, format, index.RealIndexOrdinal, total - 1, Math.Min(unique, total - 1));
+            foreach (HashSet<int> move in moves)
+                foreach (int ordinal in move)
+                {
+                    (int total, int unique) = TableDefinition.ReadIndexCounts(tdef, format, ordinal);
+                    if (total == 0) continue;
+                    TableDefinition.WriteIndexCounts(tdef, format, ordinal, total - 1, Math.Min(unique, total - 1));
+                }
             WriteDefinitionCounters(tdef.AsSpan(0, format.PageSize));
         }
         finally { ArrayPool<byte>.Shared.Return(tdef); }
@@ -589,9 +678,13 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         // With a long-value reader, because these values are handed to the index key encoder: a Memo column IS
         // indexable, and decoded without the reader it comes back as its 12-byte on-disk descriptor, which the
         // encoder's text path casts to string and dies on. A decode that feeds a key needs the value the
-        // column holds, not the pointer to it.
+        // column holds, not the pointer to it. Only the columns an index has: a long value no key is made of is not
+        // read, as ACE's DELETE reads none it only removes (measured, locking.md §4).
+        bool[] keys = new bool[_table.Columns.Max(c => c.Index) + 1];
+        foreach (IndexDef index in _table.Indexes)
+            foreach (var key in index.Columns) keys[key.Column.Index] = true;
         object?[] values = new RowCodec(_table.Columns, format, _table.VariableColumnCount,
-            columnIdHighWater: _table.ColumnIdHighWater, longValues: new LongValueStore(_channel)).Decode(rowBytes);
+            columnIdHighWater: _table.ColumnIdHighWater, longValues: new LongValueStore(_channel), decode: keys).Decode(rowBytes);
         var writer = new IndexTree(_channel, _table);
         foreach (IndexDef index in _table.Indexes.GroupBy(i => i.RealIndexOrdinal).Select(g => g.First()))
         {
@@ -751,12 +844,13 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
     /// the last value on it (<see cref="ReleasePackedValue"/>).
     /// </summary>
     /// <remarks>
-    /// Measured against ACE: a chained value's pages are set in the global free map at once, whether an UPDATE
-    /// replaced the value or a DELETE removed its row — by a statement on its own, with no other user connected. Inside
-    /// a user's transaction, or with another user connected, they are held until close as a packed value's page an
-    /// UPDATE or a DELETE empties always is (<paramref name="releaseAtClose"/>, see <see cref="PageAllocator.Release"/>).
+    /// Measured against ACE: a chained value's pages are set in the global free map when the session looks at the
+    /// global maps with no other user connected (<see cref="PageAllocator.Look"/>), whether an UPDATE replaced the
+    /// value or a DELETE removed its row — as the statement ends, when it is one on its own; a packed value's page an
+    /// UPDATE or a DELETE empties is held until close (<paramref name="releaseAtClose"/>, see
+    /// <see cref="PageAllocator.Release"/>).
     /// A chained value is given back under this user's exclusive lock on its first page, for
-    /// <paramref name="purpose"/> (<see cref="PageChannel.LockPage"/>).
+    /// <paramref name="purpose"/> (<see cref="ConnectionLocks.LockPage"/>).
     /// </remarks>
     private void FreeLongValue(ColumnDef column, byte[] descriptor, bool releaseAtClose, JetLockPurpose purpose)
     {
@@ -781,7 +875,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         // The chain's first page is locked exclusively before the chain is read and given back, as ACE's writer locks it
         // (measured): another user reading the value refuses an UPDATE with 3202, and a DELETE goes ahead without it and
         // leaves the chain where it is — still allocated, still the column's — as ACE's does (locking.md §4).
-        if (!_channel.LockPage(valuePage, purpose, out bool alone)) return;
+        if (!_channel.Locks.LockPage(valuePage, purpose, out bool alone)) return;
         try
         {
             var reader = new LongValueStore(_channel);
@@ -797,27 +891,25 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             // Validation above completes before the first free-map or page mutation, so a malformed chain cannot
             // partially free. The writes themselves are atomic under the caller's transaction (the engine opens
             // one per statement); a direct Core caller without one gets no more than any other multi-page write.
-            // Free at once only from a statement on its own with nobody else connected — ACE's probe of the other
-            // users' bytes held while page 1 is locked and read — and page 1 had; otherwise held to close (measured,
+            // Given to the free map when the session looks at the global maps (PageAllocator.Look): as a statement on
+            // its own ends, after the definition page it counts on, with nobody else connected and page 1 had — and
+            // otherwise at its next look that is granted, or put in the released map by its close (measured,
             // page-05 §9.1).
-            if (_channel.InUserTransaction
-                || !_channel.Allocator.FreeWhileAlone(() => { foreach (int page in pages) ReleaseLongValuePage(page, owned, free, releaseAtClose: false); }))
-                foreach (int page in pages)
-                    ReleaseLongValuePage(page, owned, free, releaseAtClose: true);
+            foreach (int page in pages) ReleaseLongValuePage(page, owned, free, atLook: true);
         }
         finally
         {
-            // Outside a statement the lock was this write's alone, and goes with it (PageChannel.LockPage).
-            if (alone) _channel.UnlockPage(valuePage, exclusive: true);
+            // Outside a statement the lock was this write's alone, and goes with it (ConnectionLocks.LockPage).
+            if (alone) _channel.Locks.UnlockPage(valuePage, exclusive: true);
         }
     }
 
-    /// <summary>Gives a long-value page back — held until close or free at once — and clears it from the
-    /// column's owned map and, where the column has one, its free map.</summary>
-    private void ReleaseLongValuePage(int page, (int Row, int Page) owned, (int Row, int Page) free, bool releaseAtClose)
+    /// <summary>Gives a long-value page back — held until close, or with <paramref name="atLook"/> until the session's
+    /// next look at the global maps (<see cref="PageAllocator.Release"/>) — and clears it from the column's owned map
+    /// and, where the column has one, its free map.</summary>
+    private void ReleaseLongValuePage(int page, (int Row, int Page) owned, (int Row, int Page) free, bool atLook)
     {
-        if (releaseAtClose) _channel.Allocator.Release(page);
-        else _channel.Allocator.Free(page);
+        _channel.Allocator.Release(page, atLook: atLook);
         _usageMaps.SetBit(owned.Row, owned.Page, page, set: false);
         if (free.Page != 0) _usageMaps.SetBit(free.Row, free.Page, page, set: false);
     }
@@ -888,7 +980,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         // map and allocated in the global one, and the column's next value takes a fresh page all the same
         // (measured). A chained value's pages are freed as usual — ACE does that for such a column too.
         if (free.Page == 0) return;
-        ReleaseLongValuePage(pageNumber, owned, free, releaseAtClose);
+        ReleaseLongValuePage(pageNumber, owned, free, atLook: !releaseAtClose);
     }
 
     /// <summary>Rejects the insert if a primary-key or WITH DISALLOW NULL index would get a Null in any of its
@@ -905,75 +997,80 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         }
     }
 
-    /// <summary>Rejects the insert if a UNIQUE or PRIMARY index would gain a duplicate key. A row with a
-    /// null in any of a unique index's columns is skipped — Jet treats nulls as distinct, so a unique index
-    /// allows multiple nulls (verified vs ACE). An insert's runs once its row is written, before its index entries,
-    /// as ACE's does; the statement's transaction undoes the row.</summary>
-    private void EnforceUniqueIndexes(object?[] values, int? excludePointer = null, IReadOnlySet<int>? changedColumns = null)
+    /// <summary>Rejects an update if a UNIQUE or PRIMARY index on a column in <paramref name="changedColumns"/> would
+    /// gain a duplicate key (<see cref="EnforceUnique"/>).</summary>
+    private void EnforceUniqueIndexes(object?[] values, int excludePointer, IReadOnlySet<int> changedColumns)
     {
         IndexTree? writer = null;
         foreach (IndexDef index in _table.RealIndexes.Where(i => i.IsUnique))
+            if (index.Columns.Any(c => changedColumns.Contains(c.Column.Index)))
+                EnforceUnique(writer ??= new IndexTree(_channel, _table), index, values, excludePointer, gained: null);
+    }
+
+    /// <summary>Rejects the row if <paramref name="index"/>, a UNIQUE or PRIMARY index, holds its key under another
+    /// row — one other than <paramref name="excludePointer"/>, an updated row's own. A row with a null in any of the
+    /// index's columns is let through — Jet treats nulls as distinct, so a unique index allows multiple nulls
+    /// (verified vs ACE). An inserted row's refusal counts the keys it had <paramref name="gained"/> the indexes ahead
+    /// (<see cref="CountKeysGained"/>).</summary>
+    private void EnforceUnique(IndexTree writer, IndexDef index, object?[] values, int? excludePointer, HashSet<int>? gained)
+    {
+        if (HasNullKey(index, values) || !writer.KeyExists(index, values, excludePointer)) return;
+        if (gained is not null) CountKeysGained(gained);
+        throw new ConstraintViolationException(
+            $"Cannot {(excludePointer is null ? "insert into" : "update")} '{_table.Name}': a row with the same {(index.IsPrimaryKey ? "primary key" : "unique key")} " +
+            $"already exists (index '{index.Name}').",
+            index.Name,
+            index.IsPrimaryKey);
+    }
+
+    /// <summary>Runs <paramref name="reference"/>, the caller's check of a row's reference, for each relationship of
+    /// the table whose key is stored in <paramref name="index"/> — the logical indexes over it that are a
+    /// relationship's outgoing end — as the row's key is about to go into that index, where ACE looks the parent up
+    /// (<see cref="PageChannel.CheckReference"/>; measured, locking.md §4). A refusal is thrown with the caller's
+    /// text, an inserted row's once the keys it had <paramref name="gained"/> the indexes ahead are counted
+    /// (<see cref="CountKeysGained"/>).</summary>
+    internal void CheckReferences(IndexDef index, object?[] values, Func<object?[], LogicalIndexDef, string?> reference,
+        HashSet<int>? gained)
+    {
+        foreach (LogicalIndexDef relationship in _table.LogicalIndexes)
         {
-            if (changedColumns is not null && !index.Columns.Any(c => changedColumns.Contains(c.Column.Index))) continue;
-            if (HasNullKey(index, values)) continue; // nulls are distinct — multiple allowed
-            writer ??= new IndexTree(_channel, _table);
-            if (!writer.KeyExists(index, values, excludePointer)) continue;
-            if (excludePointer is null) CountKeysBeforeRefusal(index, values);
-            throw new ConstraintViolationException(
-                $"Cannot {(excludePointer is null ? "insert into" : "update")} '{_table.Name}': a row with the same {(index.IsPrimaryKey ? "primary key" : "unique key")} " +
-                $"already exists (index '{index.Name}').",
-                index.Name,
-                index.IsPrimaryKey);
+            if (relationship.RealIndexOrdinal != index.RealIndexOrdinal
+                || relationship.ForeignKeyType is not (ForeignKeyType.Outgoing or ForeignKeyType.OutgoingNoIndex))
+                continue;
+            if (_channel.CheckReference(reference, values, relationship) is not { } refusal) continue;
+            if (gained is not null) CountKeysGained(gained);
+            throw new InvalidOperationException(refusal);
         }
     }
 
-    /// <summary>Adds the new row to every index B-tree (deduped by root page, since relationship
-    /// indexes share a real index's data) so indexed lookups — and Access — find it.</summary>
-    private void UpdateIndexes(object?[] values, RowId rowId)
+    /// <summary>Gives the new row's key to every index B-tree (deduped by root page, since relationship indexes share
+    /// a real index's data), in the table's index order, so indexed lookups — and Access — find it. At each index, as
+    /// ACE does there (measured): the row's reference through a relationship of that index is checked
+    /// (<see cref="CheckReferences"/>), a unique index is asked whether it holds the key
+    /// (<see cref="EnforceUnique"/>), and the entry is added. Returns the root pages of the indexes the row brought a
+    /// key they did not hold — the ones whose unique-entry count advances (verified vs ACE: a key equal to one already
+    /// in the index, collation included, adds nothing; a key whose last row was deleted counts again; a Null key counts
+    /// like any other, except in an IGNORE NULL index, which does not hold it; a unique index may hold a key with a
+    /// Null in it more than once, and a repeat adds nothing). A row refused at an index has counted the keys it gave
+    /// the indexes ahead of it (measured: a missing parent counts the primary key ahead of the relationship's index; a
+    /// duplicate key counts nothing ahead of the primary key it fails at).</summary>
+    private HashSet<int> UpdateIndexes(object?[] values, RowId rowId, Func<object?[], LogicalIndexDef, string?>? reference)
     {
         var writer = new IndexTree(_channel, _table);
+        var gained = new HashSet<int>();
         foreach (IndexDef index in _table.RealIndexes)
         {
+            if (reference is not null) CheckReferences(index, values, reference, gained);
+            bool nullKey = HasNullKey(index, values);
             // WITH IGNORE NULL: a row with a null in any indexed column is not added to this index.
-            if (index.IgnoreNulls && HasNullKey(index, values)) continue;
+            if (index.IgnoreNulls && nullKey) continue;
+            // Asked before the row's own entry goes in, so an index "already has" a key only through another row. A
+            // unique key without a Null is new once it is not refused.
+            if (index.IsUnique && !nullKey) EnforceUnique(writer, index, values, excludePointer: null, gained);
+            if (index.IsUnique && !nullKey || !writer.KeyExists(index, values)) gained.Add(index.RootPage);
             writer.AddEntry(index, values, rowId);
         }
-    }
-
-    /// <summary>
-    /// The root pages of the indexes the row brings a key they do not hold yet — the ones whose unique-entry count
-    /// advances (verified vs ACE: a key equal to one already in the index, collation included, adds nothing; a key
-    /// whose last row was deleted counts again; a Null key counts like any other, except in an IGNORE NULL index,
-    /// which does not hold it). A unique index is no exception: it may hold a key with a Null in it more than
-    /// once, and a repeat adds nothing (measured, whole-file diff — WholeFileParityProbeTest: two more rows with a
-    /// Null in a unique index's column left its count at 1). A unique key without a Null cannot be there already,
-    /// so only one with a Null is looked up — unless the row is <paramref name="refusedAt"/> an index: then only the
-    /// indexes ACE gives the key before refusing it count, the real indexes taken in order up to that one, or to an
-    /// earlier one that refuses it first — a unique index holding the key, or a primary or required one meeting a
-    /// Null (measured: a missing parent counts the primary key ahead of the relationship's index; a duplicate key
-    /// counts nothing ahead of the primary key it fails at).
-    /// </summary>
-    private HashSet<int> IndexesGainingANewKey(object?[] values, IndexDef? refusedAt = null)
-    {
-        var gaining = new HashSet<int>();
-        IndexTree? writer = null;
-        foreach (IndexDef index in refusedAt is null ? _table.RealIndexes : _table.RealIndexes.OrderBy(i => i.RealIndexOrdinal))
-        {
-            bool nullKey = HasNullKey(index, values);
-            if (refusedAt is not null
-                && (index.RealIndexOrdinal >= refusedAt.RealIndexOrdinal || nullKey && (index.IsPrimaryKey || index.Required)))
-                break;
-            if (index.IgnoreNulls && nullKey) continue;
-            if (index.IsUnique && !nullKey && refusedAt is null)
-            {
-                gaining.Add(index.RootPage);
-                continue;
-            }
-            writer ??= new IndexTree(_channel, _table);
-            if (!writer.KeyExists(index, values)) gaining.Add(index.RootPage);
-            else if (index.IsUnique && !nullKey) break;
-        }
-        return gaining;
+        return gained;
     }
 
     private static bool HasNullKey(IndexDef index, object?[] values) =>
@@ -1305,7 +1402,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         // The counter is four bytes. A fixed column of another width carrying the AutoNumber flag — a damaged
         // descriptor — cannot hold it: ACE draws the id all the same and then refuses the row, explicit value or not
         // (measured on Integer, Currency and Date/Time columns; Single and Long, four bytes, take theirs). A random
-        // AutoNumber draws no id, so it is left as it was.
+        // AutoNumber's row does not take the id drawn, so it is left as it was.
         static bool CannotHoldTheCounter(ColumnDef column) =>
             column.IsFixedLength && column.Type != JetDataType.Boolean && column.Length != sizeof(int)
             && !column.IsRandomAutoNumber;
@@ -1329,24 +1426,20 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             if (column.IsAutoNumber && column.Type != JetDataType.Complex
                 && (values[column.Index] is null or DBNull || CannotHoldTheCounter(column)))
             {
-                if (column.IsRandomAutoNumber)
-                    // "Random" AutoNumber (DefaultValue = GenUniqueID()): a random Int32, independent of the
-                    // sequential counter. Access relies on the PK's uniqueness to reject the rare collision.
-                    values[column.Index] = RandomAutoNumber();
-                else
-                {
-                    // Next id = last-assigned + increment. On a fresh table the last value (0x14) is
-                    // Seed-Increment, so the first assigned id is the Seed. The addition is deliberately
-                    // unchecked: past int.MaxValue the counter wraps to int.MinValue and keeps going, which
-                    // is exactly what ACE does (no overflow error exists — see AceAutoNumberOverflowProbeTest).
-                    highWater = unchecked(highWater + column.Increment);
-                    _channel.KeepThroughRollback(_table.DefinitionPage, format.TdefLastAutoNumberOffset, highWater);
-                    if (CannotHoldTheCounter(column))
-                        throw new InvalidOperationException(
-                            $"The field '{column.Name}' is too small to accept the amount of data you attempted to add.");
-                    values[column.Index] = highWater;
-                    generated[column.Index] = true;
-                }
+                // Next id = last-assigned + increment. On a fresh table the last value (0x14) is
+                // Seed-Increment, so the first assigned id is the Seed. The addition is deliberately
+                // unchecked: past int.MaxValue the counter wraps to int.MinValue and keeps going, which
+                // is exactly what ACE does (no overflow error exists — see AceAutoNumberOverflowProbeTest).
+                highWater = unchecked(highWater + column.Increment);
+                _channel.KeepThroughRollback(_table.DefinitionPage, format.TdefLastAutoNumberOffset, highWater);
+                if (CannotHoldTheCounter(column))
+                    throw new InvalidOperationException(
+                        $"The field '{column.Name}' is too small to accept the amount of data you attempted to add.");
+                // A "Random" AutoNumber (DefaultValue = GenUniqueID()) counts on the same counter as a sequential
+                // one — ACE advances 0x14 by the increment for each id it draws (measured) — and the row takes a
+                // random Int32 in place of the count. Access relies on the PK's uniqueness to reject the rare collision.
+                values[column.Index] = column.IsRandomAutoNumber ? RandomAutoNumber() : highWater;
+                generated[column.Index] = true;
             }
         return generated;
     }
@@ -1421,22 +1514,21 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             // Complex columns are AutoNumbers on their own 0x1C counter, handled above; they must not touch
             // the table's ordinary one or a row would burn an id from both.
             if (column.Type == JetDataType.Complex) continue;
-            // A "Random" AutoNumber leaves the high-water at its default (Access ignores 0x14 for it — verified:
-            // a UI-authored Random AutoNumber reads last-value 0). Advancing it would be meaningless (random ids
-            // don't form a monotone sequence) and diverge from Access's on-disk state.
-            if (column.IsRandomAutoNumber) continue;
+            int highWater = TableDefinition.ReadLastAutoNumber(tdef, format);
+            bool drawn = generatedAutoNumbers?[column.Index] == true;
             // The counter is a value's first four bytes. On a Text, OLE or Single column that carries the AutoNumber
             // flag — a damaged descriptor — ACE takes them from the UTF-16 text, zero-padded, from the binary value,
             // or from the float (measured: "Street" sets 0x14 to 0x00740053, "A" to 65, bytes 01 02 03 04 05 06 to
-            // 0x04030201, 0.25 to 0x3E800000).
-            int assigned = value switch
+            // 0x04030201, 0.25 to 0x3E800000). A "Random" AutoNumber's drawn id is not the counter: the counter
+            // moves on by the increment, as a sequential one's does, whatever random value the row took (measured:
+            // two INSERTs take 0x14 from 0 to 2, and one in a transaction writes it early as a sequential one's).
+            int assigned = drawn && column.IsRandomAutoNumber ? unchecked(highWater + column.Increment) : value switch
             {
                 string text => (text.Length > 0 ? text[0] : 0) | (text.Length > 1 ? text[1] << 16 : 0),
                 float single => BitConverter.SingleToInt32Bits(single),
                 byte[] bytes => bytes.Take(4).Select((b, i) => b << (8 * i)).Aggregate(0, (counter, b) => counter | b),
                 _ => Convert.ToInt32(value, CultureInfo.InvariantCulture),
             };
-            int highWater = TableDefinition.ReadLastAutoNumber(tdef, format);
             // An id this insert *generated* always becomes the new high-water: it came from 0x14 + increment,
             // so it is by construction the next value in the sequence. That includes the wrap past
             // int.MaxValue (or int.MinValue for a descending counter), where the new id compares as going
@@ -1452,8 +1544,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             // counter and the next auto id collides with an existing row ("duplicate values in the
             // index/primary key"). LibRed's monotone rule is immune — verified both sides in
             // AutoNumberSeed[Immunity]Tests.
-            bool advances = generatedAutoNumbers?[column.Index] == true
-                || (column.Increment >= 0 ? assigned > highWater : assigned < highWater);
+            bool advances = drawn || (column.Increment >= 0 ? assigned > highWater : assigned < highWater);
             int newHighWater = advances ? assigned : highWater;
             if (advances)
                 TableDefinition.WriteLastAutoNumber(tdef, format, assigned);
@@ -1465,11 +1556,12 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             column.Seed = unchecked(newHighWater + column.Increment);
         }
 
-        WriteNewKeyCounts(tdef, newKeys);
+        WriteNewKeyCounts(tdef, newKeys.ToDictionary(root => root, _ => 1));
     }
 
-    /// <summary>Counts a new key on each real index in <paramref name="newKeys"/> and writes the definition page.</summary>
-    private void WriteNewKeyCounts(byte[] tdef, HashSet<int> newKeys)
+    /// <summary>Counts the new keys each real index gained — <paramref name="newKeys"/>, by root page — and writes the
+    /// definition page.</summary>
+    private void WriteNewKeyCounts(byte[] tdef, Dictionary<int, int> newKeys)
     {
         JetFormatBase format = _channel.Format;
         // One count per real index, so a relationship's logical index sharing a real one does not advance it twice.
@@ -1479,9 +1571,9 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         {
             if (seen[..count].Contains(index.RealIndexOrdinal)) continue;
             seen[count++] = index.RealIndexOrdinal;
-            if (!newKeys.Contains(index.RootPage)) continue; // excluded from the index, or its key already there
+            if (!newKeys.TryGetValue(index.RootPage, out int keys)) continue; // excluded from the index, or its key already there
             (int total, int unique) = TableDefinition.ReadIndexCounts(tdef, format, index.RealIndexOrdinal);
-            TableDefinition.WriteIndexCounts(tdef, format, index.RealIndexOrdinal, total, unique + 1);
+            TableDefinition.WriteIndexCounts(tdef, format, index.RealIndexOrdinal, total, unique + keys);
         }
 
         WriteDefinitionCounters(tdef);
@@ -1489,7 +1581,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
 
     /// <summary>Writes the table's definition page once a row has changed its counters, which a rollback then keeps
     /// as ACE keeps them (measured): a statement that fails leaves every table's row and index counts as the rows it
-    /// accepted took them (<see cref="PageChannel.AcceptCounters"/>), with a refused row's counting up to the index
+    /// accepted took them (<see cref="TdefCounters.Accept"/>), with a refused row's counting up to the index
     /// that refused it; a ROLLBACK takes an ordinary table's back with the rows, and MSysRelationships', but not
     /// MSysObjects' or MSysACEs' — a rolled-back CREATE TABLE's catalog rows go, their counting stays.</summary>
     private void WriteDefinitionCounters(ReadOnlySpan<byte> tdef)
@@ -1514,18 +1606,17 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
     }
 
     /// <summary>
-    /// Counts what ACE counts of a row it refuses at <paramref name="refusing"/> — the new keys it gave the indexes
-    /// ahead of that one (<see cref="IndexesGainingANewKey"/>) — and keeps the count, as a failed statement keeps
+    /// Counts what ACE counts of a row it refuses at an index — the new keys it gave the indexes ahead of that one,
+    /// <paramref name="gaining"/> (<see cref="UpdateIndexes"/>) — and keeps the count, as a failed statement keeps
     /// its counters.
     /// </summary>
-    public void CountKeysBeforeRefusal(IndexDef refusing, object?[] values)
+    private void CountKeysGained(HashSet<int> gaining)
     {
-        HashSet<int> gaining = IndexesGainingANewKey(values, refusing);
         if (gaining.Count == 0) return;
         // Its counters: locked, then read (see Insert) — held already in a table with an AutoNumber, and tried once in one
         // with none, as its INSERT tries it.
         if (!_channel.LockForUpdate(_table.DefinitionPage, purpose: JetLockPurpose.DefinitionCounts)) return;
-        WriteNewKeyCounts(_channel.ReadPageShared(_table.DefinitionPage).Span.ToArray(), gaining);
+        WriteNewKeyCounts(_channel.ReadPageShared(_table.DefinitionPage).Span.ToArray(), gaining.ToDictionary(root => root, _ => 1));
         _channel.AcceptCounters();
     }
 }

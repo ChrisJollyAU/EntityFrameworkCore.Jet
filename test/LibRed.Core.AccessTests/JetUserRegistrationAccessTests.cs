@@ -206,6 +206,158 @@ public class JetUserRegistrationAccessTests
         }
     }
 
+    // A bar held by a user whose number is above the newcomer's: ACE's user 2 bars, its user 1 closes, and the next
+    // open — ACE's or LibRed's — takes number 1 and is refused all the same, 3734 naming user 2's record: the walk of
+    // group 5 covers every record but the newcomer's own. LibRed's own bar set then, behind ACE's, holds nothing.
+    [Fact]
+    public void LibRed_is_refused_by_an_Ace_bar_held_above_its_own_number_as_Aces_own_connection_is()
+    {
+        Type? adoConnection = Type.GetTypeFromProgID("ADODB.Connection");
+        Assert.SkipWhen(adoConnection is null, "ADODB is not registered in this process.");
+        string path = TemporaryDatabase.CopyPath(TestDatabases.NorthwindAccdb, "libred-register-ace-");
+        string lockPath = JetLockFile.PathFor(path)!;
+        AceTestDatabase.ReleaseAbandonedComObjects();
+        dynamic first = Activator.CreateInstance(adoConnection)!;
+        dynamic second = Activator.CreateInstance(adoConnection)!;
+        try
+        {
+            OpenAdo(first, path);
+            OpenAdo(second, path);
+            second.Properties.Item("Jet OLEDB:Connection Control").Value = 1;
+            first.Close();
+            using (JetLockFile probe = JetLockFile.Open(lockPath, createIfMissing: false))
+            {
+                Assert.True(probe.TryLock(JetLockLayout.UserByte(1), 1));    // number 1 is free
+                probe.Unlock(JetLockLayout.UserByte(1), 1);
+                Assert.False(probe.TryLock(JetLockLayout.UserGroupByte(JetLockLayout.ConnectionControlGroup, 2), 1));
+            }
+
+            var aceRefused = Assert.Throws<InvalidOperationException>(() => AceTestDatabase.Open(path, attempts: 1).Dispose());
+            OleDbException aceRefusal = Assert.IsType<OleDbException>(aceRefused.InnerException);
+            Assert.Equal("3734", aceRefusal.Errors[0].SQLState);   // OLE DB carries the Jet error number here
+
+            IOException refused = Assert.Throws<IOException>(() => JetDatabase.Open(path, readOnly: false).Dispose());
+            Assert.Equal(aceRefusal.Errors[0].Message, refused.Message);
+
+            second.Properties.Item("Jet OLEDB:Connection Control").Value = 2;
+            using JetDatabase database = JetDatabase.Open(path, readOnly: false);
+            Assert.Equal(1, database.Channel.UserNumber);
+
+            second.Properties.Item("Jet OLEDB:Connection Control").Value = 1;
+            database.BarsNewConnections = true;
+            using (JetLockFile probe = JetLockFile.Open(lockPath, createIfMissing: false))
+            {
+                long libRedBar = JetLockLayout.UserGroupByte(JetLockLayout.ConnectionControlGroup, 1);
+                Assert.True(probe.TryLock(libRedBar, 1));
+                probe.Unlock(libRedBar, 1);
+            }
+        }
+        finally
+        {
+            foreach (dynamic ace in new object[] { first, second })
+            {
+                try { ace.Close(); } catch (Exception) { /* closed already, or never opened */ }
+                Marshal.FinalReleaseComObject((object)ace);
+            }
+            AceTestDatabase.ReleaseAbandonedComObjects();
+            TemporaryDatabase.Delete(path);
+        }
+    }
+
+    // Group 1 marks row-level locking, which ACE's read-only connection does not ask for: alone it holds its group-0
+    // byte and no group-1 byte, and LibRed's connection opened for writing beside it joins it holding none either.
+    [Fact]
+    public void LibRed_beside_Aces_read_only_user_holds_no_group_1_byte()
+    {
+        string path = TemporaryDatabase.CopyPath(TestDatabases.NorthwindAccdb, "libred-register-ace-");
+        string lockPath = JetLockFile.PathFor(path)!;
+        try
+        {
+            using (OleDbConnection ace = AceTestDatabase.Open(path, readOnly: true))
+            {
+                AssertHeld(lockPath, user: 1, groupOne: false);
+                using (JetDatabase database = JetDatabase.Open(path, readOnly: false))
+                {
+                    Assert.Equal(2, database.Channel.UserNumber);
+                    AssertHeld(lockPath, user: 2, groupOne: false);
+                }
+            }
+
+            Assert.False(File.Exists(lockPath));
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // The other way round: LibRed's read-only connection alone holds no group-1 byte, as ACE's holds none, and ACE's
+    // connection opened for writing beside it takes its group-0 byte alone.
+    [Fact]
+    public void Ace_beside_LibReds_read_only_user_holds_no_group_1_byte()
+    {
+        string path = TemporaryDatabase.CopyPath(TestDatabases.NorthwindAccdb, "libred-register-ace-");
+        string lockPath = JetLockFile.PathFor(path)!;
+        try
+        {
+            using (JetDatabase database = JetDatabase.Open(path, readOnly: true))
+            {
+                Assert.Equal(1, database.Channel.UserNumber);
+                AssertHeld(lockPath, user: 1, groupOne: false);
+                using (OleDbConnection ace = AceTestDatabase.Open(path))
+                    AssertHeld(lockPath, user: 2, groupOne: false);
+            }
+
+            Assert.False(File.Exists(lockPath));
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // LibRed's exclusive open beside an ACE user is refused as ACE's own is: 3704, naming the lock file's first record.
+    [Fact]
+    public void LibReds_exclusive_open_beside_an_Ace_user_is_refused_naming_the_first_record()
+    {
+        string path = TemporaryDatabase.CopyPath(TestDatabases.NorthwindAccdb, "libred-register-ace-");
+        try
+        {
+            using (OleDbConnection ace = AceTestDatabase.Open(path))
+            {
+                IOException refused = Assert.Throws<IOException>(
+                    () => JetDatabase.Open(path, readOnly: false, exclusive: true).Dispose());
+                Assert.Equal(
+                    $"You attempted to open a database that is already opened by user 'Admin' on machine '{Environment.MachineName}'. Try again when the database is available.",
+                    refused.Message);
+            }
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // While ACE holds the database exclusively — no lock file — LibRed's shared open is refused with ACE's 3045, and
+    // the lock file it looked in is gone again.
+    [Fact]
+    public void LibReds_open_while_Ace_holds_the_database_exclusively_is_refused_as_in_use()
+    {
+        string path = TemporaryDatabase.CopyPath(TestDatabases.NorthwindAccdb, "libred-register-ace-");
+        try
+        {
+            using (OleDbConnection ace = OpenExclusive(path))
+            {
+                foreach (bool readOnly in (bool[])[false, true])
+                {
+                    IOException refused = Assert.Throws<IOException>(() => JetDatabase.Open(path, readOnly).Dispose());
+                    Assert.Equal($"Could not use '{path}'; file already in use.", refused.Message);
+                    Assert.False(File.Exists(JetLockFile.PathFor(path)));
+                }
+            }
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // The user's group-0 byte is held, and its group-1 byte is or is not.
+    private static void AssertHeld(string lockPath, int user, bool groupOne)
+    {
+        using JetLockFile probe = JetLockFile.Open(lockPath, createIfMissing: false);
+        Assert.False(probe.TryLock(JetLockLayout.UserByte(user), 1));
+        Assert.Equal(!groupOne, probe.TryLock(JetLockLayout.SessionByte(user), 1));
+    }
+
     private static void OpenAdo(dynamic connection, string path)
     {
         Exception? last = null;

@@ -24,14 +24,15 @@ public sealed class TableCursor(Table table, bool[]? decode = null) : IEnumerabl
     /// reference the row (e.g. back-filling an index over existing data).</summary>
     public IEnumerable<(RowId Id, object?[] Values)> WithIds()
     {
-        // Outside every statement and transaction, the enumeration holds the table's read lock until it ends.
-        using OpenResult? held = _table.LockForRead();
+        // Outside every statement and transaction, the enumeration holds the table's read lock until it ends, and a
+        // row's chained long values' locks until it moves to the next row (ConnectionLocks.KeepForRow).
+        using OpenResult? held = _table.LockForRead(lasting: true);
         var decoder = new RowCodec(
             _table.Definition.Columns,
             _table.Channel.Format,
             _table.Definition.VariableColumnCount,
             columnIdHighWater: _table.Definition.ColumnIdHighWater,
-            longValues: new LongValueStore(_table.Channel),
+            longValues: new LongValueStore(_table.Channel) { Table = _table },
             decode: _decode);
 
         foreach (int pageNumber in _table.UsageMap.DataPages())
@@ -56,10 +57,12 @@ public sealed class TableCursor(Table table, bool[]? decode = null) : IEnumerabl
                     DataPage.RelocatedRow target = DataPage.ResolveRelocation(
                         _table.Channel, _table.Definition.DefinitionPage, slot, page.GetRow(i));
                     yield return (new RowId(pageNumber, i), decoder.Decode(target.Bytes));
+                    held?.NextRow();
                     continue;
                 }
 
                 yield return (new RowId(pageNumber, i), decoder.Decode(page.GetRow(i)));
+                held?.NextRow();
             }
         }
     }

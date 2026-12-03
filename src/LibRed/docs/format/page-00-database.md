@@ -84,6 +84,20 @@ A **calculated column** is the third of these, and the lowest: it declares Acces
 `FCMinReadVer`/`FCMinWriteVer`/`FCMinDesignVer` properties, [system-catalog §3.4a](system-catalog.md)), so
 adding one to an ACE 12 file raises `0x14` to **`0x03`**. Three features, three different thresholds.
 
+**The table declares the build as well.** A table that gains a `BIGINT` or a `DATETIME2` column — created with
+it, given it by `ADD COLUMN`, or by `ALTER COLUMN` to the type — carries three table-level properties in its
+`MSysObjects.LvProp` blob ([system-catalog §11](system-catalog.md), *Property blob*): `FCMinReadVer`,
+`FCMinWriteVer` and `FCMinDesignVer`, each Text with the flag byte `0x00`, each **`16.0.7124.1000`** for `BIGINT`
+and **`16.0.12600.10000`** for `DATETIME2` (verified; a calculated column's are `14.0.0000.0000`). They are written
+whether or not the statement raises `0x14` — a second such table in a file already raised gets them — and each
+by a write of its own: the blob is stored again and the one before it freed, so a blob on a long-value page
+leaves two zero-length records behind it. `CREATE TABLE` writes them when it reaches the column, after the
+earlier columns' properties and ahead of the column's own (`Id` `DefaultValue`, the three, `Big` `Required`);
+`ADD COLUMN` ahead of the column's `DefaultValue`. A table that already declares a build at least as high is left
+alone — a `BIGINT` added to a table with a `DATETIME2` column writes no property — and a higher one replaces the
+three. Dropping the column, or altering it to another type, leaves them. LibRed writes them the same
+(`SchemaEditor.DeclareMinimumVersion`): after such a statement its file is ACE's byte for byte.
+
 **LibRed performs this upgrade itself**, as ACE does: DDL introducing a type the open file is too old for
 raises the version byte, and clears the minor, instead of refusing (`SchemaEditor.RaiseFormatFor` →
 `PageChannel.RaiseFormatVersion`, in CREATE TABLE, ADD COLUMN and ALTER COLUMN once the statement's checks —
@@ -303,8 +317,11 @@ the lock file and why neither can be written without the other ([locking.md](loc
 its protocol). Each 2-byte value is a commit/lock status Jet
 uses (with the matching user lock in the `.ldb`/`.laccdb`) to coordinate concurrency — this table is only the
 per-user *overall status*; the lock file holds the actual page-level read/write registration. **`00 00` means "mid-write to disk"** (the white paper's meaning; ACE 16 writes it around a multi-page batch, [below](#22-the-user-commit-byte-table-0xe00-0xfff)), and `01 00` means
-"accessed a corrupted page" — either one *without a matching user lock* makes Jet declare the database
-suspect and demand a repair before it will open.
+"accessed a corrupted page". ACE 16 (measured) refuses to open a file with either: a slot at `01 00` at once, a
+slot at `00 00` unless the user of that number is connected — its group-0 byte in the lock file held — and an
+exclusive open, which has no lock file to ask, for either; the error is *"Unrecognized database format"*
+(3343). No user takes a number whose slot holds less than `00 01`
+([locking.md §3, §6](locking.md#6-commit-slots-and-page-writes)).
 
 ACE writes `01 00` to the user's slot on two occasions (measured): a global usage-map pointer at `0x18`/`0x1C`
 naming a page past the end of the file ([page-05 §9.1](page-05-usage-maps.md)), and a read of a row whose
@@ -360,21 +377,21 @@ file in one of two shapes, by how many *existing* pages it holds:
 - **two or more existing pages:** the slot (`00 00`), the pages, the slot (counter + 1).
 
 So the slot reads `00 00` for exactly as long as a multi-page batch's pages are being written — the white paper's
-"mid-write to disk" state. Pages newly **appended** to the file are written first — a 1-byte write at the last
-byte of the new page, then the full page(s) — before that leading slot write (`00 00`). Every batch **ends with a
+"mid-write to disk" state. **New** pages — taken from the free pages or a reserved run, past the end of the file
+or inside it — are written first: a 1-byte write at the last byte of the highest new page, then the new pages in
+full, before that leading slot write (`00 00`). Every batch **ends with a
 slot write** storing the user's commit counter plus one, and the batch's page locks are released after it. This
 holds for a lone statement, an explicit transaction's commit (two or more existing pages: `00 00`, pages,
 counter + 1) and the final writes at close (a one-page batch: counter + 1 only). The counter rises by exactly one
-per batch; the other users' slots and slot 0 are untouched. An exclusive holder's slot 0 counts the same way
-across a session — reads and an open/close leave it, an `INSERT` raises it by one (measured before and after; it
-cannot be read meanwhile, [locking.md §6](locking.md#6-commit-slots-and-page-writes)). The slot of an exclusive
-holder and of a second concurrent user during a multi-page batch are not known.
+per batch, and from `FF FF` goes to `00 01`; the other users' slots and slot 0 are untouched. The counter is the
+user's own, read from its slot as it connects and kept in memory from then on. An exclusive holder writes slot 0
+by the same rules ([locking.md §6](locking.md#6-commit-slots-and-page-writes)).
 
-**A failed statement** moves the slot only by the batches it still writes (measured: ACE 16): none for a
-single-row `UPDATE` refused at a unique index; one, after the statement has returned, for a multi-row `UPDATE`
-that fails part-way, plus one at close when it had reserved a run of pages; one for a refused `INSERT`'s
-AutoNumber, written before the statement returns, and one more after it when the row was refused at a unique
-index. The cases are in [locking.md §6](locking.md#6-commit-slots-and-page-writes).
+**A failed statement** moves the slot only by the batches it still writes (measured: ACE 16): none for an
+`UPDATE` refused at its first row; one, after the statement has returned, for a multi-row `UPDATE` refused at a
+later row — the rows before it, which ACE keeps; one for a refused `INSERT`'s AutoNumber, written before the
+statement returns, and one more after it when the row was refused at a unique index. The cases are in
+[locking.md §6](locking.md#6-commit-slots-and-page-writes).
 
 **Idle reads.** An idle shared user reads the whole 512-byte table every 5 seconds (measured); what it compares
 and which process's read leads to a cache refresh are not known.

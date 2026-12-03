@@ -1,7 +1,10 @@
 # jetlocktrace
 
 Decodes the extended byte-range locks Jet/ACE places while working with a database, from a Process Monitor
-trace. Turns raw offsets into pages, users and lock kinds so a trace can be read (and diffed) directly.
+trace — or from the trace `jetlockscenario --trace <file.csv>` records itself, with no ProcMon: that file has a
+ProcMon CSV export's columns, operation names and `Detail` wording, so every mode here reads it unchanged (see
+[`tools/JetLockScenario`](../JetLockScenario/README.md#tracing-without-procmon)). Turns raw offsets into pages,
+users and lock kinds so a trace can be read (and diffed) directly.
 
 ```
 dotnet run --project tools/JetLockTrace -- trace.csv
@@ -110,6 +113,12 @@ single-process trace), enable **Filter > Drop Filtered Events**, then **File > S
 the default columns. `Operation`, `Path` and `Detail` are required; `Time of Day`, `Process Name`, `PID` and
 `Result` are used when present (they are in the default export) and optional, so older CSVs still load.
 
+A trace `tools/JetLockScenario` records itself with `--trace <file.csv>` — ACE's own lock, unlock, read and write
+calls, hooked inside the scenario process, no ProcMon — is accepted as a capture is: it has the same columns,
+operation names and `Detail` wording, markers included. See
+[Tracing without ProcMon](../JetLockScenario/README.md#tracing-without-procmon); two processes' traces are merged
+with `jetlockscenario --merge` first.
+
 ## Scenario markers
 
 `tools/JetLockScenario` drives ACE one command at a time and, before and after each command, probes a file that does
@@ -212,8 +221,10 @@ Every lock ACE takes is an operating-system **exclusive** lock taken without wai
   from `0x2002CA01`. It covers every user's shared byte (1..255), so it conflicts with all of them, and **where it
   ends names the holder** — which is what the white paper means by "take the last two digits of the ending lock
   range".
-- An **upgrade** was seen too: a user holding its own byte 1 then locks `window + 2`, 255 bytes (bytes 2..256) —
-  every other user's byte. It is shown as `upgrade`.
+- An **upgrade**: a user `n` holding its own byte then locks the other users' — first the range above its own, from
+  `window + n + 1` and always 255 bytes long, then the range below it, `window + 1`, `n - 1` bytes (none for user 1:
+  `window + 2`, 255 is its whole upgrade). Both are shown as `upgrade by user n`; user 2's range below is the one
+  byte 1, which reads as user 1's shared byte.
 
 The locks sit beyond end-of-file, so no database bytes are ever really locked; the ranges are pure semaphores.
 
@@ -231,7 +242,7 @@ Region 1 groups (`0x10000000 + group * 256 + byte`):
 | Group | What |
 |---|---|
 | 0 | User `n` holds byte `n` for the whole session. |
-| 1 | The session byte: user `n` holds byte `n - 1` for the whole session (`0x10000100` for user 1, `0x10000101` for user 2). |
+| 1 | Row-level locking mode: while the database is in it, user `n` holds byte `n - 1` for the whole session (`0x10000100` for user 1, `0x10000101` for user 2); in page-level mode — the users are read-only, DAO or `Database Locking Mode=0` connections — nobody holds a byte here. Shown as `session byte`. |
 | 5 | Connection control. User `n` barring new connections (`Jet OLEDB:Connection Control` = 1) locks and releases all 256 bytes (`0x10000500`), then holds byte `n` (`0x10000501` for user 1) until it allows them again or closes. Every user connecting tries all 256 bytes and lets them go; refused, it looks for the holder (below). Shown as `connection control, whole group` and `connection control, user n byte`. |
 | 6 | Tried only by a user group 5 refused: byte 0 (`0x10000600`), and when that is refused too, the byte `n` of each user number that has a record in the lock file, highest down to 1, its own included. What it is for is not known. |
 
@@ -254,7 +265,7 @@ user 1 `0x2` (254 bytes), user 2 `0x1` (1 byte) and `0x3` (253 bytes). These sho
 User `n`'s record in the lock file is the `n - 1`th 64-byte record (user 1 writes at offset 0, user 2 at offset 64),
 and its commit slot is page 0 `0xE00 + 2 * n`.
 
-Measured with users 1 and 2 only. The upper bound of 255 users is the white paper's.
+Measured with users 1 to 5 and 255, the highest number: with all 255 taken an open fails with 3239.
 
 It also decodes I/O against the database file — page numbers, sub-page field writes, and the **commit-byte
 table** at page 0 `0xE00`–`0xFFF` (256 users × 2 bytes), which Access writes immediately before and after a
@@ -274,5 +285,3 @@ Things the tool deliberately reports rather than explains, pending experiments:
 - **The commit-slot values.** What a user writes to its page-0 commit slot, and when, is not decoded here.
 - **Row-level locking mode.** How, or whether, locks are placed per row in that mode is not measured: the layout
   above is the page-level one.
-- **User numbers above 2.** Only users 1 and 2 were observed; the upper bound of 255 and the shape of an upgrade by
-  any user other than 1 are not measured.

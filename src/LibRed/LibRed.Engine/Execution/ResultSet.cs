@@ -46,40 +46,12 @@ public sealed class ResultSet
     public static ResultSet Empty { get; } = new([], [], []);
 
     /// <summary>This result as its statement hands it back to its caller, last inside the statement's scope
-    /// (<see cref="JetDatabase.HandBackResult"/>): where the database keeps something for it, its rows report the
-    /// caller's reading of them — the first enumeration begun, as it begins and as it is disposed.</summary>
+    /// (<see cref="JetDatabase.HandBackResult"/>): where the database keeps something for it, its rows are the
+    /// database's to follow the caller's reading of (<see cref="OpenResult.Rows"/>).</summary>
     internal ResultSet HandedBack(JetDatabase database) =>
         ReferenceEquals(this, Empty) || database.HandBackResult() is not { } handle
             ? this
-            : new ResultSet(ColumnNames, new HandedBackRows(Rows, handle), ColumnTypes, () => Columns);
-
-    /// <summary>A handed-back result's rows (<see cref="HandedBack"/>): each enumeration begun reports to
-    /// <c>handle</c> as it begins and as it is disposed, and the first is the caller's reading of them; one after that
-    /// reads as the Core API does.</summary>
-    private sealed class HandedBackRows(IEnumerable<object?[]> rows, OpenResult handle) : IEnumerable<object?[]>
-    {
-        public IEnumerator<object?[]> GetEnumerator()
-        {
-            handle.BeginReading();
-            return new Enumerator(rows.GetEnumerator(), handle);
-        }
-
-        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
-
-        private sealed class Enumerator(IEnumerator<object?[]> rows, OpenResult handle) : IEnumerator<object?[]>
-        {
-            public object?[] Current => rows.Current;
-            object System.Collections.IEnumerator.Current => rows.Current;
-            public bool MoveNext() => rows.MoveNext();
-            public void Reset() => rows.Reset();
-
-            public void Dispose()
-            {
-                try { rows.Dispose(); }
-                finally { handle.Dispose(); }
-            }
-        }
-    }
+            : new ResultSet(ColumnNames, handle.Rows(Rows), ColumnTypes, () => Columns);
 }
 
 /// <summary>

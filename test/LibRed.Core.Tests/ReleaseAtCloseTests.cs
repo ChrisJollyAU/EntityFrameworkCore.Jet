@@ -12,7 +12,7 @@ namespace LibRed.Core.Tests;
 // the session closes, then returns them and anything in the global released-pages map to the global free map and
 // clears the released map, lengthening it to cover the highest page released (docs/format/page-05-usage-maps.md
 // §9.1). Two kinds are freed sooner: a chained long value an UPDATE replaces or a DELETE removes is free at once, and
-// a rewritten definition's old continuation pages are free when the statement commits. Both maps are found through
+// a rewritten definition's old continuation pages are free once the session's next statement begins. Both maps are found through
 // page 0's pointers; Northwind's free map has 310 and 329 inside the file, and its released map is empty.
 public class ReleaseAtCloseTests
 {
@@ -89,6 +89,10 @@ public class ReleaseAtCloseTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // The released pages begin inside the record's window and run on past it: the record keeps its start and is
+    // lengthened to the highest (measured, ACE 16: a table on pages 414 to 615 of a 616-page file dropped, the record
+    // starting at page 0 going from 69 to 85 bytes). Pages all past the window of an empty record move it instead (the
+    // next test).
     [Fact]
     public void The_close_lengthens_the_released_map_to_cover_the_highest_page_released()
     {
@@ -101,8 +105,11 @@ public class ReleaseAtCloseTests
                 PageChannel channel = db.OpenTable("MSysObjects").Channel;
                 var allocator = channel.Allocator;
                 before = ReleasedBits(channel).Length;
-                for (int i = 0; i < 400; i++) allocator.Allocate();
+                int first = allocator.Allocate();
+                Assert.True(first < before * 8);
+                for (int i = 1; i < 400; i++) allocator.Allocate();
                 highest = channel.PageCount - 1;
+                allocator.Release(first);
                 allocator.Release(highest);
             }
 
@@ -114,8 +121,42 @@ public class ReleaseAtCloseTests
                 int expected = (BitmapBits.ByteCount(highest + 1) + growth - 1) / growth * growth;
                 Assert.True(expected > before);
                 Assert.Equal(expected, ReleasedBits(channel).Length);
+                Assert.Equal(0, ReleasedStart(channel));
                 Assert.All(ReleasedBits(channel), b => Assert.Equal(0, b));
                 Assert.True(FreeMapBit(channel,highest));
+            }
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // The released pages all lie past the window of a record that marks no page: the record keeps its length and its
+    // window moves to the lowest of them, rounded down to 8 (measured, ACE 16: the two pages of a table at the end of
+    // files of 718, 918, 998, 1,058 and 1,218 pages dropped — start 712, 912, 992, 1,056, 1,216, the record 69 bytes).
+    [Fact]
+    public void The_close_moves_the_window_of_an_empty_released_map_to_pages_past_it()
+    {
+        string path = TemporaryDatabase.CopyPath(TestDatabases.NorthwindAccdb, "release-move-");
+        try
+        {
+            int before, highest;
+            using (var db = JetDatabase.Open(path, readOnly: false))
+            {
+                PageChannel channel = db.OpenTable("MSysObjects").Channel;
+                var allocator = channel.Allocator;
+                before = ReleasedBits(channel).Length;
+                for (int i = 0; i < 400; i++) allocator.Allocate();
+                highest = channel.PageCount - 1;
+                Assert.True(highest >= before * 8);
+                allocator.Release(highest);
+            }
+
+            using (var db = JetDatabase.Open(path))
+            {
+                PageChannel channel = db.OpenTable("MSysObjects").Channel;
+                Assert.Equal(before, ReleasedBits(channel).Length);
+                Assert.Equal(highest / 8 * 8, ReleasedStart(channel));
+                Assert.All(ReleasedBits(channel), b => Assert.Equal(0, b));
+                Assert.True(FreeMapBit(channel, highest));
             }
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -278,7 +319,11 @@ public class ReleaseAtCloseTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
-    // Alone, the same DELETE frees the chain at once and writes page 1 — ACE's probe granted (measured, as above).
+    // Alone, the same DELETE frees the chain at once and writes page 1 — ACE's probe granted (measured, as above). Page
+    // 1 goes to the file in the DELETE's batch: about 500 ms after it, or sooner when the connection next opens a table
+    // to read, which writes what waits first, as here (ACE 16, measured through DAO, the Delete of this table's chained
+    // row: its batch 512 ms after; the SQL DELETE's, page 1 in it, 513 ms after; OpenRecordset wrote the waiting batch
+    // before its own first lock). locking.md §5.
     [Fact]
     public void Alone_a_deleted_chain_is_free_at_once_and_page_1_is_written()
     {
@@ -290,6 +335,9 @@ public class ReleaseAtCloseTests
             Table table = db.OpenTable("Doc");
             byte[] page1 = TestDatabases.ReadPage(path, 1);
             table.Delete(table.Rows().WithIds().Single().Id);
+            Assert.All(chain, page => Assert.True(FreeMapBit(table.Channel, page)));
+            Assert.Empty(table.Rows());
+            TestDatabases.AssertNothingWaits(db);   // written: the file has it, and its pages' locks are gone
             Assert.NotEqual(page1, TestDatabases.ReadPage(path, 1));
             Assert.All(chain, page => Assert.True(FreeMapBit(table.Channel, page)));
         }
@@ -625,8 +673,11 @@ public class ReleaseAtCloseTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // ACE (measured, the file calls traced: a 131-column table whose definition takes two pages, one DROP COLUMN after
+    // another): each rewrite takes a new continuation page and writes no page 1; the old page is set in the free map as
+    // the session's next statement begins — the probe, page 1, a batch of its own.
     [Fact]
-    public void A_rewritten_definitions_old_continuation_pages_are_free_when_the_statement_commits()
+    public void A_rewritten_definitions_old_continuation_pages_are_free_once_the_next_statement_begins()
     {
         string path = TemporaryDatabase.CopyPath(TestDatabases.NorthwindAccdb, "release-rewrite-");
         try
@@ -648,12 +699,15 @@ public class ReleaseAtCloseTests
             Assert.Equal(original, Continuations());
             Assert.All(original, page => Assert.False(FreeMapBit(channel, page)));
 
-            // Committed, the old continuations are held through the statement and free once it commits.
+            // Committed, the old continuations are held through the statement and its commit, and free once the next
+            // statement has begun.
             db.BeginTransaction();
             Assert.True(db.DropColumn("Wide", "C005"));
             Assert.All(original, page => Assert.False(FreeMapBit(channel, page)));
             Assert.Empty(Continuations().Intersect(original));
             db.Commit(flush: false);
+            Assert.All(original, page => Assert.False(FreeMapBit(channel, page)));
+            db.ReadConsistent(() => 0);
             Assert.All(original, page => Assert.True(FreeMapBit(channel, page)));
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -734,5 +788,11 @@ public class ReleaseAtCloseTests
     {
         (_, _, byte[] holder, DataPage.RowSlot slot) = TestDatabases.GlobalMap(channel, Format.ReleasedPagesMapPointerOffset);
         return UsageMap.InlineBits(InlineMap(holder, slot), Format).ToArray();
+    }
+
+    private static int ReleasedStart(PageChannel channel)
+    {
+        (_, _, byte[] holder, DataPage.RowSlot slot) = TestDatabases.GlobalMap(channel, Format.ReleasedPagesMapPointerOffset);
+        return UsageMap.StartPage(InlineMap(holder, slot), Format);
     }
 }

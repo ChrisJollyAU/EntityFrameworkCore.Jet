@@ -323,6 +323,12 @@ internal sealed class UsageMap(PageChannel channel, TableDefinition? table = nul
         int bitmapBits = (slot.Length - headerSize) * 8;
         int bitIndex = targetPage - startPage;
 
+        // A bit that already reads as asked leaves the map's page alone: ACE locks a usage-map page only when a bit
+        // of it changes (measured: a row deleted from a data page whose free-space bit is set takes no lock on the
+        // table's map page — a catalog table's row among them — and one that sets the bit does).
+        if (bitIndex >= 0 && bitIndex < bitmapBits && BitmapBits.Get(InlineBits(page.AsSpan(mapOffset, slot.Length), format), bitIndex) == set)
+            return;
+
         // The inline bitmap covers pages [startPage, startPage + bitmapBits). Clearing a bit outside that
         // window is a no-op — it is already 0.
         if (bitIndex < 0 || bitIndex >= bitmapBits)

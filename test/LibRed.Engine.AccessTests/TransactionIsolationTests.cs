@@ -167,6 +167,10 @@ public class TransactionIsolationTests : TempDatabaseTest
             Assert.Equal("first", Scalar(first, "SELECT A FROM SamePageWriters WHERE Id = 1"));
             Assert.Equal("two", Scalar(first, "SELECT A FROM SamePageWriters WHERE Id = 2"));
             Assert.Equal(1, second.ExecuteNonQuery("UPDATE SamePageWriters SET A = 'second' WHERE Id = 2"));
+            // On its own, the second's UPDATE is in the file — for the first to read — about 500 ms after it (ACE,
+            // two connections in one process, this statement on this table, measured: the page written 506 ms after
+            // the UPDATE, the other connection reading 'second' only after that). locking.md §5.
+            Assert.InRange(LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(secondDb).TotalMilliseconds, 0, 2000);
             Assert.Equal("second", Scalar(first, "SELECT A FROM SamePageWriters WHERE Id = 2"));
         }
         finally { TemporaryDatabase.Delete(path); }

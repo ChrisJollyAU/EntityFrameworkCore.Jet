@@ -3,6 +3,7 @@ using System.Diagnostics;
 using LibRed.Formats;
 using LibRed.IO;
 using Xunit;
+using TestDatabases = LibRed.Core.Tests.TestDatabases;
 
 namespace LibRed.Engine.Tests;
 
@@ -170,6 +171,7 @@ public class AllocationLockStatementTests
         // Let go, the next DELETE counts on from what the file says: one row too many still.
         Assert.Equal(2, RowCount(copy.Path, tdef));
         Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM T WHERE Id = 1"));
+        TestDatabases.AwaitDeferredWrite(database);   // the count is in the file about 500 ms after the DELETE
         Assert.Equal(1, RowCount(copy.Path, tdef));
         AssertNothingLocked(other, copy.Path);
     }
@@ -192,6 +194,7 @@ public class AllocationLockStatementTests
         using JetLockFile other = OtherUserOf(copy.Path);
         JetFormatBase format = FormatOf(copy.Path);
 
+        TestDatabases.AwaitDeferredWrite(database);   // the file has the last INSERT about 500 ms after it
         byte[] before = ReadRaw(copy.Path, tdef, format);
         HoldExclusive(other, tdef);
         var quick = Stopwatch.StartNew();
@@ -202,14 +205,61 @@ public class AllocationLockStatementTests
 
         Assert.Empty(engine.ExecuteQuery("SELECT Id FROM P").Rows.ToList());
         Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO P (Id, A) VALUES (3, 'three')"));
+        TestDatabases.AwaitDeferredWrite(database);
         Assert.Equal(3, RowCount(copy.Path, tdef));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // A random AutoNumber (ACE 16, measured on CREATE TABLE R (Id COUNTER DEFAULT GenUniqueID(), V LONG)): the row takes a
+    // random id and the definition page's counter moves on by one all the same — two INSERTs take it from 0 to 2 — so its
+    // INSERT locks the definition page first and, the page held by another user, is refused it, 21 attempts, 3218, the id
+    // drawn or named; inside a transaction the counter is written early, the row count left to COMMIT, as a sequential
+    // AutoNumber's.
+    [Fact]
+    public void A_random_AutoNumber_counts_on_the_definition_page_and_its_INSERT_waits_for_the_page()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE R (Id COUNTER DEFAULT GenUniqueID(), V LONG)");
+        int tdef = database.Catalog.FindTable("R")!.DefinitionPage;
+        Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO R (V) VALUES (1)"));
+        Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO R (V) VALUES (2)"));
+        TestDatabases.AwaitDeferredWrite(database);
+        Assert.Equal(2, LastAutoNumber(copy.Path, tdef));
+        Assert.Equal(2, RowCount(copy.Path, tdef));
+        int[] ids = [.. engine.ExecuteQuery("SELECT Id FROM R").Rows.Select(r => Convert.ToInt32(r[0], System.Globalization.CultureInfo.InvariantCulture))];
+        Assert.NotEqual([1, 2], ids);
+
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, tdef);
+        foreach (string insert in (string[])["INSERT INTO R (V) VALUES (3)", "INSERT INTO R (Id, V) VALUES (77, 3)"])
+        {
+            var wait = Stopwatch.StartNew();
+            Assert.Equal(CurrentlyLocked, Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(insert)).Message);
+            Assert.InRange(wait.ElapsedMilliseconds, 1900, 10_000);
+        }
+
+        ReleaseExclusive(other, tdef);
+        Assert.Equal(2, LastAutoNumber(copy.Path, tdef));
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("INSERT INTO R (V) VALUES (4)");
+        TestDatabases.AwaitPageFree(copy.Path, tdef);   // the early write, about 500 ms after the INSERT
+        Assert.Equal(3, LastAutoNumber(copy.Path, tdef));
+        Assert.Equal(2, RowCount(copy.Path, tdef));
+        Assert.True(ExclusiveIsFree(other, tdef), "The definition page is still locked.");
+        engine.ExecuteNonQuery("ROLLBACK");
+        Assert.Equal(3, LastAutoNumber(copy.Path, tdef));
+        Assert.Equal(2, RowCount(copy.Path, tdef));
         AssertNothingLocked(other, copy.Path);
     }
 
     // An INSERT inside a transaction, as ACE's (measured, locking.md §5): the table's definition page is written with the
     // AutoNumber drawn and nothing else — not the row count, not the index counts — one more on the slot, and let go,
-    // before COMMIT; the row's data page stays held. LibRed writes it as the statement returns, where ACE writes it about
-    // 500 ms after. A ROLLBACK then leaves the file as it was but for that AutoNumber, as ACE's (locking.md §4).
+    // before COMMIT; the row's data page stays held. It is written about 500 ms after the statement, the page held until
+    // then. A ROLLBACK then leaves the file as it was but for that AutoNumber, as ACE's (locking.md §4).
     [Fact]
     public void In_a_transaction_an_INSERT_writes_its_AutoNumber_and_lets_the_definition_page_go_and_ROLLBACK_keeps_it()
     {
@@ -225,6 +275,9 @@ public class AllocationLockStatementTests
 
         engine.ExecuteNonQuery("BEGIN TRANSACTION");
         engine.ExecuteNonQuery("INSERT INTO T (A) VALUES ('three')");
+        Assert.False(ExclusiveIsFree(other, tdef), "The definition page was let go before the early write.");
+        Assert.Equal(before, ReadRaw(copy.Path, tdef, format));
+        Assert.InRange(TestDatabases.AwaitPageFree(copy.Path, tdef).TotalMilliseconds, 200, TestDatabases.DeferredWriteBound.TotalMilliseconds);
         AssertOnlyAutoNumberMoved(before, ReadRaw(copy.Path, tdef, format), 3, format);
         Assert.Equal(slot + 1, Slot(copy.Path, LibRedUser));
         Assert.True(ExclusiveIsFree(other, tdef), "The definition page is still locked.");
@@ -259,6 +312,7 @@ public class AllocationLockStatementTests
         engine.ExecuteNonQuery("INSERT INTO T (A) VALUES ('three')");
         OtherUserCounts(other, copy.Path, tdef, lastAutoNumber: 10, rowsChange: -1);
         engine.ExecuteNonQuery("INSERT INTO T (A) VALUES ('four')");
+        TestDatabases.AwaitPageFree(copy.Path, tdef);   // the early write, about 500 ms after the INSERT
         Assert.Equal(11, LastAutoNumber(copy.Path, tdef));
         Assert.Equal(1, RowCount(copy.Path, tdef));   // the other user's count; LibRed's two rows wait for COMMIT
         OtherUserCounts(other, copy.Path, tdef, lastAutoNumber: 20, rowsChange: 0);
@@ -376,6 +430,7 @@ public class AllocationLockStatementTests
         // Their statement also took a row from the count (as their DELETE would, measured beside ACE's transaction).
         OtherUserCounts(other, copy.Path, tdef, lastAutoNumber: 10, rowsChange: -1);
         Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("INSERT INTO T (A) VALUES ('abcdefghijklmnopqrstuvwxyz')"));
+        TestDatabases.AwaitPageFree(copy.Path, tdef);   // the early write, about 500 ms after the INSERT that failed
         Assert.Equal(11, LastAutoNumber(copy.Path, tdef));
         Assert.Equal(1, RowCount(copy.Path, tdef));
         Assert.True(ExclusiveIsFree(other, tdef), "The definition page is still locked.");
@@ -408,6 +463,7 @@ public class AllocationLockStatementTests
         engine.ExecuteNonQuery("BEGIN TRANSACTION");
         engine.ExecuteNonQuery("INSERT INTO T (A) VALUES ('three')");
         Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("INSERT INTO T (A) VALUES ('abcdefghijklmnopqrstuvwxyz')"));
+        TestDatabases.AwaitPageFree(copy.Path, tdef);   // the early write, about 500 ms after the INSERT that failed
         AssertOnlyAutoNumberMoved(before, ReadRaw(copy.Path, tdef, format), 4, format);
         Assert.True(ExclusiveIsFree(other, tdef), "The definition page is still locked.");
         Assert.False(ExclusiveIsFree(other, data), "The row's data page was let go before COMMIT.");
@@ -489,7 +545,7 @@ public class AllocationLockStatementTests
 
     // An INSERT inside a transaction that takes a new run of pages: as ACE (measured, locking.md §5), page 1 is written
     // with the run taken — bits cleared, nothing else — and one more on the slot, and let go, before COMMIT; the row's
-    // data page stays held to COMMIT. LibRed writes it as the statement returns, where ACE writes it about 500 ms after.
+    // data page stays held to COMMIT. It is written about 500 ms after the statement, page 1 held until then.
     [Fact]
     public void In_a_transaction_an_INSERT_that_takes_a_run_writes_page_1_and_lets_it_go_before_COMMIT()
     {
@@ -506,6 +562,8 @@ public class AllocationLockStatementTests
         engine.ExecuteNonQuery("BEGIN TRANSACTION");
         engine.ExecuteNonQuery("INSERT INTO T (A, M) VALUES ('three', @m)", LongMemo);
 
+        Assert.Equal(before, ReadRaw(copy.Path, holder, format));
+        Assert.InRange(TestDatabases.AwaitPageFree(copy.Path, holder).TotalMilliseconds, 200, TestDatabases.DeferredWriteBound.TotalMilliseconds);
         byte[] early = ReadRaw(copy.Path, holder, format);
         Assert.False(early.AsSpan().SequenceEqual(before), "Page 1 was not written before COMMIT.");
         for (int i = 0; i < early.Length; i++)
@@ -543,6 +601,7 @@ public class AllocationLockStatementTests
 
         // The other user: page 1 locked, its lowest 16 free pages taken and written, page 1 written, its slot moved.
         using JetLockFile other = OtherUserOf(copy.Path);
+        TestDatabases.AwaitPageFree(copy.Path, holder);   // the early write lets page 1 go about 500 ms after the INSERT
         HoldExclusive(other, holder);
         byte[] map = ReadRaw(copy.Path, holder, format);
         (int start, int offset, int length) = FreeRecord(map, copy.Path, format);
@@ -713,6 +772,215 @@ public class AllocationLockStatementTests
         LibRed.Core.Tests.TestDatabases.AssertPageOwnership(reopened);
     }
 
+    // A ROLLBACK locks and writes nothing, as ACE's (measured, the file calls traced): the pages its undone writes took
+    // stay out of the free map until the session next looks at the maps — as its next statement on its own begins, a
+    // SELECT included, in a batch of that look's own; SQL's BEGIN TRANSACTION is such a statement, the API's begin is
+    // not; and with the next statement inside a transaction the caller opened, the look comes with that transaction's
+    // COMMIT, page 1 in its batch.
+    [Theory]
+    [InlineData("SELECT")]
+    [InlineData("BEGIN")]
+    [InlineData("COMMIT")]
+    public void A_ROLLBACK_writes_nothing_and_its_pages_reach_the_free_map_at_the_sessions_next_look(string next)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        CreateTwoRowsWithMemo(engine, database);
+        JetFormatBase format = FormatOf(copy.Path);
+        int holder = MapHolder(copy.Path, format);
+        HashSet<int> before = MapPages(copy.Path, format.FreePagesMapPointerOffset);
+
+        database.BeginNested();
+        engine.ExecuteNonQuery("INSERT INTO T (A, M) VALUES ('three', @m)", LongMemo);
+        // The INSERT's early write — page 1 with the run taken, the AutoNumber — goes out about 500 ms after it; a
+        // ROLLBACK coming sooner would write it (locking.md §5).
+        TestDatabases.AwaitPageFree(copy.Path, holder);
+        (int slot, byte[] page1) = (Slot(copy.Path, LibRedUser), ReadRaw(copy.Path, holder, format));
+        HashSet<int> taken = [.. before.Except(MapPages(copy.Path, format.FreePagesMapPointerOffset))];
+        database.RollbackNested();
+        Assert.Equal(slot, Slot(copy.Path, LibRedUser));
+        Assert.Equal(page1, ReadRaw(copy.Path, holder, format));
+
+        switch (next)
+        {
+            case "SELECT":
+                Assert.Equal([1, 2], Ids(engine));
+                break;
+            case "BEGIN":
+                engine.ExecuteNonQuery("BEGIN TRANSACTION");
+                break;
+            default:
+                database.BeginNested();
+                Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'one!' WHERE Id = 1"));
+                Assert.Equal(slot, Slot(copy.Path, LibRedUser));
+                Assert.Equal(page1, ReadRaw(copy.Path, holder, format));
+                database.CommitNested();
+                break;
+        }
+        Assert.Equal(slot + 1, Slot(copy.Path, LibRedUser));
+        Assert.NotEmpty(MapPages(copy.Path, format.FreePagesMapPointerOffset).Intersect(taken));
+        if (next == "BEGIN") engine.ExecuteNonQuery("ROLLBACK");
+        Assert.Equal([1, 2], Ids(engine));
+        Assert.Equal(slot + 1, Slot(copy.Path, LibRedUser));   // the look is made once
+        LibRed.Core.Tests.TestDatabases.AssertPageOwnership(database);
+    }
+
+    // Beside another user the look is refused — ACE's probe of the other users' bytes — and nothing is written: the
+    // pages wait, and go to the free map at the session's first look once it is alone (measured, the file calls traced:
+    // a second user connected through the ROLLBACK and two statements, then gone). The other user is a second
+    // JetLockFile handle holding user 1's bytes.
+    [Fact]
+    public void Beside_another_user_the_pages_a_ROLLBACK_left_wait_until_the_session_is_alone()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        const int user = 2;
+        using JetLockFile other = JetLockFile.Open(JetLockFile.PathFor(copy.Path)!, createIfMissing: true);
+        Assert.True(other.TryLock(JetLockLayout.SessionByte(1), 1));
+        Assert.True(other.TryLock(JetLockLayout.UserByte(1), 1));
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        CreateTwoRowsWithMemo(engine, database);
+        JetFormatBase format = FormatOf(copy.Path);
+        int holder = MapHolder(copy.Path, format);
+        HashSet<int> before = MapPages(copy.Path, format.FreePagesMapPointerOffset);
+
+        database.BeginNested();
+        engine.ExecuteNonQuery("INSERT INTO T (A, M) VALUES ('three', @m)", LongMemo);
+        TestDatabases.AwaitPageFree(copy.Path, holder);   // the INSERT's early write, about 500 ms after it
+        (int slot, byte[] page1) = (Slot(copy.Path, user), ReadRaw(copy.Path, holder, format));
+        HashSet<int> taken = [.. before.Except(MapPages(copy.Path, format.FreePagesMapPointerOffset))];
+        database.RollbackNested();
+        for (int statement = 0; statement < 2; statement++)
+        {
+            Assert.Equal([1, 2], Ids(engine));
+            Assert.Equal(slot, Slot(copy.Path, user));
+            Assert.Equal(page1, ReadRaw(copy.Path, holder, format));
+        }
+
+        other.Unlock(JetLockLayout.UserByte(1), 1);
+        other.Unlock(JetLockLayout.SessionByte(1), 1);
+        Assert.Equal([1, 2], Ids(engine));
+        Assert.Equal(slot + 1, Slot(copy.Path, user));
+        Assert.NotEmpty(MapPages(copy.Path, format.FreePagesMapPointerOffset).Intersect(taken));
+        LibRed.Core.Tests.TestDatabases.AssertPageOwnership(database);
+    }
+
+    // A chain a statement gives back — here a DELETE of its row. On its own the statement looks at the maps as it ends
+    // and the chain is in the free map with its batch. Inside a transaction it is not there when the transaction has
+    // committed: ACE's COMMIT makes no look for it and writes no page 1, and the session's next statement on its own
+    // gives it back as it begins, in a batch of the look's own (measured, the file calls traced).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_chain_given_back_reaches_the_free_map_as_its_statement_ends_or_after_its_transaction(bool inTransaction)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        CreateTwoRowsWithMemo(engine, database);
+        engine.ExecuteNonQuery("INSERT INTO T (A, M) VALUES ('three', @m)", LongMemo);
+        TestDatabases.AwaitDeferredWrite(database);   // the file has the INSERT about 500 ms after it
+        JetFormatBase format = FormatOf(copy.Path);
+        int holder = MapHolder(copy.Path, format);
+        HashSet<int> free = MapPages(copy.Path, format.FreePagesMapPointerOffset);
+        (int slot, byte[] page1) = (Slot(copy.Path, LibRedUser), ReadRaw(copy.Path, holder, format));
+
+        if (inTransaction) database.BeginNested();
+        Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM T WHERE Id = 3"));
+        if (inTransaction)
+        {
+            database.CommitNested();
+            Assert.Equal(slot + 1, Slot(copy.Path, LibRedUser));
+            Assert.Equal(page1, ReadRaw(copy.Path, holder, format));
+            Assert.Equal([1, 2], Ids(engine));
+            Assert.Equal(slot + 2, Slot(copy.Path, LibRedUser));
+        }
+        else
+        {
+            TestDatabases.AwaitDeferredWrite(database);   // the DELETE's batch, page 1 in it, about 500 ms after it
+            Assert.Equal(slot + 1, Slot(copy.Path, LibRedUser));
+        }
+        HashSet<int> given = [.. MapPages(copy.Path, format.FreePagesMapPointerOffset).Except(free)];
+        Assert.True(given.Count > 32, $"The chain's pages given back: {given.Count}.");
+        LibRed.Core.Tests.TestDatabases.AssertPageOwnership(database);
+    }
+
+    // A page the free map gives a statement lies inside the file once a chain has been given back. ACE writes it with no
+    // lock of its own, and another user's lock on it is not met (measured, the file calls traced: an INSERT's chain
+    // written onto the pages a DELETE had freed, the first of them held by another handle throughout).
+    [Fact]
+    public void A_page_the_free_map_gives_inside_the_file_is_written_whoever_holds_its_lock()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        CreateTwoRowsWithMemo(engine, database);
+        engine.ExecuteNonQuery("INSERT INTO T (A, M) VALUES ('three', @m)", LongMemo);
+        TestDatabases.AwaitDeferredWrite(database);   // the file has each statement about 500 ms after it
+        JetFormatBase format = FormatOf(copy.Path);
+        HashSet<int> free = MapPages(copy.Path, format.FreePagesMapPointerOffset);
+        Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM T WHERE Id = 3"));
+        TestDatabases.AwaitDeferredWrite(database);
+        int[] chain = [.. MapPages(copy.Path, format.FreePagesMapPointerOffset).Except(free).Where(page => page < PageCount(copy.Path)).Order()];
+        Assert.NotEmpty(chain);
+
+        using JetLockFile other = OtherUserOf(copy.Path);
+        foreach (int page in chain) HoldExclusive(other, page);
+        byte[][] images = [.. chain.Select(page => ReadRaw(copy.Path, page, format))];
+        var wait = Stopwatch.StartNew();
+        Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO T (A, M) VALUES ('four', @m)", LongMemo));
+        Assert.InRange(wait.ElapsedMilliseconds, 0, 1500);
+        TestDatabases.AwaitDeferredWrite(database, chain);
+        Assert.Contains(chain, page => !images[Array.IndexOf(chain, page)].AsSpan().SequenceEqual(ReadRaw(copy.Path, page, format)));
+        Assert.Equal(MemoLength, MemoLengthOf(engine, 4));
+        foreach (int page in chain) ReleaseExclusive(other, page);
+        LibRed.Core.Tests.TestDatabases.AssertPageOwnership(database);
+    }
+
+    // A DELETE that gives a chain back looks at the maps once, after the table's definition page, as ACE's does
+    // (measured, the file calls traced): with page 1 held by another handle it holds the definition page while it
+    // waits, goes on after one round of retries with page 1 unwritten, and the chain reaches the free map at the
+    // session's next look that is granted.
+    [Fact]
+    public void A_DELETE_looks_at_the_maps_after_its_definition_page_and_goes_on_without_page_1()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        (int tdef, _) = CreateTwoRowsWithMemo(engine, database);
+        engine.ExecuteNonQuery("INSERT INTO T (A, M) VALUES ('three', @m)", LongMemo);
+        TestDatabases.AwaitDeferredWrite(database);   // the file has the INSERT about 500 ms after it
+        JetFormatBase format = FormatOf(copy.Path);
+        int holder = MapHolder(copy.Path, format);
+        HashSet<int> free = MapPages(copy.Path, format.FreePagesMapPointerOffset);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, holder);
+        byte[] page1 = ReadRaw(copy.Path, holder, format);
+
+        int affected = 0;
+        var wait = Stopwatch.StartNew();
+        Thread delete = OnOwnThread(() => affected = engine.ExecuteNonQuery("DELETE FROM T WHERE Id = 3"));
+        Thread.Sleep(1000);
+        Assert.False(ExclusiveIsFree(other, tdef));
+        delete.Join();
+        wait.Stop();
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 4000);
+        Assert.Equal(1, affected);
+        Assert.Equal(page1, ReadRaw(copy.Path, holder, format));
+        Assert.Equal(free.Order(), MapPages(copy.Path, format.FreePagesMapPointerOffset).Order());
+
+        ReleaseExclusive(other, holder);
+        Assert.Equal([1, 2], Ids(engine));
+        Assert.True(MapPages(copy.Path, format.FreePagesMapPointerOffset).Count > free.Count + 32);
+        LibRed.Core.Tests.TestDatabases.AssertPageOwnership(database);
+    }
+
     // Page 1 held by another user past the retries, as ACE 16 met it (measured: a session's INSERTs that fit the table's
     // data page went ahead and wrote no map; then an INSERT … SELECT of 100 rows of about 250 bytes, needing a new run of
     // pages once the data page was full): 3218 after one round of retries, about 2.2 s; the AutoNumbers drawn and the rows
@@ -744,6 +1012,7 @@ public class AllocationLockStatementTests
         Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO U (Kv, Pd) VALUES (2, 'two')"));
         Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO U (Kv, Pd) VALUES (3, 'three')"));
         Assert.Equal(page1, ReadRaw(copy.Path, holder, format));
+        TestDatabases.AwaitDeferredWrite(database, holder);   // the file has the last INSERT about 500 ms after it
         (int counter, int rows, int slot) = (LastAutoNumber(copy.Path, tdef), RowCount(copy.Path, tdef), Slot(copy.Path, LibRedUser));
 
         var wait = Stopwatch.StartNew();
@@ -753,6 +1022,8 @@ public class AllocationLockStatementTests
         Assert.Equal(CurrentlyLocked, refused.Message);
         Assert.InRange(wait.ElapsedMilliseconds, 1900, 4000);
 
+        // The AutoNumbers are written inside the statement; the counts its failure keeps about 500 ms after it.
+        TestDatabases.AwaitDeferredWrite(database, holder);
         int drawn = LastAutoNumber(copy.Path, tdef) - counter;
         Assert.True(drawn > 1, $"The INSERT … SELECT drew {drawn} AutoNumbers before it was refused.");
         Assert.Equal(rows + drawn - 1, RowCount(copy.Path, tdef));
@@ -806,6 +1077,7 @@ public class AllocationLockStatementTests
         statements.ExecuteNonQuery(create);
         Assert.Equal(100, statements.ExecuteNonQuery(first));
         Assert.NotEqual(0u, database.Channel.Allocator.State.Bits);   // the session holds a run it has partly used
+        TestDatabases.AwaitDeferredWrite(database);   // the file has the INSERT … SELECT about 500 ms after it
         int tdef = database.Catalog.FindTable("W")!.DefinitionPage;
         int holder = MapHolder(copy.Path, format);
         HashSet<int> free = MapPages(copy.Path, format.FreePagesMapPointerOffset);
@@ -821,6 +1093,8 @@ public class AllocationLockStatementTests
         Assert.Equal(CurrentlyLocked, refused.Message);
         Assert.InRange(wait.ElapsedMilliseconds, 6000, 15_000);
 
+        // The AutoNumbers are written inside the statement; the counts its failure keeps about 500 ms after it.
+        TestDatabases.AwaitDeferredWrite(database, holder);
         int drawn = LastAutoNumber(copy.Path, tdef) - counter;
         Assert.True(drawn > 1, $"The INSERT … SELECT drew {drawn} AutoNumbers before it was refused.");
         Assert.Equal(rows + drawn - 1, RowCount(copy.Path, tdef));
@@ -877,6 +1151,7 @@ public class AllocationLockStatementTests
         ReleaseExclusive(other, holder);
         Assert.Equal(1, engine.ExecuteNonQuery(update));
         Assert.Equal(new string('h', 2500) + "zz", engine.ExecuteQuery("SELECT Notes FROM LockT WHERE Id = 7").Rows.Single()[0]);
+        TestDatabases.AwaitDeferredWrite(database);   // the SELECT's byte on the chain goes about 500 ms after it
         AssertNothingLocked(other, copy.Path);
         LibRed.Core.Tests.TestDatabases.AssertPageOwnership(database);
     }
@@ -887,6 +1162,58 @@ public class AllocationLockStatementTests
         byte[] bytes = new byte[stream.Length];
         stream.ReadExactly(bytes);
         return bytes;
+    }
+
+    // Once a statement of the transaction has grown or converted the free map — the file passing the pages its record
+    // covers — the maps cannot be split from the rest of its change, and page 1 is written and let go only by the
+    // COMMIT (locking.md §5): not after that statement, not after one that leaves the maps as they were, which reads
+    // and compares nothing of them (PageChannel.PublishAheadOfCommit), and not after one that takes more pages.
+    [Fact]
+    public void In_a_transaction_a_free_map_grown_is_held_to_COMMIT_through_the_statements_that_follow()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        CreateTwoRowsWithMemo(engine, database);
+        JetFormatBase format = FormatOf(copy.Path);
+        int holder = MapHolder(copy.Path, format);
+        byte[] map = ReadRaw(copy.Path, holder, format);
+        (int start, int offset, int length) = FreeRecord(map, copy.Path, format);
+        int covered = start + Storage.UsageMap.InlineBits(map.AsSpan(offset, length), format).Length * 8;
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        int rows = 2;
+        // While the file stays inside what the record covers, each INSERT's run is written early and page 1 let go.
+        while (database.Channel.PageCount <= covered)
+        {
+            Assert.True(rows < 20, $"The file has not passed {covered} pages after {rows - 2} long values.");
+            TestDatabases.AwaitPageFree(copy.Path, holder);
+            map = ReadRaw(copy.Path, holder, format);
+            engine.ExecuteNonQuery("INSERT INTO T (A, M) VALUES ('more', @m)", LongMemo);
+            rows++;
+        }
+
+        void AssertHeld(string after)
+        {
+            Thread.Sleep(TestDatabases.DeferredWriteBound);   // what the statement writes early has gone out by now
+            Assert.True(map.AsSpan().SequenceEqual(ReadRaw(copy.Path, holder, format)), $"Page {holder} was written after {after}.");
+            Assert.False(ExclusiveIsFree(other, holder), $"Page {holder} was let go after {after}.");
+        }
+        AssertHeld("the INSERT that grew the map");
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'one!' WHERE Id = 1"));
+        AssertHeld("an UPDATE in place");
+        engine.ExecuteNonQuery("INSERT INTO T (A, M) VALUES ('more', @m)", LongMemo);
+        rows++;
+        AssertHeld("an INSERT that took more pages");
+
+        engine.ExecuteNonQuery("COMMIT");
+        AssertNothingLocked(other, copy.Path);
+        Assert.False(map.AsSpan().SequenceEqual(ReadRaw(copy.Path, holder, format)), $"The COMMIT did not write page {holder}.");
+        Assert.Equal(rows, Ids(engine).Length);
+        Assert.Equal(MemoLength, MemoLengthOf(engine, rows));
+        LibRed.Core.Tests.TestDatabases.AssertPageOwnership(database);
     }
 
     private const int LibRedUser = 1;
@@ -970,10 +1297,14 @@ public class AllocationLockStatementTests
     private static JetLockFile OtherUserOf(string databasePath) =>
         JetLockFile.Open(JetLockFile.PathFor(databasePath)!, createIfMissing: false);
 
+    // The other user's exclusive lock on a page nobody holds. The connection's last statement on its own holds the
+    // pages it wrote, and a transaction's the definition page and page 1 of its early write, until its deferred write
+    // has gone out, about 500 ms after it (measured, locking.md §5): a test that takes one of them waits that out
+    // first, and says so (TestDatabases.AwaitDeferredWrite, AwaitPageFree).
     private static void HoldExclusive(JetLockFile other, int page)
     {
         (long offset, long length) = JetLockLayout.ExclusiveRange(JetLockRegion.WriteRead, page, OtherUser);
-        Assert.True(other.TryLock(offset, length));
+        Assert.True(other.TryLock(offset, length), $"Page {page} is locked.");
     }
 
     private static void ReleaseExclusive(JetLockFile other, int page)
@@ -990,6 +1321,9 @@ public class AllocationLockStatementTests
         return true;
     }
 
+    // Nothing is locked, now. After a statement on its own that is so once its deferred write has gone out, about
+    // 500 ms after it (measured, locking.md §5): a test waits that out first, and says so
+    // (TestDatabases.AwaitDeferredWrite).
     private static void AssertNothingLocked(JetLockFile other, string path)
     {
         for (int page = 0; page < PageCount(path); page++)
@@ -1044,6 +1378,8 @@ public class AllocationLockStatementTests
     // and its row count moved, its slot moved, the page let go.
     private static void OtherUserCounts(JetLockFile other, string path, int tdef, int lastAutoNumber, int rowsChange)
     {
+        // It waits out the early write of the connection's INSERT, which holds the definition page about 500 ms on.
+        TestDatabases.AwaitPageFree(path, tdef);
         HoldExclusive(other, tdef);
         JetFormatBase format = FormatOf(path);
         byte[] page = ReadRaw(path, tdef, format);

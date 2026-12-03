@@ -9,8 +9,11 @@ namespace LibRed.Core.Tests;
 public class GlobalMapGrowthTests : TempDatabaseTest
 {
     // ACE keeps the session's reservation through a rollback — to a savepoint (a nested transaction, a failed
-    // statement) as of the transaction — and puts the pages the undone writes took from it in the free map rather
-    // than back into it, so the next page is the reservation's next (measured: RollbackAllocationProbeTest).
+    // statement) as of the transaction — and does not put the pages the undone writes took from it back into it, so
+    // the next page is the reservation's next (measured: RollbackAllocationProbeTest). A rollback to a savepoint
+    // locks and writes nothing: those pages are in no map until the session next looks at the maps (ACE 16, measured,
+    // the file calls traced: a nested transaction's rollback made no call, the file of a process killed before the
+    // COMMIT had the undone pages in neither map, and the COMMIT locked and wrote page 1 with them free).
     [Fact]
     public void Rollback_keeps_the_reservation_and_frees_the_pages_it_took()
     {
@@ -23,7 +26,7 @@ public class GlobalMapGrowthTests : TempDatabaseTest
         var savepoint = channel.CreateSavepoint();
         int second = channel.Allocator.Allocate();
         channel.RollbackToSavepoint(savepoint);
-        Assert.Contains(second, GlobalFree(channel));
+        Assert.DoesNotContain(second, GlobalFree(channel));
         Assert.Equal(second + 1, channel.Allocator.Allocate());
         channel.RollbackTransaction();
         HashSet<int> free = GlobalFree(channel);

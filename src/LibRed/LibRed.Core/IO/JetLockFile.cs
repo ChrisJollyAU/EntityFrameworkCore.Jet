@@ -24,37 +24,41 @@ namespace LibRed.IO;
 /// </remarks>
 internal sealed class JetLockFile : IDisposable
 {
-    /// <summary>The lock file beside an ACE database (<c>.accdb</c>, <c>.accde</c>).</summary>
+    /// <summary>The lock file's extension beside a database in an ACE format.</summary>
     public const string AceExtension = ".laccdb";
 
-    /// <summary>The lock file beside a Jet database or workgroup file (<c>.mdb</c>, <c>.mdw</c>).</summary>
+    /// <summary>The lock file's extension beside a database or workgroup file in a Jet format.</summary>
     public const string JetExtension = ".ldb";
 
     private readonly SafeFileHandle _handle;
 
     private JetLockFile(SafeFileHandle handle) => _handle = handle;
 
-    /// <summary>The lock file Jet/ACE uses for <paramref name="databasePath"/>: the same name with the database's
-    /// extension replaced, or null for an extension Jet/ACE does not lock.</summary>
-    public static string? PathFor(string databasePath)
+    /// <summary>The lock file ACE uses for <paramref name="databasePath"/>: the same name with its last extension
+    /// replaced — or one added, when it has none — by the format's (measured, <c>docs/format/locking.md</c> §1):
+    /// <see cref="AceExtension"/> for a file in an ACE format and <see cref="JetExtension"/> for one in a Jet format,
+    /// whatever the database's own extension is (<c>c.dat</c> in an ACE format: <c>c.laccdb</c>). With
+    /// <paramref name="ace"/> null — the format not known, as when ACE cannot open the database and looks in the lock
+    /// file to say who has it — it goes by the name: <see cref="AceExtension"/> for <c>.accdb</c>, <c>.accde</c>,
+    /// <c>.accdr</c> and <c>.accdt</c>, in any case, and <see cref="JetExtension"/> for every other name.</summary>
+    public static string PathFor(string databasePath, bool? ace = null) =>
+        Path.ChangeExtension(databasePath, ace ?? HasAceExtension(databasePath, StringComparison.OrdinalIgnoreCase) ? AceExtension : JetExtension);
+
+    /// <summary>Whether <paramref name="databasePath"/> has one of the extensions ACE takes for an ACE database's
+    /// before it has read the file: <c>.accdb</c>, <c>.accde</c>, <c>.accdr</c>, <c>.accdt</c>.</summary>
+    public static bool HasAceExtension(string databasePath, StringComparison comparison)
     {
         string extension = Path.GetExtension(databasePath);
-        string? lockExtension =
-            extension.Equals(".accdb", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".accde", StringComparison.OrdinalIgnoreCase) ? AceExtension
-            : extension.Equals(".mdb", StringComparison.OrdinalIgnoreCase)
-              || extension.Equals(".mdw", StringComparison.OrdinalIgnoreCase) ? JetExtension
-            : null;
-        return lockExtension is null ? null : Path.ChangeExtension(databasePath, lockExtension);
+        return extension.Equals(".accdb", comparison) || extension.Equals(".accde", comparison)
+            || extension.Equals(".accdr", comparison) || extension.Equals(".accdt", comparison);
     }
 
     /// <summary>Opens the lock file at <paramref name="path"/> for locking and for writing a user record, as ACE
     /// opens it: read/write, shared for read and write. Not shared for delete, also as ACE: a user that closes and
     /// finds nobody else connected deletes the file, and a handle another user still has open on it is what makes
-    /// that delete fail rather than pull the file out from under them. The file is opened as it stands first, and
-    /// only a file or directory not found falls back to open-or-create: that is much cheaper than open-or-create
-    /// when the file exists, which it does for every user but the first, and the fallback still ends correctly when
-    /// another user creates or deletes the file in between.</summary>
+    /// that delete fail rather than pull the file out from under them. With <paramref name="createIfMissing"/> it is
+    /// opened as every ACE connection opens it (measured): open-or-create, that handle closed at once, then opened as
+    /// it stands — so a file another user deletes between the two is not found.</summary>
     /// <param name="path">The lock file.</param>
     /// <param name="createIfMissing">Create the file when it does not exist; otherwise a missing file throws
     /// <see cref="FileNotFoundException"/>.</param>
@@ -63,13 +67,30 @@ internal sealed class JetLockFile : IDisposable
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Jet lock-file locking is only implemented on Windows.");
 
-        try
+        if (!createIfMissing)
+            return new JetLockFile(File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, FileOptions.RandomAccess));
+        lock (OpenOrDelete)
         {
-            return new JetLockFile(File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite));
+            File.OpenHandle(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite, FileOptions.RandomAccess).Dispose();
+            return new JetLockFile(File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, FileOptions.RandomAccess));
         }
-        catch (Exception e) when (createIfMissing && e is FileNotFoundException or DirectoryNotFoundException)
+    }
+
+    // A connecting user's two opens of the lock file and a closing user's delete of it, one at a time in the process,
+    // as ACE's are: its connections of one process, opening and closing on three threads at once, never found the file
+    // gone between the two opens, over 545 deletes among 1618 opens (measured). Between processes nothing keeps them
+    // apart, in ACE either: the file gone at the second open is one of the ways it cannot be had (locking.md §1).
+    private static readonly Lock OpenOrDelete = new();
+
+    /// <summary>Deletes the lock file at <paramref name="path"/> as a user that has closed its handle on it does —
+    /// every ACE user, whoever else is connected (measured): any other handle open on the file refuses the delete,
+    /// since no user shares it for deleting, and that is not an error.</summary>
+    public static void Delete(string path)
+    {
+        lock (OpenOrDelete)
         {
-            return new JetLockFile(File.OpenHandle(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite));
+            try { File.Delete(path); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* another user has it open */ }
         }
     }
 

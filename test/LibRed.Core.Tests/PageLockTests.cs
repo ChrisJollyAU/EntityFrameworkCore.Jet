@@ -111,6 +111,45 @@ public class PageLockTests
         Assert.Equal(0x51, channel.ReadPage(5).Span[100]);
     }
 
+    // A row rewritten through the Core API is written by the columns set, not by the bytes that change, as ACE's UPDATE
+    // writes it (measured, ACE 16: UPDATE … SET V = V of a column with no index locked and wrote the row's data page, its
+    // slot one higher; SET Id = Id the data page and the primary key's leaf, held to COMMIT in a transaction).
+    [Fact]
+    public void A_row_set_to_the_values_it_holds_through_the_Core_API_writes_its_page_and_the_leaves_of_the_columns_set()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        CreateCountedTables(database);
+        Table y = database.OpenTable("Y");
+        (RowId id, object?[] values) = y.Rows().WithIds().Single();
+        int key = y.Definition.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        int slot = Slot(copy.Path, 1);
+        database.BeginTransaction();
+        y.Update(id, values, new HashSet<int>());
+        Assert.False(ExclusiveIsFree(other, id.Page));
+        Assert.True(ExclusiveIsFree(other, key));
+        database.Commit();
+        Assert.Equal(slot + 1, Slot(copy.Path, 1));
+        Assert.True(ExclusiveIsFree(other, id.Page));
+
+        database.BeginTransaction();
+        y.Update(id, values, new HashSet<int> { 0 });
+        Assert.False(ExclusiveIsFree(other, id.Page));
+        Assert.False(ExclusiveIsFree(other, key));
+        database.Commit();
+        Assert.Equal(slot + 2, Slot(copy.Path, 1));
+        Assert.True(ExclusiveIsFree(other, key));
+
+        // With no transaction of the caller's, each is a batch of its own, written about 500 ms after it.
+        y.Update(id, values, new HashSet<int> { 0 });
+        TestDatabases.AwaitDeferredWrite(database);
+        Assert.Equal(slot + 3, Slot(copy.Path, 1));
+        Assert.Equal("y", y.Rows().Single()[1]);
+    }
+
     [Fact]
     public void A_page_appended_by_the_transaction_is_not_locked()
     {
@@ -289,6 +328,7 @@ public class PageLockTests
         work = WritesPageFiveStaleTheFirstTime(database.Channel, copy.Path, other);
         database.WriteExclusive(() => { runs++; return work(); });
         Assert.Equal(2, runs);
+        TestDatabases.AwaitDeferredWrite(database);   // an implicit commit is in the file about 500 ms after it
         Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
         Assert.True(ExclusiveIsFree(other, 5));
     }
@@ -349,6 +389,7 @@ public class PageLockTests
         });
         Assert.Equal(2, runs);
         if (inTransaction) database.Commit();
+        else TestDatabases.AwaitDeferredWrite(database);   // an implicit commit is in the file about 500 ms after it
         Assert.Equal(0x62, TestDatabases.ReadPage(copy.Path, 6)[100]);
         Assert.Equal(0x72, TestDatabases.ReadPage(copy.Path, 7)[100]);
         Assert.NotEqual(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
@@ -442,12 +483,14 @@ public class PageLockTests
             return database.WriteExclusive(() => { inner++; return work(); });
         });
         Assert.Equal((2, 2), (outer, inner));
+        TestDatabases.AwaitDeferredWrite(database);   // an implicit commit is in the file about 500 ms after it
         Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
         Assert.True(ExclusiveIsFree(other, 5));
     }
 
-    // A statement inside another — an EXEC running a stored query — is run again on its own, the enclosing statement's
-    // scope held meanwhile; the enclosing one runs once.
+    // A statement inside another that has asked the database for nothing before it began is run again on its own, the
+    // enclosing statement's scope held meanwhile; the enclosing one runs once. (An EXEC is not this case: it has looked
+    // its stored query up before running it, so the query is part of it — the test above.)
     [Fact]
     public void A_statement_inside_another_meeting_another_users_commit_is_run_again_on_its_own()
     {
@@ -464,6 +507,7 @@ public class PageLockTests
             return database.WriteExclusive(() => { inner++; return work(); });
         });
         Assert.Equal((1, 2), (outer, inner));
+        TestDatabases.AwaitDeferredWrite(database);   // an implicit commit is in the file about 500 ms after it
         Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
         Assert.True(ExclusiveIsFree(other, 5));
     }
@@ -489,6 +533,7 @@ public class PageLockTests
             return external.WriteExclusive(() => { write++; return work(); });
         });
         Assert.Equal((2, 2), (statement, write));
+        TestDatabases.AwaitDeferredWrite(external);   // an implicit commit is in the file about 500 ms after it
         Assert.Equal(0x51, TestDatabases.ReadPage(externalCopy.Path, 5)[100]);
         Assert.True(ExclusiveIsFree(other, 5));
     }
@@ -556,6 +601,7 @@ public class PageLockTests
             return work();
         });
         Assert.Equal(2, runs);
+        TestDatabases.AwaitDeferredWrite(database);   // an implicit commit is in the file about 500 ms after it
         Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
         Assert.True(ExclusiveIsFree(other, 5));
     }
@@ -813,24 +859,19 @@ public class PageLockTests
     [Fact]
     public void An_unregistered_channel_takes_no_lock_and_waits_for_nobody()
     {
-        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        // Only off Windows is a shared, writable channel no Jet user. On Windows every such open registers or opens the
+        // file as ACE does when it cannot (measured): a directory where the lock file goes — ACE is denied the lock file
+        // and opens the database read-only — and a file of any other extension, which ACE locks like any database.
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "On Windows a shared writable open always registers as a Jet user.");
         using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
-        // A directory where the lock file goes: the registration cannot open it and carries on unregistered, as it
-        // does off Windows.
-        string lockPath = JetLockFile.PathFor(copy.Path)!;
-        Directory.CreateDirectory(lockPath);
-        try
-        {
-            using var channel = PageChannel.Open(copy.Path, readOnly: false);
-            Assert.Null(channel.UserNumber);
-            var wait = Stopwatch.StartNew();
-            channel.BeginTransaction();
-            WriteMarker(channel, 5, 0x51);
-            channel.CommitTransaction();
-            WriteMarker(channel, 6, 0x61);
-            Assert.True(wait.ElapsedMilliseconds < 1000, $"The writes took {wait.ElapsedMilliseconds} ms.");
-        }
-        finally { Directory.Delete(lockPath); }
+        using var channel = PageChannel.Open(copy.Path, readOnly: false);
+        Assert.Null(channel.UserNumber);
+        var wait = Stopwatch.StartNew();
+        channel.BeginTransaction();
+        WriteMarker(channel, 5, 0x51);
+        channel.CommitTransaction();
+        WriteMarker(channel, 6, 0x61);
+        Assert.True(wait.ElapsedMilliseconds < 1000, $"The writes took {wait.ElapsedMilliseconds} ms.");
     }
 
     // ACE reads a chained long value under its shared byte on the chain's first page, and no other page of it, held for
@@ -856,6 +897,9 @@ public class PageLockTests
             Assert.True(ExclusiveIsFree(other, pages[2]));
             return 0;
         });
+        // The statement's byte goes with the connection's waiting batch: about 500 ms after it (locking.md §5).
+        Assert.False(ExclusiveIsFree(other, pages[0]));
+        Assert.InRange(TestDatabases.AwaitDeferredWrite(copy.Path).TotalMilliseconds, 200, TestDatabases.DeferredWriteBound.TotalMilliseconds);
         Assert.True(ExclusiveIsFree(other, pages[0]));
 
         // Outside every scope it is held for the read alone.
@@ -879,8 +923,10 @@ public class PageLockTests
         var refused = Assert.Throws<InvalidOperationException>(() => store.Resolve(descriptor));
         wait.Stop();
         Assert.Equal(CouldNotRead, refused.Message);
-        // Three rounds of ACE's 21 retries, back to back: ACE's refused read fails after about 6.5 s (measured).
-        Assert.InRange(wait.ElapsedMilliseconds, 6000, 15_000);
+        // One round of ACE's 21 retries: a read of a chained value another user holds fails after about 2.2 s (measured
+        // on a 10,000-character chained memo: a DAO recordset's read of the field, 2.17–2.18 s each time it is read; the
+        // 6.5 s of an OLE DB ExecuteScalar is three such reads, the provider's one at the open and two at the fetch).
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 6000);
 
         // Another page of the chain held refuses nothing.
         ReleaseExclusive(other, pages[0]);

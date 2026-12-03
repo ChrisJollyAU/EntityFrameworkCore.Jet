@@ -85,6 +85,45 @@ public class PageLockAccessTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // A row set to the values it holds is locked as one that changes (measured: ACE's UPDATE … SET V = V locks the row's
+    // data page and holds it to COMMIT): each engine's, in a transaction, refuses the other's UPDATE of another row on
+    // the page with 3218 until it commits.
+    [Fact]
+    public void A_row_set_to_its_own_values_in_a_transaction_refuses_the_other_engines_UPDATE_of_its_page_until_COMMIT()
+    {
+        string path = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        try
+        {
+            using JetDatabase database = JetDatabase.Open(path, readOnly: false);
+            var engine = new QueryEngine(database);
+            CreateRows(engine, 2);
+            using OleDbConnection ace = AceTestDatabase.Open(path);
+
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = A WHERE Id = 1"));
+            var aceRefused = Assert.Throws<OleDbException>(() => Exec(ace, "UPDATE T SET A = 'ace' WHERE Id = 2"));
+            Assert.Equal("3218", aceRefused.Errors[0].SQLState);
+            engine.ExecuteNonQuery("COMMIT");
+            Exec(ace, "UPDATE T SET A = 'ace' WHERE Id = 2");
+            Thread.Sleep(1000);   // ACE's deferred write of that, and its lock, are gone
+
+            using (OleDbTransaction transaction = ace.BeginTransaction())
+            {
+                Exec(ace, "UPDATE T SET A = A WHERE Id = 2", transaction);
+                var wait = Stopwatch.StartNew();
+                var refused = Assert.Throws<InvalidOperationException>(
+                    () => engine.ExecuteNonQuery("UPDATE T SET A = 'libred' WHERE Id = 1"));
+                wait.Stop();
+                Assert.Equal(CurrentlyLocked, refused.Message);
+                Assert.InRange(wait.ElapsedMilliseconds, 1900, 10_000);
+                transaction.Commit();
+            }
+            Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'libred' WHERE Id = 1"));
+            Assert.Equal(["libred", "ace"], Values(engine, 2));
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
     [Fact]
     public void LibReds_UPDATE_right_after_ACEs_waits_for_ACEs_deferred_write_and_loses_neither()
     {
@@ -101,6 +140,41 @@ public class PageLockAccessTests
             Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'libred' WHERE Id = 1"));
 
             Assert.Equal(["libred", "ace"], Values(engine, 2));
+            Assert.True(Poll(AceSees, () => Value(ace, 1) == "libred"), "ACE did not read LibRed's update.");
+            Assert.Equal("ace", Value(ace, 2));
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // The other way round: LibRed's UPDATE on its own returns with its page unwritten and locked, as ACE's does, and
+    // writes it about 500 ms later; ACE's UPDATE of another row of the page, made at once, waits that out inside its
+    // retries and goes ahead on top of it, as it does beside another ACE user (measured: two ACE connections writing in
+    // turn with no transaction wait for each other's deferred write, about 540 ms).
+    [Fact]
+    public void ACEs_UPDATE_right_after_LibReds_waits_for_LibReds_deferred_write_and_loses_neither()
+    {
+        string path = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        try
+        {
+            using JetDatabase database = JetDatabase.Open(path, readOnly: false);
+            var engine = new QueryEngine(database);
+            CreateRows(engine, 2);
+
+            using OleDbConnection ace = AceTestDatabase.Open(path);
+            Assert.Equal("row2", Value(ace, 2));   // ACE has the page
+            int user = database.Channel.UserNumber!.Value, slot = TestDatabases.CommitSlot(path, user);
+            Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'libred' WHERE Id = 1"));
+            Assert.False(TestDatabases.NoPageIsLocked(path));   // LibRed's page waits, locked
+            Assert.Equal(slot, TestDatabases.CommitSlot(path, user));
+            var wait = Stopwatch.StartNew();
+            Exec(ace, "UPDATE T SET A = 'ace' WHERE Id = 2");
+            wait.Stop();
+            TestContext.Current.TestOutputHelper?.WriteLine($"ACE's UPDATE took {wait.ElapsedMilliseconds} ms.");
+            Assert.InRange(wait.ElapsedMilliseconds, 200, 1900);
+            Assert.Equal(slot + 1, TestDatabases.CommitSlot(path, user));   // LibRed's batch is in the file
+
+            Assert.True(Poll(AceSees, () => Values(engine, 2).SequenceEqual(["libred", "ace"])),
+                $"LibRed reads: {string.Join(", ", Values(engine, 2))}");
             Assert.True(Poll(AceSees, () => Value(ace, 1) == "libred"), "ACE did not read LibRed's update.");
             Assert.Equal("ace", Value(ace, 2));
         }
@@ -282,6 +356,36 @@ public class PageLockAccessTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // A LibRed result holds its shared byte on the chain of the row its reading is on, as ACE's reader holds the byte of
+    // the row it has fetched (measured), so ACE's UPDATE of that memo is refused with its own 3202 while the result stays
+    // on the row, and goes ahead once it has moved to the next.
+    [Fact]
+    public void ACEs_UPDATE_of_the_chained_memo_of_the_row_a_LibRed_result_is_on_is_refused_with_3202_until_it_moves_on()
+    {
+        string path = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        try
+        {
+            using JetDatabase database = JetDatabase.Open(path, readOnly: false);
+            var engine = new QueryEngine(database);
+            CreateMemo(engine);
+            engine.ExecuteNonQuery("INSERT INTO M (Id, Notes) VALUES (2, 'short')");
+
+            using OleDbConnection ace = AceTestDatabase.Open(path);
+            using (IEnumerator<object?[]> rows = engine.ExecuteQuery("SELECT Id, Notes FROM M").Rows.GetEnumerator())
+            {
+                Assert.True(rows.MoveNext());
+                Assert.Equal(LibRedMemo, rows.Current[1]);
+                var refused = Assert.Throws<OleDbException>(() => UpdateMemo(ace, AceMemo));
+                Assert.Equal("3202", refused.Errors[0].SQLState);
+
+                Assert.True(rows.MoveNext());
+                UpdateMemo(ace, AceMemo);
+            }
+            Assert.Equal(AceMemo, AceMemoValue(ace));
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
     // ACE's read of a chained memo keeps its shared byte on the chain's first page about 500 ms after the statement
     // (measured); LibRed's UPDATE replacing the memo locks that page exclusively, so it waits for ACE to let go, and then
     // goes ahead.
@@ -373,6 +477,414 @@ public class PageLockAccessTests
         }
     }
 
+    // An UPDATE writes what its SET names, changed or not — the row's page, the leaf of each index on a column named,
+    // a long value named — counts a key moved in each such index, and holds a referenced key named to its relationship's
+    // rule (measured, the file calls traced: locking.md §4): after the same statements on the same file, LibRed's file is
+    // byte for byte ACE's, its commit slot — one batch a statement — and each index's counts included, and the one
+    // statement ACE refuses LibRed refuses in ACE's words.
+    [Fact]
+    public void LibReds_and_ACEs_UPDATEs_of_rows_to_the_values_they_hold_leave_the_same_file()
+    {
+        string seed = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        string byAce = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        string byLibRed = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        const string related = "The record cannot be deleted or changed because table 'UR' includes related records.";
+        string[] statements =
+        [
+            "UPDATE U SET V = V WHERE Id = 1",
+            "UPDATE U SET A = A WHERE Id = 1",
+            "UPDATE U SET B = B WHERE Id IN (2, 3)",
+            "UPDATE U SET Id = Id WHERE Id = 2",
+            "UPDATE U SET A = 50, V = V WHERE Id = 3",
+            "UPDATE U SET Notes = Notes WHERE Id = 1",
+            "UPDATE U SET Notes = Notes WHERE Id = 2",
+            "UPDATE U SET V = 1 WHERE Id = 99",
+            "UPDATE UP SET Id = Id WHERE Id = 1",
+            "UPDATE UC SET P = P WHERE Id = 10",
+            "UPDATE UQ SET Id = Id WHERE Id = 2",
+            "UPDATE UQ SET Id = Id WHERE Id = 1",   // a row with a child and no cascade: refused
+            "UPDATE UR SET Q = Q WHERE Id = 10",
+        ];
+        try
+        {
+            // Built by ACE, the indexes on A over the rows: their totals count, where the primary key's reads 0.
+            using (OleDbConnection ace = AceTestDatabase.Open(seed))
+            {
+                Exec(ace, "CREATE TABLE U (Id LONG CONSTRAINT pkU PRIMARY KEY, A LONG, B LONG, V LONG, Notes MEMO)");
+                for (int i = 1; i <= 3; i++) Exec(ace, $"INSERT INTO U (Id, A, B, V) VALUES ({i}, {i * 10}, {i}, 0)");
+                Exec(ace, "UPDATE U SET Notes = String(1000, 'y') WHERE Id = 1");
+                Exec(ace, "UPDATE U SET Notes = 'short' WHERE Id = 2");
+                Exec(ace, "CREATE INDEX ixA ON U (A)");
+                Exec(ace, "CREATE INDEX ixAB ON U (A, B)");
+                Exec(ace, "CREATE TABLE UP (Id LONG CONSTRAINT pkUP PRIMARY KEY, N TEXT(10))");
+                Exec(ace, "CREATE TABLE UC (Id LONG CONSTRAINT pkUC PRIMARY KEY, P LONG, "
+                    + "CONSTRAINT fkUC FOREIGN KEY (P) REFERENCES UP (Id) ON UPDATE CASCADE)");
+                Exec(ace, "CREATE TABLE UQ (Id LONG CONSTRAINT pkUQ PRIMARY KEY, N TEXT(10))");
+                Exec(ace, "CREATE TABLE UR (Id LONG CONSTRAINT pkUR PRIMARY KEY, Q LONG, CONSTRAINT fkUR FOREIGN KEY (Q) REFERENCES UQ (Id))");
+                foreach (string table in (string[])["UP", "UQ"])
+                    for (int i = 1; i <= 2; i++) Exec(ace, $"INSERT INTO {table} (Id, N) VALUES ({i}, 'n{i}')");
+                Exec(ace, "INSERT INTO UC (Id, P) VALUES (10, 1)");
+                Exec(ace, "INSERT INTO UR (Id, Q) VALUES (10, 1)");
+            }
+            AceTestDatabase.ReleaseAbandonedComObjects();
+            File.Copy(seed, byAce, overwrite: true);
+            File.Copy(seed, byLibRed, overwrite: true);
+
+            using (OleDbConnection ace = AceTestDatabase.Open(byAce))
+                foreach (string statement in statements)
+                {
+                    if (!statement.Contains("UQ SET Id = Id WHERE Id = 1", StringComparison.Ordinal))
+                    {
+                        Exec(ace, statement);
+                        continue;
+                    }
+                    var refused = Assert.Throws<OleDbException>(() => Exec(ace, statement));
+                    Assert.Equal("3200", refused.Errors[0].SQLState);
+                    Assert.Equal(related, refused.Errors[0].Message);
+                }
+
+            using (JetDatabase database = JetDatabase.Open(byLibRed, readOnly: false))
+            {
+                var engine = new QueryEngine(database);
+                foreach (string statement in statements)
+                {
+                    if (!statement.Contains("UQ SET Id = Id WHERE Id = 1", StringComparison.Ordinal))
+                    {
+                        engine.ExecuteNonQuery(statement);
+                        continue;
+                    }
+                    Assert.Equal(related, Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(statement)).Message);
+                }
+            }
+            AceTestDatabase.ReleaseAbandonedComObjects();
+
+            byte[] seedFile = File.ReadAllBytes(seed), aceFile = File.ReadAllBytes(byAce), libRedFile = File.ReadAllBytes(byLibRed);
+            Assert.False(seedFile.AsSpan().SequenceEqual(aceFile));
+            Assert.Equal(aceFile.Length, libRedFile.Length);
+            int[] differing = [.. Enumerable.Range(0, aceFile.Length).Where(i => aceFile[i] != libRedFile[i])];
+            Assert.True(differing.Length == 0,
+                $"Bytes differ at {string.Join(", ", differing.Take(20).Select(i => $"page {i / 4096} 0x{i % 4096:X3}"))}.");
+        }
+        finally
+        {
+            TemporaryDatabase.Delete(seed);
+            TemporaryDatabase.Delete(byAce);
+            TemporaryDatabase.Delete(byLibRed);
+        }
+    }
+
+    // What an INSERT and a DELETE count, and what a failed one keeps (measured, the file calls traced: locking.md §4,
+    // §6): after the same statements on the same file — rows added one at a time and several at once, with and without
+    // an AutoNumber; rows deleted one and several, a cascade over three tables, parent first; a DELETE refused at its
+    // fourth row by a relationship, which leaves every row and the counts of the rows before it; an INSERT refused at
+    // its first row, and at its third; a DELETE inside a transaction — LibRed's file is byte for byte ACE's, its commit
+    // slot and every table's counts included.
+    [Fact]
+    public void LibReds_and_ACEs_INSERTs_and_DELETEs_leave_the_same_file()
+    {
+        string seed = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        string byAce = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        string byLibRed = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        (string Sql, bool Refused)[] statements =
+        [
+            ("INSERT INTO KT (Id, A, B, N) SELECT Id, V, V, 'x' FROM KS", false),
+            ("INSERT INTO KA (A) SELECT V FROM KS", false),
+            ("INSERT INTO KT VALUES (7, 70, 700, 'seven')", false),
+            ("DELETE FROM KT WHERE Id = 7", false),
+            ("DELETE FROM KT WHERE Id > 103", false),
+            ("DELETE FROM KP WHERE Id IN (1, 3)", false),
+            ("DELETE FROM KF", true),                                                             // refused at its fourth row
+            ("INSERT INTO KT (Id, A, B, N) SELECT Id, V, V, 'y' FROM KS", true),                  // refused at its first row
+            ("INSERT INTO KT (Id, A, B, N) SELECT IIf(Id < 103, Id + 3, Id - 2), V, V, 'z' FROM KS", true),   // at its third
+            ("BEGIN TRANSACTION", false),
+            ("DELETE FROM KT WHERE Id = 1", false),
+            ("DELETE FROM KF", true),
+            ("COMMIT", false),
+        ];
+        try
+        {
+            // Built by ACE; the indexes made over the rows have totals that count, where the others' read 0.
+            using (OleDbConnection ace = AceTestDatabase.Open(seed))
+            {
+                Exec(ace, "CREATE TABLE KT (Id LONG CONSTRAINT pkKT PRIMARY KEY, A LONG, B LONG, N TEXT(50))");
+                Exec(ace, "CREATE INDEX ixA ON KT (A)");
+                Exec(ace, "CREATE INDEX ixB ON KT (B)");
+                for (int i = 1; i <= 6; i++) Exec(ace, $"INSERT INTO KT VALUES ({i}, {i * 10}, {i * 100}, 'n{i}')");
+                Exec(ace, "CREATE INDEX ixN ON KT (N)");
+                Exec(ace, "CREATE TABLE KA (Id COUNTER CONSTRAINT pkKA PRIMARY KEY, A LONG)");
+                Exec(ace, "CREATE INDEX ixKA ON KA (A)");
+                for (int i = 1; i <= 3; i++) Exec(ace, $"INSERT INTO KA (A) VALUES ({i * 10})");
+                Exec(ace, "CREATE TABLE KS (Id LONG CONSTRAINT pkKS PRIMARY KEY, V LONG)");
+                for (int i = 1; i <= 5; i++) Exec(ace, $"INSERT INTO KS VALUES ({100 + i}, {i})");
+                Exec(ace, "CREATE TABLE KP (Id LONG CONSTRAINT pkKP PRIMARY KEY, N LONG)");
+                Exec(ace, "CREATE TABLE KC (Id LONG CONSTRAINT pkKC PRIMARY KEY, Pid LONG, "
+                    + "CONSTRAINT fkKC FOREIGN KEY (Pid) REFERENCES KP (Id) ON UPDATE CASCADE ON DELETE CASCADE)");
+                Exec(ace, "CREATE TABLE KG (Id LONG CONSTRAINT pkKG PRIMARY KEY, Cid LONG, "
+                    + "CONSTRAINT fkKG FOREIGN KEY (Cid) REFERENCES KC (Id) ON UPDATE CASCADE ON DELETE CASCADE)");
+                for (int i = 1; i <= 5; i++) Exec(ace, $"INSERT INTO KP VALUES ({i}, {i})");
+                foreach ((int id, int parent) in ((int, int)[])[(11, 1), (12, 1), (13, 3), (14, 4), (15, 5)])
+                    Exec(ace, $"INSERT INTO KC VALUES ({id}, {parent})");
+                foreach ((int id, int parent) in ((int, int)[])[(101, 11), (102, 11), (103, 13), (104, 14), (105, 15)])
+                    Exec(ace, $"INSERT INTO KG VALUES ({id}, {parent})");
+                Exec(ace, "CREATE TABLE KF (Id LONG CONSTRAINT pkKF PRIMARY KEY, N LONG)");
+                Exec(ace, "CREATE TABLE KFC (Id LONG CONSTRAINT pkKFC PRIMARY KEY, Pid LONG, CONSTRAINT fkKFC FOREIGN KEY (Pid) REFERENCES KF (Id))");
+                Exec(ace, "INSERT INTO KF (Id, N) SELECT Id, Id FROM KS");
+                Exec(ace, "CREATE INDEX ixKFN ON KF (N)");
+                Exec(ace, "INSERT INTO KFC VALUES (1, 104)");
+            }
+            AceTestDatabase.ReleaseAbandonedComObjects();
+            File.Copy(seed, byAce, overwrite: true);
+            File.Copy(seed, byLibRed, overwrite: true);
+
+            using (OleDbConnection ace = AceTestDatabase.Open(byAce))
+                foreach ((string statement, bool refused) in statements)
+                    if (refused) Assert.Throws<OleDbException>(() => Exec(ace, statement));
+                    else Exec(ace, statement);
+
+            using (JetDatabase database = JetDatabase.Open(byLibRed, readOnly: false))
+            {
+                var engine = new QueryEngine(database);
+                foreach ((string statement, bool refused) in statements)
+                    if (refused) Assert.ThrowsAny<InvalidOperationException>(() => engine.ExecuteNonQuery(statement));
+                    else engine.ExecuteNonQuery(statement);
+            }
+            AceTestDatabase.ReleaseAbandonedComObjects();
+
+            byte[] seedFile = File.ReadAllBytes(seed), aceFile = File.ReadAllBytes(byAce), libRedFile = File.ReadAllBytes(byLibRed);
+            Assert.False(seedFile.AsSpan().SequenceEqual(aceFile));
+            Assert.Equal(aceFile.Length, libRedFile.Length);
+            int[] differing = [.. Enumerable.Range(0, aceFile.Length).Where(i => aceFile[i] != libRedFile[i])];
+            string tables;
+            using (JetDatabase database = JetDatabase.Open(byLibRed, readOnly: true))
+                tables = string.Join(", ", database.Catalog.Tables
+                    .Where(t => differing.Any(i => i / 4096 == t.DefinitionPage))
+                    .Select(t => $"{t.Name} (rows: ACE {BitConverter.ToInt32(aceFile, t.DefinitionPage * 4096 + 0x10)}, "
+                        + $"LibRed {BitConverter.ToInt32(libRedFile, t.DefinitionPage * 4096 + 0x10)})"));
+            Assert.True(differing.Length == 0,
+                $"Bytes differ at {string.Join(", ", differing.Take(40).Select(i => $"page {i / 4096} 0x{i % 4096:X3}"))}; definition pages of: {tables}.");
+        }
+        finally
+        {
+            TemporaryDatabase.Delete(seed);
+            TemporaryDatabase.Delete(byAce);
+            TemporaryDatabase.Delete(byLibRed);
+        }
+    }
+
+    // The tables the design-change measurements were made on (locking.md §4), built by ACE: T with two indexes made
+    // before its rows, TA with an AutoNumber, S, M with chained, one-page and short memos, H.
+    private static readonly string[] DesignSeed =
+    [
+        "CREATE TABLE T (Id LONG CONSTRAINT pkT PRIMARY KEY, A LONG, B LONG, N TEXT(50))",
+        "CREATE INDEX ixA ON T (A)",
+        "CREATE INDEX ixB ON T (B)",
+        "INSERT INTO T VALUES (1, 10, 100, 'one')",
+        "INSERT INTO T VALUES (2, 20, 200, 'two')",
+        "INSERT INTO T VALUES (3, 30, 300, 'three')",
+        "CREATE TABLE TA (Id COUNTER CONSTRAINT pkTA PRIMARY KEY, A LONG)",
+        "CREATE INDEX ixTA ON TA (A)",
+        "INSERT INTO TA (A) VALUES (10)",
+        "INSERT INTO TA (A) VALUES (20)",
+        "CREATE TABLE S (Id LONG CONSTRAINT pkS PRIMARY KEY, V LONG)",
+        "INSERT INTO S VALUES (101, 1)",
+        "INSERT INTO S VALUES (102, 2)",
+        "INSERT INTO S VALUES (103, 3)",
+        "CREATE TABLE M (Id LONG CONSTRAINT pkM PRIMARY KEY, A LONG, Notes MEMO)",
+        "CREATE INDEX ixMA ON M (A)",
+        "INSERT INTO M VALUES (1, 10, String(10000, 'a'))",
+        "INSERT INTO M VALUES (2, 20, String(10000, 'b'))",
+        "INSERT INTO M VALUES (3, 30, String(1000, 'c'))",
+        "INSERT INTO M VALUES (4, 40, 'short')",
+        "CREATE TABLE H (Id LONG CONSTRAINT pkH PRIMARY KEY, X LONG)",
+        "INSERT INTO H VALUES (1, 7)",
+        "INSERT INTO H VALUES (2, 8)",
+    ];
+
+    // Every design change, on its own and inside a transaction (measured, the file calls traced: locking.md §4): after
+    // the same statements on the same file LibRed's file is ACE's byte for byte — its commit slot and every definition
+    // page's counts included — but for the dates each engine stamps its MSysObjects rows with.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LibReds_and_ACEs_design_changes_leave_the_same_file(bool inTransactions)
+    {
+        string[] statements =
+        [
+            "CREATE TABLE N1 (Id LONG, V TEXT(20))",
+            "CREATE TABLE N2 (Id LONG CONSTRAINT pkN2 PRIMARY KEY, V TEXT(20))",
+            "CREATE TABLE N3 (Id LONG CONSTRAINT pkN3 PRIMARY KEY, Pid LONG, CONSTRAINT fkN3 FOREIGN KEY (Pid) REFERENCES N2 (Id))",
+            "CREATE TABLE N4 (Id LONG, Notes MEMO)",
+            "CREATE TABLE N5 (Id COUNTER, V LONG)",
+            "CREATE UNIQUE INDEX uxS ON S (V)",
+            "CREATE INDEX ixT2 ON T (A, B)",
+            "DROP INDEX ixT2 ON T",
+            "ALTER TABLE S ADD COLUMN C1 LONG",
+            "ALTER TABLE S ADD COLUMN C2 TEXT(20) NOT NULL",
+            "ALTER TABLE S ADD COLUMN C3 LONG DEFAULT 5",
+            "ALTER TABLE S ADD COLUMN C4 MEMO",
+            "ALTER TABLE S ADD COLUMN C5 LONG",
+            "ALTER TABLE H ADD COLUMN C6 COUNTER",
+            "ALTER TABLE M ADD COLUMN C7 LONG",
+            "ALTER TABLE T ALTER COLUMN N TEXT(80)",
+            "ALTER TABLE T ALTER COLUMN A DOUBLE",
+            "ALTER TABLE T ALTER COLUMN B LONG",
+            "ALTER TABLE TA ALTER COLUMN Id COUNTER(100, 5)",
+            "ALTER TABLE H ALTER COLUMN X SET DEFAULT 7",
+            "ALTER TABLE H ALTER COLUMN X DROP DEFAULT",
+            "ALTER TABLE M ALTER COLUMN A DOUBLE",
+            "DROP INDEX ixB ON T",
+            "ALTER TABLE T DROP COLUMN B",
+            "ALTER TABLE N1 ADD CONSTRAINT pkN1 PRIMARY KEY (Id)",
+            "ALTER TABLE N1 ADD CONSTRAINT uqN1 UNIQUE (V)",
+            "ALTER TABLE N1 ADD CONSTRAINT fkN1 FOREIGN KEY (Id) REFERENCES N2 (Id)",
+            "ALTER TABLE N1 DROP CONSTRAINT fkN1",
+            "ALTER TABLE N1 DROP CONSTRAINT uqN1",
+            "ALTER TABLE N1 DROP CONSTRAINT pkN1",
+            "CREATE VIEW V1 AS SELECT Id FROM S",
+            "DROP VIEW V1",
+            "CREATE PROCEDURE P1 AS SELECT Id FROM S",
+            "DROP PROCEDURE P1",
+            "DROP TABLE N3",
+            "DROP TABLE N4",
+            "DROP TABLE M",
+        ];
+        // DROP TABLE inside a transaction is left out: there ACE leaves the dropped table's usage-map records as they
+        // were, which LibRed does not (verification-backlog.md).
+        // The first statement, which reserves the session's run of pages, stays on its own: inside a transaction
+        // LibRed writes page 1 as the statement returns, where ACE writes it about 500 ms after or with the COMMIT.
+        if (inTransactions)
+            statements = [statements[0], .. statements.Skip(1).Where(statement => !statement.StartsWith("DROP TABLE", StringComparison.Ordinal))
+                .SelectMany(statement => (string[])["BEGIN TRANSACTION", statement, "COMMIT"])];
+        AssertSameFileAfter(statements);
+    }
+
+    // A table that gains a BIGINT or a DATETIME2 column declares the build it needs — the table-level properties
+    // FCMinReadVer, FCMinWriteVer and FCMinDesignVer, each written on its own — and an ACE 12 file's version is raised,
+    // page 0 written with the statement (measured, the file calls traced: locking.md §4, system-catalog §11). After
+    // the same statements LibRed's file is ACE's byte for byte, but for the catalog rows' dates.
+    [Theory]
+    [InlineData("BIGINT", "CREATE TABLE B1 (Id LONG, Big BIGINT)")]
+    [InlineData("BIGINT", "ALTER TABLE S ADD COLUMN Big BIGINT")]
+    [InlineData("BIGINT", "ALTER TABLE S ALTER COLUMN V BIGINT")]
+    [InlineData("BIGINT", "ALTER TABLE M ADD COLUMN Big BIGINT")]
+    [InlineData("DATETIME2", "ALTER TABLE S ADD COLUMN D2 DATETIME2")]
+    [InlineData("DATETIME2", "CREATE TABLE B1 (Id LONG, D2 DATETIME2)")]
+    [InlineData("DATETIME2", "CREATE TABLE B1 (Id LONG, Big BIGINT)|CREATE TABLE B2 (Id LONG, Big BIGINT)|ALTER TABLE H ADD COLUMN Big BIGINT"
+        + "|ALTER TABLE B1 ADD COLUMN D2 DATETIME2|CREATE TABLE B3 (Id LONG, D2 DATETIME2)|ALTER TABLE B3 ADD COLUMN Big BIGINT"
+        + "|ALTER TABLE B2 DROP COLUMN Big|ALTER TABLE H ALTER COLUMN Big LONG")]
+    public void LibReds_and_ACEs_statements_that_raise_the_format_version_leave_the_same_file(string type, string statements)
+    {
+        Assert.SkipUnless(AceTestDatabase.SupportsColumnType(Northwind, type),
+            $"This ACE build cannot create a {type} column.");
+        AssertSameFileAfter(statements.Split('|'));
+    }
+
+    // Pages given back — by a ROLLBACK, a nested one, a statement that fails, a chain an UPDATE replaces or a DELETE
+    // removes, an index dropped — reach the global free map when ACE next looks at the maps: as the next statement on
+    // its own begins, with a COMMIT's batch, as a statement that gave a chain back ends, or at close; and a page the
+    // free map gives a later statement is one inside the file (measured, the file calls traced: locking.md §3,
+    // page-05 §9.1). After the same statements LibRed's file is ACE's byte for byte, the commit slot included — every
+    // batch each engine wrote.
+    [Theory]
+    [InlineData("BEGIN TRANSACTION|INSERT INTO M VALUES (10, 100, String(10000, 'x'))|ROLLBACK|INSERT INTO M VALUES (11, 110, String(10000, 'y'))")]
+    [InlineData("BEGIN TRANSACTION|INSERT INTO M VALUES (10, 100, String(10000, 'x'))|ROLLBACK")]
+    [InlineData("BEGIN TRANSACTION|INSERT INTO M VALUES (10, 100, String(10000, 'x'))|ROLLBACK|DELETE FROM S WHERE Id = 99999")]
+    [InlineData("BEGIN TRANSACTION|INSERT INTO M VALUES (10, 100, String(10000, 'x'))|ROLLBACK|BEGIN TRANSACTION|UPDATE S SET V = 9 WHERE Id = 101|COMMIT")]
+    [InlineData("INSERT INTO M VALUES (10, 100, String(10000, 'x'))|!INSERT INTO M VALUES (10, 101, String(10000, 'z'))"
+        + "|INSERT INTO M VALUES (12, 101, String(10000, 'w'))")]
+    [InlineData("UPDATE M SET Notes = String(10000, 'q') WHERE Id = 2|UPDATE M SET Notes = String(10000, 'r'), A = 21 WHERE Id = 2"
+        + "|BEGIN TRANSACTION|UPDATE M SET Notes = String(10000, 's') WHERE Id = 1|DELETE FROM M WHERE Id = 2|COMMIT|DELETE FROM S WHERE Id = 99999")]
+    [InlineData("DELETE FROM M WHERE Id = 1|INSERT INTO M VALUES (11, 110, String(10000, 'y'))")]
+    [InlineData("DROP INDEX ixMA ON M|DELETE FROM S WHERE Id = 99999|DELETE FROM M WHERE Id = 1|INSERT INTO M VALUES (11, 110, String(10000, 'y'))")]
+    public void LibReds_and_ACEs_given_back_pages_leave_the_same_file(string statements) =>
+        AssertSameFileAfter(statements.Split('|'), chainStamps: true);
+
+    // Runs the statements through ACE on one copy of a seed ACE built (DesignSeed) and through LibRed on another, and
+    // compares the files: every byte but the dates of MSysObjects' rows, which are the moment each engine ran. A
+    // statement written after a '!' is one each engine is to refuse. With chainStamps, the stamp each engine mints for
+    // a chained long value it writes — at 0x08 of the chain's first page, and again in the row's descriptor
+    // (long-values.md) — may differ too.
+    private static void AssertSameFileAfter(string[] statements, bool chainStamps = false)
+    {
+        string seed = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        string byAce = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        string byLibRed = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        try
+        {
+            using (OleDbConnection ace = AceTestDatabase.Open(seed))
+                foreach (string statement in DesignSeed) Exec(ace, statement);
+            AceTestDatabase.ReleaseAbandonedComObjects();
+            File.Copy(seed, byAce, overwrite: true);
+            File.Copy(seed, byLibRed, overwrite: true);
+
+            using (OleDbConnection ace = AceTestDatabase.Open(byAce))
+                foreach (string statement in statements)
+                {
+                    if (statement[0] == '!') Assert.Throws<OleDbException>(() => Exec(ace, statement[1..]));
+                    else Exec(ace, statement);
+                }
+            using (JetDatabase database = JetDatabase.Open(byLibRed, readOnly: false))
+            {
+                var engine = new QueryEngine(database);
+                foreach (string statement in statements)
+                {
+                    if (statement[0] == '!') Assert.ThrowsAny<InvalidOperationException>(() => engine.ExecuteNonQuery(statement[1..]));
+                    else engine.ExecuteNonQuery(statement);
+                }
+            }
+            AceTestDatabase.ReleaseAbandonedComObjects();
+
+            byte[] aceFile = File.ReadAllBytes(byAce), libRedFile = File.ReadAllBytes(byLibRed);
+            Assert.False(File.ReadAllBytes(seed).AsSpan().SequenceEqual(aceFile));
+            Assert.Equal(aceFile.Length, libRedFile.Length);
+
+            // The dates: on MSysObjects' data pages alone, a run of differing bytes no longer than two dates side by
+            // side (a new row's DateCreate and DateUpdate), and the rows the same without them.
+            const int pageSize = 4096;
+            int[] differing = [.. Enumerable.Range(0, aceFile.Length).Where(i => aceFile[i] != libRedFile[i])];
+            if (chainStamps)
+            {
+                // Each stamp that differs at a data page's 0x08, and the same four bytes of each file wherever a row
+                // holds them.
+                (int Ace, int LibRed)[] stamps = [.. differing.Where(i => i % pageSize is >= 8 and < 12 && aceFile[i / pageSize * pageSize] == 0x01)
+                    .Select(i => i / pageSize * pageSize + 8).Distinct()
+                    .Select(at => (BitConverter.ToInt32(aceFile, at), BitConverter.ToInt32(libRedFile, at)))];
+                differing = [.. differing.Where(i => !Enumerable.Range(Math.Max(0, i - 3), 4).Any(at => at + 4 <= aceFile.Length
+                    && stamps.Contains((BitConverter.ToInt32(aceFile, at), BitConverter.ToInt32(libRedFile, at)))))];
+            }
+            string where = string.Join(", ", differing.Take(40).Select(i => $"page {i / pageSize} 0x{i % pageSize:X3}"));
+            Assert.All(differing, i => Assert.True(
+                aceFile[i / pageSize * pageSize] == 0x01 && BitConverter.ToInt32(aceFile, i / pageSize * pageSize + 4) == 2,
+                $"Bytes differ off MSysObjects' data pages: {where}."));
+            for (int k = 0, start = 0; k < differing.Length; k++)
+            {
+                if (k > 0 && differing[k] - differing[k - 1] >= 8) start = k;
+                Assert.True(differing[k] - differing[start] < 16, $"More than a row's dates differ: {where}.");
+            }
+            Assert.Equal(CatalogRows(byAce), CatalogRows(byLibRed));
+        }
+        finally
+        {
+            TemporaryDatabase.Delete(seed);
+            TemporaryDatabase.Delete(byAce);
+            TemporaryDatabase.Delete(byLibRed);
+        }
+    }
+
+    // MSysObjects' rows without their dates, each as text, in the order the table gives them.
+    private static string[] CatalogRows(string path)
+    {
+        using JetDatabase database = JetDatabase.Open(path, readOnly: true);
+        Storage.Table objects = database.OpenTable("MSysObjects");
+        int[] columns = [.. objects.Definition.Columns.Where(c => c.Name is not ("DateCreate" or "DateUpdate")).Select(c => c.Index)];
+        return [.. objects.Rows().Select(row => string.Join("|", columns.Select(c => row[c] switch
+        {
+            byte[] bytes => Convert.ToHexString(bytes),
+            null => "",
+            object value => Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture),
+        })))];
+    }
+
     // A child row's foreign-key check holds the shared byte on the parent's index page holding the key until COMMIT, as
     // ACE's does (measured), so ACE's DELETE of the parent — which writes that page — is refused with 3218 meanwhile, and
     // after the COMMIT with 3200, the child row found.
@@ -436,10 +948,80 @@ public class PageLockAccessTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // A child row's check holds its shared byte on every page its seek goes down the parent's index, the root included
+    // (docs/format/locking.md §4), so beside either engine's child INSERT in a transaction the other's DELETE of a parent
+    // row whose key is on ANOTHER leaf is refused too, with 3218 — and one refused its check after the key was looked up
+    // keeps the bytes; a child through a NO INDEX relationship holds nothing of the index, and the other's DELETE of a
+    // parent with no child goes ahead beside it. The parent's index is ACE's own, of TEXT(255) keys, two levels or more.
+    [Fact]
+    public void A_child_INSERT_in_a_transaction_holds_the_root_of_the_parents_index_against_the_other_engines_parent_DELETE()
+    {
+        string path = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        try
+        {
+            using (OleDbConnection setup = AceTestDatabase.Open(path))
+            {
+                Exec(setup, "CREATE TABLE FP (K TEXT(255) CONSTRAINT pkFP PRIMARY KEY, I LONG)");
+                Exec(setup, "INSERT INTO FP (K, I) VALUES (Format(1, '0000') & String(240, 'k'), 1)");
+                for (int n = 1; n < 64; n *= 2)
+                    Exec(setup, $"INSERT INTO FP (K, I) SELECT Format(I + {n}, '0000') & String(240, 'k'), I + {n} FROM FP");
+                Exec(setup, "CREATE TABLE FC (Id LONG CONSTRAINT pkFC PRIMARY KEY, K TEXT(255), CONSTRAINT fkFC FOREIGN KEY (K) REFERENCES FP (K))");
+                Exec(setup, "CREATE TABLE FN (Id LONG CONSTRAINT pkFN PRIMARY KEY, K TEXT(255), CONSTRAINT fkFN FOREIGN KEY NO INDEX (K) REFERENCES FP (K))");
+            }
+
+            static string Key(int n) => $"Format({n}, '0000') & String(240, 'k')";
+            using JetDatabase database = JetDatabase.Open(path, readOnly: false);
+            var engine = new QueryEngine(database);
+            using OleDbConnection ace = AceTestDatabase.Open(path);
+            Assert.Equal(64, Convert.ToInt32(Scalar(ace, "SELECT COUNT(*) FROM FP"), System.Globalization.CultureInfo.InvariantCulture));
+
+            // LibRed's child of key 2, and a row refused for a missing parent: ACE's DELETE of key 60 is refused.
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            engine.ExecuteNonQuery($"INSERT INTO FC (Id, K) VALUES (1, {Key(2)})");
+            Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("INSERT INTO FC (Id, K) VALUES (2, 'nokey')"));
+            var wait = Stopwatch.StartNew();
+            var refused = Assert.Throws<OleDbException>(() => Exec(ace, $"DELETE FROM FP WHERE K = {Key(60)}"));
+            wait.Stop();
+            Assert.Equal("3218", refused.Errors[0].SQLState);
+            Assert.InRange(wait.ElapsedMilliseconds, 1900, 10_000);
+            engine.ExecuteNonQuery("ROLLBACK");
+            Exec(ace, $"DELETE FROM FP WHERE K = {Key(60)}");
+            Thread.Sleep(1000);   // ACE's deferred write of that DELETE has gone out, and its locks with it
+
+            // A NO INDEX relationship's child holds nothing of the index.
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            engine.ExecuteNonQuery($"INSERT INTO FN (Id, K) VALUES (1, {Key(2)})");
+            Exec(ace, $"DELETE FROM FP WHERE K = {Key(59)}");
+            engine.ExecuteNonQuery("ROLLBACK");
+            Thread.Sleep(1000);
+
+            // The other way round.
+            using (OleDbTransaction transaction = ace.BeginTransaction())
+            {
+                Exec(ace, $"INSERT INTO FC (Id, K) VALUES (3, {Key(3)})", transaction);
+                wait.Restart();
+                var locked = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery($"DELETE FROM FP WHERE K = {Key(58)}"));
+                wait.Stop();
+                Assert.Equal(CurrentlyLocked, locked.Message);
+                Assert.InRange(wait.ElapsedMilliseconds, 1900, 10_000);
+                transaction.Rollback();
+            }
+            using (OleDbTransaction transaction = ace.BeginTransaction())
+            {
+                Exec(ace, $"INSERT INTO FN (Id, K) VALUES (3, {Key(3)})", transaction);
+                Assert.Equal(1, engine.ExecuteNonQuery($"DELETE FROM FP WHERE K = {Key(58)}"));
+                transaction.Rollback();
+            }
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
     // MSysObjects' definition page (docs/format/locking.md §4). An ACE session that has created a table locks it in every
-    // INSERT, but goes on at once when another user holds it: beside LibRed's open transaction that created a table —
-    // which holds the page to COMMIT — ACE's INSERT neither waits nor fails, while its UPDATE of a page LibRed holds is
-    // refused as ever.
+    // INSERT, but goes on at once when another user holds it: ACE's INSERT neither waits nor fails. A transaction that
+    // created a table does not hold the page — ACE's leaves every definition page to its COMMIT (measured, this file
+    // and these statements: with ACE's own BEGIN, CREATE TABLE LibRedMade (Id LONG) open, another handle is granted
+    // user 2's byte and the whole window on page 2), and so does LibRed's — so the page is held here from a handle of
+    // its own, as a third user.
     [Fact]
     public void ACEs_switched_on_INSERT_beside_LibRed_holding_the_catalog_definition_page_goes_ahead_at_once()
     {
@@ -458,14 +1040,16 @@ public class PageLockAccessTests
 
             engine.ExecuteNonQuery("BEGIN TRANSACTION");
             engine.ExecuteNonQuery("CREATE TABLE LibRedMade (Id LONG)");
-            using (JetLockFile probe = JetLockFile.Open(JetLockFile.PathFor(path)!, createIfMissing: false))
-                Assert.False(probe.TryLock(JetLockLayout.SharedByte(JetLockRegion.WriteRead, objects, OtherUser), 1));
+            using JetLockFile third = JetLockFile.Open(JetLockFile.PathFor(path)!, createIfMissing: false);
+            (long offset, long length) = JetLockLayout.ExclusiveRange(JetLockRegion.WriteRead, objects, 3);
+            Assert.True(third.TryLock(offset, length));
 
             var wait = Stopwatch.StartNew();
             Exec(ace, "INSERT INTO AceMade (Id) VALUES (2)");
             wait.Stop();
             Assert.InRange(wait.ElapsedMilliseconds, 0, 1000);
 
+            third.Unlock(offset, length);
             engine.ExecuteNonQuery("COMMIT");
             Assert.Equal(2, Convert.ToInt32(Scalar(ace, "SELECT COUNT(*) FROM AceMade"), System.Globalization.CultureInfo.InvariantCulture));
             Assert.True(Poll(AceSees, () => Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM AceMade").Rows.Single()[0],
@@ -519,6 +1103,7 @@ public class PageLockAccessTests
         engine.ExecuteNonQuery("CREATE TABLE Children (Id LONG PRIMARY KEY, ParentId LONG REFERENCES Parents (Id))");
         engine.ExecuteNonQuery("INSERT INTO Parents (Id) VALUES (1)");
         engine.ExecuteNonQuery("INSERT INTO Parents (Id) VALUES (2)");
+        TestDatabases.AwaitDeferredWrite(engine.Database);   // the file has it, for ACE to read, ~500 ms after
     }
 
     // The one page holding the start of a chain written with text no compression shortens.
@@ -547,6 +1132,7 @@ public class PageLockAccessTests
     {
         engine.ExecuteNonQuery("CREATE TABLE M (Id INTEGER PRIMARY KEY, Notes MEMO)");
         engine.ExecuteNonQuery("INSERT INTO M (Id, Notes) VALUES (1, @p)", new Dictionary<string, object?> { ["@p"] = LibRedMemo });
+        TestDatabases.AwaitDeferredWrite(engine.Database);   // the file has it, for ACE to read, ~500 ms after
     }
 
     private static string? Memo(QueryEngine engine) =>
@@ -573,6 +1159,7 @@ public class PageLockAccessTests
         engine.ExecuteNonQuery("CREATE TABLE T (Id INTEGER PRIMARY KEY, A TEXT(20))");
         for (int id = 1; id <= count; id++)
             engine.ExecuteNonQuery($"INSERT INTO T (Id, A) VALUES ({id}, 'row{id}')");
+        TestDatabases.AwaitDeferredWrite(engine.Database);   // the file has the last, for ACE to read, ~500 ms after
     }
 
     private static string[] Values(QueryEngine engine, int count) =>

@@ -61,7 +61,7 @@ public static class LockDecoder
         {
             "shared" => $"{kind,-11} page {a.Window,-6} shared, user {a.User,-3} {size}  {where}{mark}",
             "exclusive" => $"{kind,-11} page {a.Window,-6} exclusive, user {a.User,-3} {size}  {where}{mark}",
-            "upgrade" => $"{kind,-11} page {a.Window,-6} upgrade, bytes {a.ByteInWindow}..{JetLockLayout.ExclusiveLengthBase}, every other user's byte {size}  {where}{mark}",
+            "upgrade" => $"{kind,-11} page {a.Window,-6} upgrade by user {(a.ByteInWindow == 1 ? length + 1 : a.ByteInWindow - 1)}, bytes {a.ByteInWindow}..{a.ByteInWindow + length - 1}, the other users' bytes {(a.ByteInWindow == 1 ? "below" : "above")} its own {size}  {where}{mark}",
             _ => $"{kind,-11} page {a.Window,-6} +{a.ByteInWindow,-5} {size}  {where}{mark}",
         };
     }
@@ -145,8 +145,11 @@ public static class LockDecoder
             return new LockShape(a, region, page, "exclusive", null);
         }
 
-        // An upgrade: a user already holding its own byte takes the rest of the shared bytes, 2..256.
-        if (length is > 1 && a.ByteInWindow >= 2 && a.ByteInWindow + length.Value - 1 == JetLockLayout.ExclusiveLengthBase)
+        // An upgrade: a user already holding its own byte n takes the other users' bytes — first the range above its
+        // own, from byte n + 1 and always 255 bytes long, then the range below it, bytes 1 to n - 1 (user 2's is the
+        // one byte 1, which reads here as user 1's shared byte).
+        if ((length == JetLockLayout.UpgradeLengthAbove && a.ByteInWindow >= 2)
+            || (length is > 1 and < JetLockLayout.ExclusiveLengthBase && a.ByteInWindow == 1))
         {
             return new LockShape(a, region, page, "upgrade", null);
         }
@@ -195,5 +198,6 @@ public static class LockDecoder
 
     /// <summary>Whether <paramref name="path" /> names a database or its lock file.</summary>
     public static bool IsDatabaseOrLockFile(string path)
-        => IsLockFile(path) || JetLockFile.PathFor(path) is not null;
+        => IsLockFile(path) || JetLockFile.HasAceExtension(path, StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".mdw", StringComparison.OrdinalIgnoreCase);
 }

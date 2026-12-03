@@ -68,6 +68,13 @@ public class CatalogDdlCacheTests
             object?[] values = new object?[columns.Count];
             values[1] = 7;
             writer.OpenTable("T").Insert(values);
+            // A row written through the Core API with no transaction open is a recordset's Update: it waits to be
+            // written, and another connection reads it once it is in the file — about 500 ms after it, or sooner when
+            // its connection next opens a table to read, which writes what waits first, as here (ACE 16, measured
+            // through DAO on this table: AddNew/Update's batch 503 ms after, Edit/Update's 512 ms, Delete's with the
+            // batch after; OpenRecordset wrote the waiting batch before its own first lock). locking.md §5.
+            Assert.Single(writer.OpenTable("T").Rows());
+            TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
             TableDefinition after = reader.Catalog.RequireTable("T");
             Assert.Same(ddl, after.Metadata);
             Assert.Equal(1, after.RowCount);
@@ -82,9 +89,13 @@ public class CatalogDdlCacheTests
             var row = table.Rows().WithIds().Single();
             row.Values[1] = 9;
             table.Update(row.Id, row.Values, new HashSet<int> { 1 });
+            Assert.Single(table.Rows());
+            TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
             Assert.Same(ddl, reader.Catalog.RequireTable("T").Metadata);
             Assert.Equal(9, reader.OpenTable("T").Rows().Single()[1]);
             table.Delete(row.Id);
+            Assert.Empty(table.Rows());
+            TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
             Assert.Same(ddl, reader.Catalog.RequireTable("T").Metadata);
             Assert.Equal(0, reader.Catalog.RequireTable("T").RowCount);
             Assert.Same(ddl, reader.Catalog.Tables.Single(t => t.Name == "T").Metadata);
@@ -289,6 +300,11 @@ public class CatalogDdlCacheTests
 
             moved.Values[flags] = (int)moved.Values[flags]! | (int)ObjectAttributes.Hidden;
             objects.Update(moved.Id, moved.Values, new HashSet<int> { flags });
+            // The Update waits to be written, and the other connection reads it once it is in the file: about 500 ms
+            // after it, or sooner when its connection next opens a table to read, as here (ACE 16, measured through
+            // DAO: a recordset's Update 512–530 ms after; OpenRecordset wrote the waiting batch first). locking.md §5.
+            Assert.Single(objects.Rows(), r => Equals(r[name], "Orders"));
+            TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
             Assert.True(reader.Catalog.RequireTable("Orders").IsSystem);
             Assert.False(before.IsSystem);
         }
@@ -308,6 +324,11 @@ public class CatalogDdlCacheTests
             // These 63 entries plus the bootstrap MSysObjects definition fill the existing 64-entry bound.
             TableDefinition[] before = Enumerable.Range(0, 63).Select(i => reader.Catalog.RequireTable($"Cache{i}")).ToArray();
             writer.OpenTable("Cache0").Insert([1]);
+            // The Insert waits to be written, and the other connection reads it once it is in the file: about 500 ms
+            // after it, or sooner when its connection next opens a table to read, as here (ACE 16, measured through
+            // DAO: AddNew/Update on this table 509 ms after; OpenRecordset wrote the waiting batch first). locking.md §5.
+            Assert.Single(writer.OpenTable("Cache0").Rows());
+            TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
             Assert.Equal(1, reader.Catalog.RequireTable("Cache0").RowCount);
             for (int i = 0; i < before.Length; i++)
                 Assert.Same(before[i].Metadata, reader.Catalog.RequireTable($"Cache{i}").Metadata);

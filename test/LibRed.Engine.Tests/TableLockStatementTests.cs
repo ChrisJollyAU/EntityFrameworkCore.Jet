@@ -98,6 +98,99 @@ public class TableLockStatementTests
         other.Unlock(offset, length);
     }
 
+    // The table-write byte a transaction's UPDATE took stays with a result still open on the table when the transaction
+    // ends, and goes with the result (measured on T(Id, V) with a reader left open: after COMMIT, after the ROLLBACK of
+    // a transaction begun with the reader open, and after an autocommit UPDATE, ACE holds the read byte and the write
+    // byte until the reader is closed, and lets go of the read byte and then the write byte).
+    [Theory]
+    [InlineData("COMMIT")]
+    [InlineData("ROLLBACK")]
+    [InlineData(null)]
+    public void A_result_keeps_the_write_byte_of_a_table_a_transaction_wrote_until_it_is_disposed(string? end)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-tablelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int tdef = CreateTable(engine, database, "T");
+        int other2 = CreateTable(engine, database, "U");
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        using (IEnumerator<object?[]> rows = engine.ExecuteQuery("SELECT A FROM T").Rows.GetEnumerator())
+        {
+            Assert.True(rows.MoveNext());
+            if (end is not null) engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'x' WHERE Id = 1"));
+            Assert.Equal(1, engine.ExecuteNonQuery("UPDATE U SET A = 'x' WHERE Id = 1"));
+            if (end is not null) engine.ExecuteNonQuery(end);
+
+            Assert.False(other.TryLock(LibRedsByte(database, JetLockRegion.TableRead, tdef), 1));
+            Assert.False(other.TryLock(LibRedsByte(database, JetLockRegion.TableWrite, tdef), 1));
+            AssertTableFree(other, other2);   // a table with no result open went with the transaction
+            Assert.False(rows.MoveNext());    // the result, opened before the transaction, reads on
+            Assert.False(other.TryLock(LibRedsByte(database, JetLockRegion.TableWrite, tdef), 1));
+        }
+        AssertTableFree(other, tdef);
+    }
+
+    // A ROLLBACK closes the results opened inside the transaction it rolls back: their table bytes go at the rollback,
+    // and their next row fails (measured: BEGIN, a reader of T, [UPDATE T,] ROLLBACK lets go of T's read byte — and
+    // write byte — at the rollback, and the reader's next Read fails with "Catastrophic failure"). A result opened
+    // before the transaction began, or in the transaction around the one rolled back, is left open (measured).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_rollback_closes_the_results_opened_inside_the_transaction_it_rolls_back(bool write)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-tablelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int tdef = CreateTable(engine, database, "T");
+        engine.ExecuteNonQuery("INSERT INTO T (Id, A) VALUES (2, 'two')");
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        using (IEnumerator<object?[]> inside = engine.ExecuteQuery("SELECT A FROM T").Rows.GetEnumerator())
+        {
+            Assert.True(inside.MoveNext());
+            if (write) Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'x' WHERE Id = 1"));
+            engine.ExecuteNonQuery("ROLLBACK");
+            AssertTableFree(other, tdef);
+            Assert.Equal("Catastrophic failure", Assert.Throws<InvalidOperationException>(() => inside.MoveNext()).Message);
+        }
+        AssertTableFree(other, tdef);
+
+        // Opened in the outer transaction, it outlives the rollback of the one inside it, and keeps the write byte.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        using (IEnumerator<object?[]> outer = engine.ExecuteQuery("SELECT A FROM T").Rows.GetEnumerator())
+        {
+            Assert.True(outer.MoveNext());
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            if (write) Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'x' WHERE Id = 1"));
+            engine.ExecuteNonQuery("ROLLBACK");
+            Assert.False(other.TryLock(LibRedsByte(database, JetLockRegion.TableRead, tdef), 1));
+            Assert.True(outer.MoveNext());
+            engine.ExecuteNonQuery("COMMIT");
+            Assert.False(other.TryLock(LibRedsByte(database, JetLockRegion.TableRead, tdef), 1));
+            Assert.Equal(!write, other.TryLock(LibRedsByte(database, JetLockRegion.TableWrite, tdef), 1));
+            if (!write) other.Unlock(LibRedsByte(database, JetLockRegion.TableWrite, tdef), 1);
+        }
+        AssertTableFree(other, tdef);
+
+        // Opened inside a transaction since committed, it is inside none: a later statement that fails, and is undone,
+        // closes nothing.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        using (IEnumerator<object?[]> committed = engine.ExecuteQuery("SELECT A FROM T").Rows.GetEnumerator())
+        {
+            Assert.True(committed.MoveNext());
+            engine.ExecuteNonQuery("COMMIT");
+            Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("INSERT INTO T (Id, A) VALUES (1, 'again')"));
+            Assert.True(committed.MoveNext());
+        }
+        AssertTableFree(other, tdef);
+    }
+
     [Fact]
     public void A_write_holds_the_table_write_byte_for_the_transaction_and_leaves_deny_write_free()
     {
@@ -258,6 +351,110 @@ public class TableLockStatementTests
         AssertTableFree(other, tdef);
     }
 
+    // ACE adding a calculated column to a table with rows (through DAO, the way it adds one) takes the table's design
+    // lock as its first lock of the table, in one call — the single range, no table-read byte before it — and computes
+    // the rows under it (measured). An upgrade of a read byte would leave the range's last byte free.
+    [Fact]
+    public void Adding_a_calculated_column_takes_the_design_lock_as_its_first_lock_of_the_table()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-tablelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int tdef = CreateTable(engine, database, "T");
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("ALTER TABLE T ADD COLUMN C LONG AS ([Id]*2)");
+        (long offset, long length) = JetLockLayout.ExclusiveRange(JetLockRegion.TableRead, tdef, database.Channel.UserNumber!.Value);
+        Assert.False(other.TryLock(offset + length - 1, 1));
+        engine.ExecuteNonQuery("COMMIT");
+        AssertTableFree(other, tdef);
+        Assert.Equal(2, Assert.Single(engine.ExecuteQuery("SELECT C FROM T").Rows.ToList())[0]);
+    }
+
+    // Under its design lock a transaction takes no other table lock of the table. ACE 16 (measured, the file calls
+    // traced): DAO adding a calculated column to a table with rows locks the region-4 window and no byte of regions 5
+    // and 6 while it lays the rows again; an INSERT after a CREATE INDEX on its table in one transaction locks its data
+    // and index pages and no table lock at all. Another handle's lock on the table's deny-write and table-write ranges
+    // — which refuses any writer that asks for them — is therefore not met.
+    [Fact]
+    public void A_table_the_transaction_holds_the_design_lock_of_takes_no_table_write_lock()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-tablelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int tdef = CreateTable(engine, database, "T");
+        using JetLockFile other = OtherUserOf(copy.Path);
+        (long denyWrite, long denyWriteLength) = JetLockLayout.ExclusiveRange(JetLockRegion.TableDenyWrite, tdef, OtherUser);
+        (long write, long writeLength) = JetLockLayout.ExclusiveRange(JetLockRegion.TableWrite, tdef, OtherUser);
+        Assert.True(other.TryLock(denyWrite, denyWriteLength));
+        Assert.True(other.TryLock(write, writeLength));
+
+        var wait = Stopwatch.StartNew();
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("ALTER TABLE T ADD COLUMN C LONG AS ([Id]*2)");
+        engine.ExecuteNonQuery("INSERT INTO T (Id, A) VALUES (2, 'two')");
+        engine.ExecuteNonQuery("COMMIT");
+        wait.Stop();
+        Assert.InRange(wait.ElapsedMilliseconds, 0, 1500);
+
+        other.Unlock(write, writeLength);
+        other.Unlock(denyWrite, denyWriteLength);
+        Assert.Equal([2, 4], engine.ExecuteQuery("SELECT C FROM T ORDER BY Id").Rows.Select(r => Convert.ToInt32(r[0], System.Globalization.CultureInfo.InvariantCulture)).ToArray());
+        AssertTableFree(other, tdef);
+    }
+
+    // Dropping a relationship changes its parent's design too. ACE 16 (measured, the file calls traced): ALTER TABLE …
+    // DROP CONSTRAINT of a foreign key, and DROP TABLE of the child, take the parent's region-4 window as well as the
+    // child's, and hold both to the end of the statement — in a transaction to COMMIT.
+    [Theory]
+    [InlineData("ALTER TABLE C DROP CONSTRAINT fkC")]
+    [InlineData("DROP TABLE C")]
+    public void Dropping_a_relationship_takes_the_parents_design_lock_too(string statement)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-tablelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE P (Id LONG CONSTRAINT pkP PRIMARY KEY, N LONG)");
+        engine.ExecuteNonQuery("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG, CONSTRAINT fkC FOREIGN KEY (Pid) REFERENCES P (Id))");
+        int parent = database.Catalog.FindTable("P")!.DefinitionPage;
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery(statement);
+        (long offset, long length) = JetLockLayout.ExclusiveRange(JetLockRegion.TableRead, parent, database.Channel.UserNumber!.Value);
+        Assert.False(other.TryLock(offset + length - 1, 1));
+        Assert.False(SharedIsFree(other, JetLockRegion.TableRead, parent));
+        engine.ExecuteNonQuery("COMMIT");
+        AssertTableFree(other, parent);
+    }
+
+    // ACE's design lock is always its first lock of the table: it never makes a read byte it holds exclusive. A
+    // statement that has opened a table to read it has it in use, and its own design change of it is refused at once
+    // with 3211, as ACE refuses a connection's design change of a table it has in use (measured, for an open reader).
+    [Fact]
+    public void A_design_change_of_a_table_the_same_statement_has_read_is_refused_at_once()
+    {
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-tablelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        CreateTable(engine, database, "T");
+
+        var wait = Stopwatch.StartNew();
+        var refused = Assert.Throws<InvalidOperationException>(() => database.WriteExclusive(() =>
+        {
+            Assert.NotEmpty(database.OpenTable("T").Rows().ToList());
+            return database.AddColumn("T", new Catalog.ColumnSpec("N", Catalog.JetDataType.Int32, 4, IsFixedLength: true));
+        }));
+        wait.Stop();
+        Assert.Equal(InUse("T"), refused.Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 0, 1000);
+        Assert.Null(database.Catalog.FindTable("T")!.FindColumn("N"));
+    }
+
     private static string OpenedExclusively(string table) =>
         $"The table '{table}' is already opened exclusively by another user, or it is already open through the user interface and cannot be manipulated programmatically.";
 
@@ -303,6 +500,138 @@ public class TableLockStatementTests
         other.Unlock(offset, length);
 
         Assert.Equal(1, engine.ExecuteNonQuery(write));
+        AssertTableFree(other, tdef);
+    }
+
+    private static string CannotBeLocked(string table) =>
+        $"You tried to lock table '{table}' while opening it, but the table cannot be locked because it is currently in use. Wait a moment, and then try the operation again.";
+
+    // The parent's side of a relationship: a statement that deletes a parent row, or names its referenced key, opens
+    // the child table for writing to look for the row's children — a child found or not, a cascade or none. ACE 16
+    // (measured, the file calls traced, these tables and statements): after the parent's pages the child's region-4
+    // byte, the momentary region-6 lock and the region-5 byte; another handle holding the child's region-5 window
+    // refuses the statement after one round with 3008, holding its region-6 window with 3009, and its region-4 window
+    // with 3008 — the table's name EMPTY in each; in a transaction the child's bytes stay to COMMIT, after a DELETE
+    // that found no child and one refused with 3200.
+    [Theory]
+    [InlineData(4, "DELETE FROM PN WHERE Id = 2", "3008")]
+    [InlineData(5, "DELETE FROM PN WHERE Id = 2", "3008")]
+    [InlineData(6, "DELETE FROM PN WHERE Id = 2", "3009")]
+    [InlineData(5, "UPDATE PN SET Id = 22 WHERE Id = 2", "3008")]
+    [InlineData(6, "UPDATE PN SET Id = 22 WHERE Id = 2", "3009")]
+    [InlineData(5, "DELETE FROM P WHERE Id = 2", "3008")]
+    [InlineData(6, "UPDATE P SET Id = 21 WHERE Id = 1", "3009")]
+    public void Looking_for_a_parent_rows_children_opens_the_child_table_for_writing_and_is_refused_as_ACEs_is(
+        int region, string statement, string error)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-tablelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE P (Id LONG CONSTRAINT pkP PRIMARY KEY, N TEXT(10))");
+        engine.ExecuteNonQuery("CREATE TABLE CC (Id LONG CONSTRAINT pkCC PRIMARY KEY, Pid LONG, CONSTRAINT fkCC FOREIGN KEY (Pid) REFERENCES P (Id) ON UPDATE CASCADE ON DELETE CASCADE)");
+        engine.ExecuteNonQuery("CREATE TABLE PN (Id LONG CONSTRAINT pkPN PRIMARY KEY, N TEXT(10))");
+        engine.ExecuteNonQuery("CREATE TABLE CN (Id LONG CONSTRAINT pkCN PRIMARY KEY, Pid LONG, CONSTRAINT fkCN FOREIGN KEY (Pid) REFERENCES PN (Id))");
+        foreach (string parent in (string[])["P", "PN"])
+            for (int i = 1; i <= 3; i++) engine.ExecuteNonQuery($"INSERT INTO {parent} (Id, N) VALUES ({i}, 'n')");
+        engine.ExecuteNonQuery("INSERT INTO CC (Id, Pid) VALUES (11, 1)");
+        engine.ExecuteNonQuery("INSERT INTO CC (Id, Pid) VALUES (12, 2)");
+        engine.ExecuteNonQuery("INSERT INTO CN (Id, Pid) VALUES (11, 1)");
+        int child = database.Catalog.FindTable(statement.Contains("PN", StringComparison.Ordinal) ? "CN" : "CC")!.DefinitionPage;
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        (long offset, long length) = JetLockLayout.ExclusiveRange((JetLockRegion)region, child, OtherUser);
+        Assert.True(other.TryLock(offset, length));
+        var wait = Stopwatch.StartNew();
+        var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(statement));
+        wait.Stop();
+        Assert.Equal(error == "3008" ? OpenedExclusively("") : CannotBeLocked(""), refused.Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 3800);
+        other.Unlock(offset, length);
+        AssertTableFree(other, child);
+
+        // In a transaction the child table stays open for writing to COMMIT.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Equal(1, engine.ExecuteNonQuery(statement));
+        Assert.False(other.TryLock(LibRedsByte(database, JetLockRegion.TableRead, child), 1));
+        Assert.False(other.TryLock(LibRedsByte(database, JetLockRegion.TableWrite, child), 1));
+        Assert.True(ExclusiveIsFree(other, JetLockRegion.TableDenyWrite, child));
+        engine.ExecuteNonQuery("COMMIT");
+        AssertTableFree(other, child);
+    }
+
+    // A read-only user opens the target of its UPDATE or DELETE as a read-write user does, and the statement fails
+    // once it has. ACE 16 (measured, Mode=Read, the file calls traced): UPDATE and DELETE take the table's region-4
+    // byte, the region-6 lock and the region-5 byte, then fail with 3073 and 3086 and let them go; beside another
+    // handle's region-6 window they fail the same after one round of retries, and beside its region-4 window with
+    // 3008 after two.
+    [Theory]
+    [InlineData(6, "UPDATE W SET Kv = 1 WHERE Id = 1", "Operation must use an updateable query.", 1900, 3800)]
+    [InlineData(6, "DELETE FROM W WHERE Id = 1", "Could not delete from specified tables.", 1900, 3800)]
+    [InlineData(5, "UPDATE W SET Kv = 1 WHERE Id = 1", "Operation must use an updateable query.", 1900, 3800)]
+    [InlineData(4, "UPDATE W SET Kv = 1 WHERE Id = 1", null, 3900, 12_000)]
+    public void A_read_only_users_write_opens_its_table_as_a_writers_does_before_it_is_refused(
+        int region, string write, string? error, int least, int most)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-tablelock-");
+        int tdef;
+        using (JetDatabase setup = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var writer = new QueryEngine(setup);
+            writer.ExecuteNonQuery("CREATE TABLE W (Id LONG CONSTRAINT pkW PRIMARY KEY, Kv LONG)");
+            writer.ExecuteNonQuery("INSERT INTO W (Id, Kv) VALUES (1, 1)");
+            tdef = setup.Catalog.FindTable("W")!.DefinitionPage;
+        }
+
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: true);
+        var engine = new QueryEngine(database);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        var wait = Stopwatch.StartNew();
+        Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(write));
+        Assert.InRange(wait.ElapsedMilliseconds, 0, 1000);
+        AssertTableFree(other, tdef);
+
+        (long offset, long length) = JetLockLayout.ExclusiveRange((JetLockRegion)region, tdef, OtherUser);
+        Assert.True(other.TryLock(offset, length));
+        wait.Restart();
+        var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(write));
+        wait.Stop();
+        Assert.Equal(error ?? OpenedExclusively("W"), refused.Message);
+        Assert.InRange(wait.ElapsedMilliseconds, least, most);
+        other.Unlock(offset, length);
+        AssertTableFree(other, tdef);
+    }
+
+    // CREATE TABLE opens MSysComplexColumns for writing. ACE 16 (measured, the file calls traced): beside another
+    // handle's lock on that table's region-6 window CREATE TABLE Z1 (Id LONG) fails after one round with 3211, beside
+    // its region-5 window with 3008 and beside its region-4 window with 3008 — each naming the table being created —
+    // and nothing is written.
+    [Theory]
+    [InlineData(6, "3211")]
+    [InlineData(5, "3008")]
+    [InlineData(4, "3008")]
+    public void A_CREATE_TABLE_refused_the_complex_column_tables_lock_fails_as_an_INSERT_does_naming_the_new_table(int region, string error)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-tablelock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int tdef = database.Catalog.FindTable("MSysComplexColumns")!.DefinitionPage;
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        (long offset, long length) = JetLockLayout.ExclusiveRange((JetLockRegion)region, tdef, OtherUser);
+        Assert.True(other.TryLock(offset, length));
+        var wait = Stopwatch.StartNew();
+        var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery("CREATE TABLE Z1 (Id LONG)"));
+        wait.Stop();
+        Assert.Equal(error == "3211" ? InUse("Z1") : OpenedExclusively("Z1"), refused.Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 3800);
+        other.Unlock(offset, length);
+
+        Assert.Null(database.Catalog.FindTable("Z1"));
+        engine.ExecuteNonQuery("CREATE TABLE Z1 (Id LONG)");
         AssertTableFree(other, tdef);
     }
 

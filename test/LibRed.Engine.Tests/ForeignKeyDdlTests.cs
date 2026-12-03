@@ -226,6 +226,77 @@ public class ForeignKeyDdlTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // Every way LibRed builds an enforced relationship leaves the child's definition with the relationship's outgoing
+    // block over a real index: the block is what a child row's reference is checked by, here and in ACE.
+    [Theory]
+    [InlineData("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG, CONSTRAINT fk FOREIGN KEY (Pid) REFERENCES P (Id))", null)]
+    [InlineData("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG CONSTRAINT fk REFERENCES P (Id))", null)]
+    [InlineData("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG, CONSTRAINT fk FOREIGN KEY NO INDEX (Pid) REFERENCES P (Id))", null)]
+    [InlineData("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG)", "ALTER TABLE C ADD CONSTRAINT fk FOREIGN KEY (Pid) REFERENCES P (Id)")]
+    [InlineData("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG CONSTRAINT ixPid UNIQUE)", "ALTER TABLE C ADD CONSTRAINT fk FOREIGN KEY (Pid) REFERENCES P (Id)")]
+    [InlineData("CREATE TABLE C (Pid LONG CONSTRAINT pkC PRIMARY KEY, Id LONG, CONSTRAINT fk FOREIGN KEY (Pid) REFERENCES P (Id))", null)]
+    public void An_enforced_relationship_has_the_outgoing_block_its_childs_rows_are_checked_by(string create, string? alter)
+    {
+        string path = TemporaryDatabase.CopyPath(Path.Combine(AppContext.BaseDirectory, "Data", "Northwind.accdb"), "fkblock-");
+        try
+        {
+            using var db = JetDatabase.Open(path, readOnly: false);
+            var engine = new QueryEngine(db);
+            engine.ExecuteNonQuery("CREATE TABLE P (Id LONG CONSTRAINT pkP PRIMARY KEY)");
+            engine.ExecuteNonQuery(create);
+            engine.ExecuteNonQuery("INSERT INTO P (Id) VALUES (1)");
+            engine.ExecuteNonQuery("INSERT INTO C (Id, Pid) VALUES (1, 1)");
+            if (alter is not null) engine.ExecuteNonQuery(alter);
+
+            TableDefinition child = db.Catalog.FindTable("C")!;
+            Assert.True(db.Catalog.ForeignKeysOf("C").Single().IsEnforced);
+            LogicalIndexDef block = child.LogicalIndexes.Single(l =>
+                l.Name == "fk" && l.ForeignKeyType is Formats.ForeignKeyType.Outgoing or Formats.ForeignKeyType.OutgoingNoIndex);
+            Assert.Contains(child.RealIndexes, i => i.RealIndexOrdinal == block.RealIndexOrdinal);
+
+            AssertForeignKeyViolation(engine, "INSERT INTO C (Id, Pid) VALUES (2, 99)", "fk", "P");
+            AssertForeignKeyViolation(engine, "UPDATE C SET Pid = 99 WHERE Id = 1", "fk", "P");
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // A child row's reference is checked by the relationship's outgoing block in the child's definition, not by
+    // MSysRelationships. ACE 16 (measured): with that block's relationship byte (0x0C) made 0 — a plain index's — in a
+    // file whose MSysRelationships still lists the relationship as enforced, INSERT INTO C VALUES (50, 99) and
+    // UPDATE C SET Pid = 98 WHERE Id = 1 each affect 1 row with no parent 99 or 98, and DELETE FROM P of a referenced
+    // row is still refused (3200), the parent's incoming block standing.
+    [Fact]
+    public void A_childs_reference_is_checked_by_its_relationship_block_as_ACE_checks_it()
+    {
+        string path = TemporaryDatabase.CopyPath(Path.Combine(AppContext.BaseDirectory, "Data", "Northwind.accdb"), "fknoblock-");
+        try
+        {
+            using (var db = JetDatabase.Open(path, readOnly: false))
+            {
+                var engine = new QueryEngine(db);
+                engine.ExecuteNonQuery("CREATE TABLE P (Id LONG CONSTRAINT pkP PRIMARY KEY, N LONG)");
+                engine.ExecuteNonQuery("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG, CONSTRAINT fkCP FOREIGN KEY (Pid) REFERENCES P (Id))");
+                engine.ExecuteNonQuery("INSERT INTO P VALUES (1, 1)");
+                engine.ExecuteNonQuery("INSERT INTO P VALUES (2, 2)");
+                engine.ExecuteNonQuery("INSERT INTO C VALUES (1, 1)");
+                AssertForeignKeyViolation(engine, "INSERT INTO C VALUES (50, 99)", "fkCP", "P");
+            }
+            LibRed.Core.Tests.TestDatabases.MakeRelationshipBlockPlain(path, "C", "fkCP");
+
+            using (var db = JetDatabase.Open(path, readOnly: false))
+            {
+                var engine = new QueryEngine(db);
+                Assert.True(db.Catalog.ForeignKeysOf("C").Single().IsEnforced);   // as MSysRelationships has it
+                Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO C VALUES (50, 99)"));
+                Assert.Equal(1, engine.ExecuteNonQuery("UPDATE C SET Pid = 98 WHERE Id = 1"));
+                Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO C VALUES (51, 2)"));
+                var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery("DELETE FROM P WHERE Id = 2"));
+                Assert.Contains("includes related records", refused.Message, StringComparison.Ordinal);
+            }
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
     private static void AssertForeignKeyViolation(
         QueryEngine engine, string sql, string constraintName, string referencedTable)
     {

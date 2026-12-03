@@ -104,6 +104,13 @@ public class MigrationLockConcurrencyTests
 
         Exec(a, Release);
 
+        // a's release, a statement on its own, is in the file about 500 ms after it, as ACE writes one; b reads it then.
+        var written = System.Diagnostics.Stopwatch.StartNew();
+        while (Convert.ToInt32(Scalar(b, "SELECT COUNT(*) FROM `__EFMigrationsLock`")) != 0)
+        {
+            Assert.True(written.Elapsed < TimeSpan.FromSeconds(2), "b did not see a's release");
+            Thread.Sleep(20);
+        }
         Assert.Equal(0, Convert.ToInt32(Scalar(b, "SELECT COUNT(*) FROM `__EFMigrationsLock`")));
         Assert.Equal(1, Convert.ToInt32(Scalar(b, Acquire)));   // and can now take it
     }

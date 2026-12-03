@@ -32,6 +32,57 @@ public class PageChannelWriteTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // An image a transaction has of a page — the one it writes, and the committed one it derives from — is never
+    // written into: each write, the allocator's of the global maps included, puts a new image in its place, and a
+    // read hands the image out read-only. A statement that leaves the maps as they were relies on it: while the
+    // transaction still has the very images it last compared, there is nothing to read or compare again
+    // (PageChannel.PublishAheadOfCommit).
+    [Fact]
+    public void An_image_a_transaction_has_of_a_page_is_replaced_and_never_written_into()
+    {
+        string path = CopyToTemp();
+        try
+        {
+            using var channel = PageChannel.Open(path, readOnly: false);
+            static byte[] ImageOf(PageBuffer page)
+            {
+                Assert.True(System.Runtime.InteropServices.MemoryMarshal.TryGetArray(page.Data, out ArraySegment<byte> image));
+                return image.Array!;
+            }
+            int holder = Pages.DatabaseDefinitionPage.ReadMapPointer(
+                channel.ReadPage(0).Span, channel.Format.FreePagesMapPointerOffset, channel.Format).Page;
+            byte[] committed = ImageOf(channel.ReadPageShared(holder)), committedWas = [.. committed];
+
+            channel.BeginTransaction();
+            // The allocator takes pages: the maps' holder page is written in the transaction, and written again.
+            channel.Allocator.Allocate();
+            byte[] first = ImageOf(channel.ReadPageShared(holder)), firstWas = [.. first];
+            Assert.NotSame(committed, first);
+            for (int taken = 0; ReferenceEquals(first, ImageOf(channel.ReadPageShared(holder))); taken++)
+            {
+                Assert.True(taken < 500, "Taking pages never wrote the maps again.");
+                channel.Allocator.Allocate();
+            }
+            Assert.Equal(firstWas, first);
+            Assert.Equal(committedWas, committed);
+
+            // And a page written twice.
+            byte[] once = channel.ReadPage(5).Span.ToArray(), twice = [.. once];
+            once[10] ^= 0xFF;
+            twice[11] ^= 0xFF;
+            channel.WritePage(5, once);
+            byte[] written = ImageOf(channel.ReadPageShared(5));
+            channel.WritePage(5, twice);
+            Assert.NotSame(written, ImageOf(channel.ReadPageShared(5)));
+            Assert.Equal(once, written);
+
+            channel.RollbackTransaction();
+            Assert.Equal(firstWas, first);
+            Assert.Equal(committedWas, committed);
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
     [Fact]
     public void Rewriting_a_page_unchanged_is_a_no_op_byte_for_byte()
     {

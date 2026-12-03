@@ -51,6 +51,29 @@ public class ReferentialActionTests
         });
     }
 
+    // A referenced key the SET names is held to the relationship's rule though it is set to the value it has (measured,
+    // ACE 16, a parent and a child with no cascade: UPDATE Q SET Id = Id WHERE Id = 1, a row with a child, was refused
+    // with 3200, "The record cannot be deleted or changed because table 'R' includes related records."; of a row with no
+    // child, and SET N = N of the row with one, it went ahead. With ON UPDATE CASCADE, SET Id = Id went ahead and wrote
+    // the child's page and its foreign-key index's leaf as SET Id = 100 did).
+    [Fact]
+    public void A_referenced_key_set_to_its_own_value_is_held_to_the_relationships_rule()
+    {
+        Run("", e =>
+        {
+            var refused = Assert.Throws<InvalidOperationException>(() => e.ExecuteNonQuery("UPDATE P SET Id = Id WHERE Id = 1"));
+            Assert.Equal("The record cannot be deleted or changed because table 'C' includes related records.", refused.Message);
+            Assert.Equal(1, e.ExecuteNonQuery("UPDATE P SET Id = Id WHERE Id = 2"));   // no child
+            Assert.Equal(1, e.ExecuteNonQuery("UPDATE P SET N = N WHERE Id = 1"));     // not the key
+            Assert.Equal(new[] { 1, 1 }, ChildParents(e));
+        });
+        Run(" ON UPDATE CASCADE", e =>
+        {
+            Assert.Equal(1, e.ExecuteNonQuery("UPDATE P SET Id = Id WHERE Id = 1"));
+            Assert.Equal(new[] { 1, 1 }, ChildParents(e));
+        });
+    }
+
     [Fact]
     public void Child_fk_update_must_reference_an_existing_parent()
     {

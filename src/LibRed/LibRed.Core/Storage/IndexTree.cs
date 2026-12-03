@@ -79,13 +79,14 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// The key encoding is order-preserving but <b>lossy</b> for text/binary collation, so distinct values can
     /// share a key — the seek is an access path that may over-return; the caller re-applies the real predicate.
     /// <para>With <paramref name="referencedKey"/> — the key a foreign key references, sought for a child row's check —
-    /// the leaf the first match is found on is locked as ACE locks it, its shared byte held for the transaction
-    /// (<see cref="PageChannel.LockPage"/>), before the match is yielded.</para>
+    /// every page the descent goes down, from the root to the leaf it reaches, is locked as ACE locks it, its shared
+    /// byte held for the transaction (<see cref="ConnectionLocks.LockPage"/>), before the page is read: whether the key
+    /// is then found there, found on the leaf after it — which takes no byte — or not found at all (measured).</para>
     /// </remarks>
     public IEnumerable<RowId> Seek(IndexDef index, object?[] values, bool referencedKey = false)
     {
         byte[] key = IndexKeyCodec.Encode(index.Columns, values);
-        int leaf = Descend(index.RootPage, WithTrailer(key, 0), path: null);
+        int leaf = Descend(index.RootPage, WithTrailer(key, 0), path: null, referencedKey);
         int steps = 0;
         while (leaf != 0)
         {
@@ -100,11 +101,6 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
                 int cmp = CompareBytes(e.Key, key);
                 if (cmp > 0) yield break;                 // sorted past the key — no more matches
                 if (cmp != 0) continue;
-                if (referencedKey)
-                {
-                    _channel.LockPage(leaf, JetLockPurpose.ReferencedKey, out _);
-                    referencedKey = false;
-                }
                 yield return RowId.FromPacked(e.Trailer);
             }
             leaf = page.Next;                             // matches may continue on the next leaf
@@ -153,10 +149,26 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// row id is unchanged — Access rewrites rows in place). Honours WITH IGNORE NULL on each side (a row with
     /// a null key is simply absent from the index). Used by UPDATE of an indexed column.
     /// </summary>
+    /// <remarks>An entry whose key comes out the same stays where it is, untouched.</remarks>
     public void MoveEntry(IndexDef index, object?[] oldValues, object?[] newValues, RowId rowId)
     {
-        if (!(index.IgnoreNulls && HasNullKey(index, oldValues))) RemoveEntry(index, oldValues, rowId);
-        if (!(index.IgnoreNulls && HasNullKey(index, newValues))) AddEntry(index, newValues, rowId);
+        bool was = !(index.IgnoreNulls && HasNullKey(index, oldValues)), stays = !(index.IgnoreNulls && HasNullKey(index, newValues));
+        if (was && stays && IndexKeyCodec.Encode(index.Columns, oldValues).AsSpan().SequenceEqual(IndexKeyCodec.Encode(index.Columns, newValues)))
+            return;
+        if (was) RemoveEntry(index, oldValues, rowId);
+        if (stays) AddEntry(index, newValues, rowId);
+    }
+
+    /// <summary>Has the leaf holding a row's entry written as it is, having locked the pages from the root down to
+    /// it (<see cref="Descend(int, byte[])"/>): what an <c>UPDATE</c> does to each index on a column it names, before
+    /// it moves any entry and whether or not the key then changes — ACE locks the path and writes the leaf with the
+    /// statement's batch when no byte of it differs (measured, locking.md §4). Nothing for a WITH IGNORE NULL index the
+    /// row is absent from, as ACE locks no page of it (measured).</summary>
+    public void RewriteEntry(IndexDef index, object?[] values, RowId rowId)
+    {
+        if (index.IgnoreNulls && HasNullKey(index, values)) return;
+        int leaf = Descend(index.RootPage, WithTrailer(IndexKeyCodec.Encode(index.Columns, values), rowId.Packed))[^1];
+        _channel.WritePage(leaf, _channel.ReadPageShared(leaf).Span, ReadIndexPage(leaf), rewrite: true);
     }
 
     /// <summary>Removes a row's entry when the row is deleted — a no-op for a WITH IGNORE NULL index whose
@@ -296,7 +308,10 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     internal static bool HasNullKey(IndexDef index, object?[] values) =>
         index.Columns.Any(c => values[c.Column.Index] is null or DBNull);
 
-    /// <summary>Descends to the leaf that should hold the key, recording the path from the root.</summary>
+    /// <summary>Descends to the leaf that should hold the key, recording the path from the root — the descent of a
+    /// write, which locks each page of the path before it reads it, as ACE does: the root and the leaf exclusively
+    /// (<see cref="PageChannel.LockOnTheWay"/>), a node between them with the user's shared byte
+    /// (<see cref="JetLockPurpose.IndexNode"/>).</summary>
     private List<int> Descend(int rootPage, byte[] fullKey)
     {
         var path = new List<int>();
@@ -314,18 +329,28 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     private const int MaxDepth = 64;
 
     /// <summary>Descends to the leaf that should hold the key, returning it, and recording the path from the
-    /// root in <paramref name="path"/> when there is one — a seek needs only the leaf.</summary>
+    /// root in <paramref name="path"/> when there is one — a seek needs only the leaf. With
+    /// <paramref name="referencedKey"/>, the seek of a child row's check, each page is locked with this user's shared
+    /// byte before it is read (<see cref="Seek"/>).</summary>
     /// <remarks>A descent that goes on past <see cref="MaxDepth"/> is circling through a corrupt node. Counting
     /// levels catches that as surely as remembering every page visited did, without a set allocated per seek —
     /// which an index-nested-loop join does once for every outer row.</remarks>
-    private int Descend(int rootPage, byte[] fullKey, List<int>? path)
+    private int Descend(int rootPage, byte[] fullKey, List<int>? path, bool referencedKey = false)
     {
         int pageNumber = rootPage;
         for (int depth = 0; ; depth++)
         {
             if (depth > MaxDepth)
                 throw new InvalidDataException($"Index descent contains a cycle at page {pageNumber}.");
-            path?.Add(pageNumber);
+            if (path is not null)
+            {
+                path.Add(pageNumber);
+                // The root and the leaf exclusively; a node between them with the shared byte, which a write of it
+                // then takes the exclusive lock on top of (measured, a four-level index: locking.md §4).
+                if (depth == 0 || ReadIndexPage(pageNumber).Type == PageType.LeafIndexPage) _channel.LockOnTheWay(pageNumber);
+                else _channel.Locks.LockPage(pageNumber, JetLockPurpose.IndexNode, out _);
+            }
+            else if (referencedKey) _channel.Locks.LockPage(pageNumber, JetLockPurpose.ReferencedKey, out _);
             ParsedIndexPage page = ReadIndexPage(pageNumber);
             if (page.Type == PageType.LeafIndexPage) return pageNumber;
             if (page.Type != PageType.IntermediateIndexPage)

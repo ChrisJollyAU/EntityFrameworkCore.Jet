@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text;
 using LibRed.Core.Tests;
 using LibRed.IO;
+using LibRed.Storage;
 using Xunit;
 
 namespace LibRed.Engine.Tests;
@@ -265,6 +266,7 @@ public class PageLockStatementTests
         using JetLockFile other = OtherUserOf(copy.Path);
 
         Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'BBBBBBBBBBBB' WHERE Id = 1"));
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // its page goes with its deferred write, about 500 ms after it
         AssertNothingLocked(other, copy.Path);
 
         Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("UPDATE T SET Id = 2, A = 'CCCCCCCCCCCC' WHERE Id = 1"));
@@ -295,11 +297,11 @@ public class PageLockStatementTests
         Assert.Equal("BBBBBBBBBBBB", ValueOf(engine, 1));
     }
 
-    // An UPDATE changing a row locks the row's data page, and not the primary key's leaf when it sets no key column
-    // (measured, ACE 16, this table: UPDATE NI SET G = G, V = 101 WHERE Id = 1 refused with 3218 after one round, about
-    // 2.2 s, beside another user holding the data page; beside one holding the primary key's leaf it went ahead in about
-    // 10 ms). ACE also locks the leaf of the index on G, which the SET names though G is unchanged; LibRed does not
-    // (verification-backlog.md).
+    // An UPDATE changing a row locks the row's data page and the leaf of the index on a column its SET names, changed or
+    // not, and not the primary key's leaf when it sets no key column (measured, ACE 16, this table: UPDATE NI SET G = G,
+    // V = 101 WHERE Id = 1 refused with 3218 after one round, about 2.2 s, beside another user holding the data page,
+    // and beside one holding the leaf of the index on G; beside one holding the primary key's leaf it went ahead in
+    // about 10 ms).
     [Fact]
     public void An_UPDATE_changing_a_row_locks_its_data_page_and_not_the_leaf_of_an_index_it_does_not_set()
     {
@@ -308,10 +310,10 @@ public class PageLockStatementTests
         using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
         using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
         var engine = new QueryEngine(database);
-        (int data, int primaryKey, _) = CreateIndexedRows(engine, database);
+        (int data, int primaryKey, int onG) = CreateIndexedRows(engine, database);
         using JetLockFile other = OtherUserOf(copy.Path);
 
-        foreach ((int page, bool refused) in ((int, bool)[])[(data, true), (primaryKey, false)])
+        foreach ((int page, bool refused) in ((int, bool)[])[(data, true), (onG, true), (primaryKey, false)])
         {
             HoldExclusive(other, page);
             var wait = Stopwatch.StartNew();
@@ -330,6 +332,7 @@ public class PageLockStatementTests
             }
             ReleaseExclusive(other, page);
         }
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the last UPDATE's pages go about 500 ms after it
         AssertNothingLocked(other, copy.Path);
     }
 
@@ -373,6 +376,537 @@ public class PageLockStatementTests
         return (data, table.Indexes.Single(i => i.IsPrimaryKey).RootPage, table.Indexes.Single(i => i.Name == "ixG").RootPage);
     }
 
+    // An UPDATE setting a row to the values it holds locks the row's data page and the leaf of each index on a column its
+    // SET names (measured, ACE 16, this table and these statements, another user holding each page in turn: the data page
+    // refused all three with 3218 after one round, 2.17–2.19 s; the leaf of the index on G refused SET G = G and neither
+    // other, which went ahead in under 2 ms; the primary key's leaf SET Id = Id alone).
+    [Theory]
+    [InlineData("UPDATE NI SET V = V WHERE Id = 1", "data")]
+    [InlineData("UPDATE NI SET G = G WHERE Id = 1", "data,ixG")]
+    [InlineData("UPDATE NI SET Id = Id WHERE Id = 1", "data,pk")]
+    public void An_UPDATE_setting_a_row_to_the_values_it_holds_locks_its_page_and_the_leaves_of_the_indexes_it_names(
+        string update, string locked)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        (int data, int primaryKey, int onG) = CreateIndexedRows(engine, database);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        foreach ((string name, int page) in ((string, int)[])[("data", data), ("ixG", onG), ("pk", primaryKey)])
+        {
+            TestDatabases.AwaitDeferredWrite(copy.Path);   // an UPDATE that went ahead holds its pages about 500 ms on
+            HoldExclusive(other, page);
+            var wait = Stopwatch.StartNew();
+            if (locked.Split(',').Contains(name))
+            {
+                var refusal = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(update));
+                wait.Stop();
+                Assert.Equal(CurrentlyLocked, refusal.Message);
+                Assert.InRange(wait.ElapsedMilliseconds, 1900, 10_000);
+            }
+            else
+            {
+                Assert.Equal(1, engine.ExecuteNonQuery(update));
+                wait.Stop();
+                Assert.True(wait.ElapsedMilliseconds < 1000, $"With the {name} page held the UPDATE took {wait.ElapsedMilliseconds} ms.");
+            }
+            ReleaseExclusive(other, page);
+        }
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the last UPDATE's pages go about 500 ms after it
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // An UPDATE writes the page of each row it matches and the leaf of each index on a column its SET names though no
+    // byte of them changes, and its slot is one higher (measured, ACE 16, this table, the file calls traced: UPDATE NI SET
+    // G = G WHERE Id = 1 locked the data page and then the leaf of the index on G and wrote both between two slot writes;
+    // SET Id = Id the data page and the primary key's leaf. On a table of the same shape, SET V = V of a column with no
+    // index wrote the data page and the slot, SET V = 8, A = A what SET A = A wrote, and one matching no row nothing).
+    [Theory]
+    [InlineData("UPDATE NI SET V = V WHERE Id = 1", 1, "data")]
+    [InlineData("UPDATE NI SET G = G WHERE Id = 1", 1, "data,ixG")]
+    [InlineData("UPDATE NI SET Id = Id WHERE Id = 1", 1, "data,pk")]
+    [InlineData("UPDATE NI SET G = G, V = 101 WHERE Id = 1", 1, "data,ixG")]
+    [InlineData("UPDATE NI SET G = G WHERE Id = 99999", 0, "")]
+    public void An_UPDATE_writes_the_page_of_each_row_it_matches_and_the_leaf_of_each_index_it_names(
+        string update, int batches, string written)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        (int Data, int PrimaryKey, int OnG) pages;
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+            pages = CreateIndexedRows(new QueryEngine(earlier), earlier);
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int before = Slot(copy.Path, 1);
+
+        string[] rewritten = Rewritten(database,
+            new() { ["data"] = pages.Data, ["pk"] = pages.PrimaryKey, ["ixG"] = pages.OnG },
+            () => engine.ExecuteNonQuery(update));
+
+        Assert.Equal(before + batches, Slot(copy.Path, 1));
+        Assert.Equal(written.Split(',', StringSplitOptions.RemoveEmptyEntries).Order(), rewritten.Order());
+    }
+
+    // An INSERT, a DELETE and an UPDATE naming the indexed column each lock every index page from the root down to the leaf
+    // the entry is on, and hold them as they hold the leaf; the pages above the leaf are not written (measured, ACE 16, a
+    // 1,024-row table with two-level indexes, the file calls traced: UPDATE … SET A = A locked the data page, the root of
+    // the index on A and then its leaf, and wrote the data page and the leaf; an INSERT and a DELETE locked the root and
+    // the leaf of every index. Beside another user holding the root of the index on A, each of the three was refused with
+    // 3218 after one round, 2.18–2.19 s, and UPDATE … SET V = V went ahead in about 1 ms. In a transaction the root was
+    // let go at COMMIT, with the leaf).
+    [Fact]
+    public void An_index_page_above_the_leaf_is_locked_on_the_way_down_to_an_entry_and_not_written()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        int root, leaf;
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE W (Id LONG CONSTRAINT pkW PRIMARY KEY, K TEXT(120), V LONG)");
+            setup.ExecuteNonQuery("CREATE INDEX ixK ON W (K)");
+            for (int i = 1; i <= 200; i++)
+                setup.ExecuteNonQuery($"INSERT INTO W (Id, K, V) VALUES ({i}, '{new string('k', 90)}{i:D10}', 0)");
+            root = earlier.Catalog.FindTable("W")!.Indexes.Single(i => i.Name == "ixK").RootPage;
+        }
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        byte[] file = FileBytes(copy.Path);
+        int pageSize = database.Channel.PageSize;
+        Assert.Equal(3, file[root * pageSize]);   // a node: the entries are on leaves below it
+        // The leaf holding row 5's entry: the one leaf of the table's, the primary key's aside, that points at the row.
+        Catalog.TableDefinition table = database.Catalog.FindTable("W")!;
+        int primaryKey = table.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        int row = database.ReadConsistent(() =>
+            database.OpenTable("W").Rows().WithIds().Single(r => Convert.ToInt32(r.Values[0]) == 5).Id.Packed);
+        leaf = Assert.Single(Enumerable.Range(1, file.Length / pageSize - 1), p =>
+            file[p * pageSize] == 4 && p != primaryKey
+            && Storage.IndexTree.ReadOwner(file.AsSpan(p * pageSize, pageSize), database.Channel.Format) == table.DefinitionPage
+            && Storage.IndexTree.Trailers(Storage.IndexTree.Read(database.Channel, p, table.DefinitionPage)).Contains(row));
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        HoldExclusive(other, root);
+        foreach (string refused in (string[])["UPDATE W SET K = K WHERE Id = 5",
+            $"INSERT INTO W (Id, K, V) VALUES (1000, '{new string('k', 90)}0000001000', 0)", "DELETE FROM W WHERE Id = 6"])
+        {
+            var wait = Stopwatch.StartNew();
+            var refusal = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(refused));
+            wait.Stop();
+            Assert.Equal(CurrentlyLocked, refusal.Message);
+            Assert.InRange(wait.ElapsedMilliseconds, 1900, 10_000);
+        }
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE W SET V = V WHERE Id = 5"));
+        ReleaseExclusive(other, root);
+        Assert.Equal(200, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM W").Rows.Single()[0]));
+        AssertNothingLocked(other, copy.Path);
+
+        int before = Slot(copy.Path, 1);
+        string[] rewritten = Rewritten(database, new() { ["root"] = root, ["leaf"] = leaf },
+            () => engine.ExecuteNonQuery("UPDATE W SET K = K WHERE Id = 5"));
+        Assert.Equal(["leaf"], rewritten);
+        Assert.Equal(before + 1, Slot(copy.Path, 1));
+
+        // Held with the leaf to COMMIT, through a later statement that fails.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("UPDATE W SET K = K WHERE Id = 5");
+        Assert.False(ExclusiveIsFree(other, root));
+        Assert.False(ExclusiveIsFree(other, leaf));
+        Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("UPDATE W SET Id = 6 WHERE Id = 7"));
+        Assert.False(ExclusiveIsFree(other, root));
+        engine.ExecuteNonQuery("COMMIT");
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // An index on a column the SET names counts a key moved whether or not the key changes, on the table's definition
+    // page — locked once, last, after every row's pages, and tried once (measured, ACE 16, indexes built over 1,024 rows:
+    // UPDATE … SET A = A of one row took the total and the unique count of each index on A from 1024 to 1023, of two
+    // rows to 1022, the definition page locked after the second row's pages and written with the batch; beside another
+    // user holding the definition page it tried the page once, went on in 2 ms and left the counts as they were. An index
+    // whose total reads 0 is not counted, and with no other named the definition page is neither locked nor written:
+    // SET Id = Id, the primary key made with the table).
+    [Fact]
+    public void An_UPDATE_naming_an_indexed_column_counts_a_key_moved_though_the_key_stays()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE NJ (Id LONG CONSTRAINT pkNJ PRIMARY KEY, G LONG, T TEXT(255))");
+            for (int i = 1; i <= 12; i++)
+                setup.ExecuteNonQuery($"INSERT INTO NJ (Id, G, T) VALUES ({i}, {i * 10}, '{new string('丁', 250)}')");
+            setup.ExecuteNonQuery("CREATE INDEX ixG ON NJ (G)");
+        }
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        Catalog.TableDefinition table = database.Catalog.FindTable("NJ")!;
+        int definition = table.DefinitionPage, ordinal = table.Indexes.Single(i => i.Name == "ixG").RealIndexOrdinal;
+        int key = table.Indexes.Single(i => i.IsPrimaryKey).RealIndexOrdinal;
+        (int Total, int Unique) Counts(int index) => Catalog.TableDefinition.ReadIndexCounts(
+            FileBytes(copy.Path).AsSpan(definition * database.Channel.PageSize, database.Channel.PageSize), database.Channel.Format, index);
+        int first = PageOfRow(database, "NJ", 1), last = PageOfRow(database, "NJ", 12);
+        Assert.NotEqual(first, last);
+        Assert.Equal((12, 12), Counts(ordinal));
+        Assert.Equal(0, Counts(key).Total);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE NJ SET G = G WHERE Id = 1"));
+        TestDatabases.AwaitDeferredWrite(database);   // the definition page is written with the batch, ~500 ms after
+        Assert.Equal((11, 11), Counts(ordinal));
+
+        // Two rows on two pages: waiting for the second row's page, it has not locked the definition page.
+        HoldExclusive(other, last);
+        int affected = -1;
+        Thread update = OnOwnThread(() => affected = engine.ExecuteNonQuery("UPDATE NJ SET G = G WHERE Id IN (1, 12)"));
+        Thread.Sleep(600);
+        Assert.True(update.IsAlive);
+        Assert.False(ExclusiveIsFree(other, first));
+        Assert.True(ExclusiveIsFree(other, definition));
+        ReleaseExclusive(other, last);
+        update.Join();
+        Assert.Equal(2, affected);
+        TestDatabases.AwaitDeferredWrite(database);
+        Assert.Equal((9, 9), Counts(ordinal));
+
+        // The definition page held by another user: tried once, and the counts stay as the file has them.
+        HoldExclusive(other, definition);
+        int slot = Slot(copy.Path, 1);
+        var wait = Stopwatch.StartNew();
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE NJ SET G = G WHERE Id = 1"));
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE NJ SET G = 15 WHERE Id = 1"));
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE NJ SET Id = Id WHERE Id = 1"));
+        wait.Stop();
+        Assert.True(wait.ElapsedMilliseconds < 1000, $"The UPDATEs took {wait.ElapsedMilliseconds} ms.");
+        ReleaseExclusive(other, definition);
+        TestDatabases.AwaitDeferredWrite(database);   // the last of the three batches, ~500 ms after its statement
+        Assert.Equal(slot + 3, Slot(copy.Path, 1));
+        Assert.Equal((9, 9), Counts(ordinal));
+
+        // A total reading 0: the definition page is not written.
+        string[] rewritten = Rewritten(database, new() { ["tdef"] = definition },
+            () => engine.ExecuteNonQuery("UPDATE NJ SET Id = Id WHERE Id = 2"));
+        Assert.Empty(rewritten);
+        Assert.Equal(["tdef"], Rewritten(database, new() { ["tdef"] = definition },
+            () => engine.ExecuteNonQuery("UPDATE NJ SET G = G WHERE Id = 2")));
+        Assert.Equal((8, 8), Counts(ordinal));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // A statement on its own leaves its pages unwritten and locked, and they are written, its slot one higher, and let
+    // go about 500 ms after it; its table locks go as it returns. ACE 16 (measured, the file calls traced, this table:
+    // UPDATE T SET A = … WHERE Id = 1 took the table's bytes and the data page, let the table's bytes go and returned;
+    // 505–514 ms later a pool thread wrote the page and the slot and let the page go; with Flush Transaction Timeout
+    // set to 1500 on the session, 1511 ms later). The connection itself reads what it wrote meanwhile.
+    [Fact]
+    public void A_statement_on_its_own_holds_its_pages_and_writes_them_about_500_ms_after_it_returns()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int page = CreateTwoRows(engine, database);
+        int definition = CatalogDefinition(database, "T");
+        using JetLockFile other = OtherUserOf(copy.Path);
+        AssertNothingLocked(other, copy.Path);
+        int slot = Slot(copy.Path, 1);
+        byte[] before = FileBytes(copy.Path);
+
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'BBBBBBBBBBBB' WHERE Id = 1"));
+        var waited = Stopwatch.StartNew();
+        Assert.False(ExclusiveIsFree(other, page));
+        (long tableOffset, long tableLength) = JetLockLayout.ExclusiveRange(JetLockRegion.TableRead, definition, OtherUser);
+        Assert.True(other.TryLock(tableOffset, tableLength), "The table's read byte outlived the statement.");
+        other.Unlock(tableOffset, tableLength);
+        Assert.Equal(before, FileBytes(copy.Path));
+
+        TestDatabases.AwaitDeferredWrite(database);
+        Assert.InRange(waited.ElapsedMilliseconds, 300, 300 + (long)TestDatabases.DeferredWriteBound.TotalMilliseconds);
+        Assert.Equal(slot + 1, Slot(copy.Path, 1));
+        Assert.True(ExclusiveIsFree(other, page));
+        Assert.Contains("BBBBBBBBBBBB", Encoding.Unicode.GetString(FileBytes(copy.Path), page * database.Channel.PageSize, database.Channel.PageSize)
+            + Encoding.Latin1.GetString(FileBytes(copy.Path), page * database.Channel.PageSize, database.Channel.PageSize));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // What waits is written sooner by the connection's next statement on its own, of any kind, before it takes its
+    // first lock; by its COMMIT, in the COMMIT's own batch; by its ROLLBACK; and by its close — and not by a statement
+    // inside a transaction. ACE 16 (measured, the file calls traced): UPDATE, then SELECT * FROM S — "W356 Wslot -L356"
+    // and then the SELECT's table bytes; a SELECT with no table, one of a missing table, a DDL statement and SQL's
+    // BEGIN TRANSACTION the same; UPDATE T, the API's begin, UPDATE S, COMMIT — one batch of both pages; with the
+    // transaction left open the first UPDATE's page went out 511 ms after it, alone; ROLLBACK in place of COMMIT let
+    // its own page go and wrote the first's; close wrote it and then let the user's bytes go.
+    [Theory]
+    [InlineData("SELECT", 1)]
+    [InlineData("SELECT 1", 1)]
+    [InlineData("DDL", 2)]
+    [InlineData("COMMIT", 1)]
+    [InlineData("ROLLBACK", 1)]
+    [InlineData("CLOSE", 1)]
+    public void What_waits_to_be_written_is_written_by_the_next_statement_COMMIT_ROLLBACK_or_close(string next, int batches)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            CreateTwoRows(setup, earlier);
+            setup.ExecuteNonQuery("CREATE TABLE S (Id INTEGER PRIMARY KEY, V INTEGER)");
+            setup.ExecuteNonQuery("INSERT INTO S (Id, V) VALUES (1, 0)");
+        }
+        JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        try
+        {
+            var engine = new QueryEngine(database);
+            int page = PageOfRow(database, "T", 1), other = PageOfRow(database, "S", 1);
+            using JetLockFile user = JetLockFile.Open(JetLockFile.PathFor(copy.Path)!, createIfMissing: false);
+            int slot = Slot(copy.Path, 1);
+
+            Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'BBBBBBBBBBBB' WHERE Id = 1"));
+            Assert.Equal(slot, Slot(copy.Path, 1));
+            switch (next)
+            {
+                case "SELECT":
+                    Assert.Single(engine.ExecuteQuery("SELECT V FROM S").Rows.ToList());
+                    break;
+                case "SELECT 1":
+                    Assert.Single(engine.ExecuteQuery("SELECT 1").Rows.ToList());
+                    break;
+                case "DDL":
+                    engine.ExecuteNonQuery("CREATE TABLE Z (Id INTEGER)");
+                    break;
+                case "CLOSE":
+                    database.Dispose();
+                    break;
+                default:
+                    // A statement inside a transaction writes nothing of what waits, and adds its own page to nothing.
+                    database.BeginNested();
+                    Assert.Equal("BBBBBBBBBBBB", ValueOf(engine, 1));   // the connection reads what it wrote
+                    Assert.Equal(1, engine.ExecuteNonQuery("UPDATE S SET V = 1 WHERE Id = 1"));
+                    Assert.Equal(slot, Slot(copy.Path, 1));
+                    Assert.False(ExclusiveIsFree(user, page));
+                    Assert.False(ExclusiveIsFree(user, other));
+                    if (next == "COMMIT") database.CommitNested();
+                    else database.RollbackNested();
+                    break;
+            }
+            Assert.Equal(slot + batches, Slot(copy.Path, 1));
+            Assert.True(ExclusiveIsFree(user, page));
+            Assert.True(ExclusiveIsFree(user, other));
+        }
+        finally { database.Dispose(); }
+
+        using JetDatabase reopened = JetDatabase.Open(copy.Path);
+        Assert.Equal("BBBBBBBBBBBB", ValueOf(new QueryEngine(reopened), 1));
+        Assert.Equal(next == "COMMIT" ? 1 : 0,
+            Convert.ToInt32(new QueryEngine(reopened).ExecuteQuery("SELECT V FROM S").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    // A design change is written, whole, inside the statement, and leaves nothing waiting — no page, no lock (measured,
+    // ACE 16, the file calls traced: CREATE TABLE, CREATE INDEX, DROP TABLE, ALTER TABLE in each form wrote their batch
+    // and let every lock go before they returned; locking.md §5).
+    [Fact]
+    public void A_design_change_on_its_own_is_written_inside_the_statement_and_leaves_nothing_waiting()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        foreach (string statement in (string[])
+            [
+                "CREATE TABLE D (Id LONG CONSTRAINT pkD PRIMARY KEY, A LONG, N TEXT(50), M MEMO)",
+                "CREATE INDEX ixA ON D (A)",
+                "INSERT INTO D (Id, A, N, M) VALUES (1, 10, 'n', String(10000, 'm'))",
+                "ALTER TABLE D ADD COLUMN X LONG",
+                "ALTER TABLE D ALTER COLUMN X SHORT",
+                "ALTER TABLE D ALTER COLUMN N TEXT(80)",
+                "ALTER TABLE D ALTER COLUMN A SET DEFAULT 5",
+                "ALTER TABLE D DROP COLUMN X",
+                "DROP INDEX ixA ON D",
+                "DROP TABLE D",
+            ])
+        {
+            int slot = Slot(copy.Path, 1);
+            engine.ExecuteNonQuery(statement);
+            if (statement.StartsWith("INSERT", StringComparison.Ordinal))
+            {
+                Assert.False(AllFree(other, copy.Path), statement);   // its pages wait, locked
+                Assert.Equal(slot, Slot(copy.Path, 1));
+                continue;
+            }
+            Assert.True(Slot(copy.Path, 1) > slot, statement);
+            Assert.True(AllFree(other, copy.Path), statement);
+        }
+    }
+
+    // Another connection of the process is another user: it does not read what waits to be written, is refused the
+    // pages that wait with it, and goes ahead once they are written — its statement waiting out the other's deferred
+    // write inside its own retries. ACE 16 (measured: two OLE DB connections of one process writing in turn with no
+    // transaction wait for each other's deferred write, about 540 ms, and go ahead; one's statement does not write the
+    // other's waiting batch — each went out about 500 ms after its own statement).
+    [Fact]
+    public void Another_connection_of_the_process_reads_and_writes_what_waited_only_once_it_is_written()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase firstDb = JetDatabase.Open(copy.Path, readOnly: false);
+        using JetDatabase secondDb = JetDatabase.Open(copy.Path, readOnly: false);
+        var first = new QueryEngine(firstDb);
+        var second = new QueryEngine(secondDb);
+        CreateTwoRows(first, firstDb);
+        Assert.Equal(RowOne, ValueOf(second, 1));
+
+        Assert.Equal(1, first.ExecuteNonQuery("UPDATE T SET A = 'BBBBBBBBBBBB' WHERE Id = 1"));
+        Assert.Equal(RowOne, ValueOf(second, 1));
+        Assert.Equal("BBBBBBBBBBBB", ValueOf(first, 1));   // its own statement writes it first
+        Assert.Equal("BBBBBBBBBBBB", ValueOf(second, 1));
+
+        // The second's UPDATE of the other row of the page waits for the first's deferred write and goes ahead on top
+        // of it.
+        int firstSlot = Slot(copy.Path, firstDb.Channel.UserNumber!.Value);
+        Assert.Equal(1, first.ExecuteNonQuery("UPDATE T SET A = 'CCCCCCCCCCCC' WHERE Id = 1"));
+        Assert.Equal(firstSlot, Slot(copy.Path, firstDb.Channel.UserNumber!.Value));
+        var wait = Stopwatch.StartNew();
+        Assert.Equal(1, second.ExecuteNonQuery("UPDATE T SET A = 'DDDDDDDDDDDD' WHERE Id = 2"));
+        wait.Stop();
+        Assert.InRange(wait.ElapsedMilliseconds, 300, 1900);
+        Assert.Equal(firstSlot + 1, Slot(copy.Path, firstDb.Channel.UserNumber!.Value));   // the first's batch is in the file
+        TestDatabases.AwaitDeferredWrite(secondDb);
+        Assert.Equal(["CCCCCCCCCCCC", "DDDDDDDDDDDD"], new[] { ValueOf(first, 1), ValueOf(first, 2) });
+        Assert.Equal(["CCCCCCCCCCCC", "DDDDDDDDDDDD"], new[] { ValueOf(second, 1), ValueOf(second, 2) });
+    }
+
+    // A user killed inside the deferral had written nothing: the statement is lost, and the file is as it was — no slot
+    // left at 00 00, so later opens succeed (measured, ACE 16: killed right after an autocommit UPDATE returned). The
+    // file as a killed process leaves it is the file as it is while the batch waits.
+    [Fact]
+    public void A_kill_while_a_batch_waits_loses_the_statement_and_leaves_the_file_as_it_was()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using var killed = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-killed-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        CreateTwoRows(engine, database);
+
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'BBBBBBBBBBBB' WHERE Id = 1"));
+        Assert.False(TestDatabases.NoPageIsLocked(copy.Path));   // the UPDATE's page waits, locked
+        File.WriteAllBytes(killed.Path, FileBytes(copy.Path));
+
+        using JetDatabase after = JetDatabase.Open(killed.Path, readOnly: false);
+        Assert.Equal(RowOne, ValueOf(new QueryEngine(after), 1));
+    }
+
+    // Inside a transaction the early write — the AutoNumber drawn — waits the same way, and a burst of INSERTs goes out
+    // as one batch carrying the counter as the last left it; a COMMIT coming first writes it in its own batch. ACE 16
+    // (measured, the file calls traced, a COUNTER table): an INSERT, and 300 ms later another, which found the
+    // definition page still held and locked nothing: one write of the page and the slot 514 ms after the first; three
+    // back to back one batch; INSERT and COMMIT at once one batch, the definition page in it.
+    [Fact]
+    public void In_a_transaction_a_burst_of_INSERTs_writes_its_AutoNumbers_as_one_batch_and_a_COMMIT_coming_first_writes_them()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        int definition;
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            new QueryEngine(earlier).ExecuteNonQuery("CREATE TABLE N (Id COUNTER PRIMARY KEY, K TEXT(30))");
+            definition = CatalogDefinition(earlier, "N");
+        }
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        int slot = Slot(copy.Path, 1);
+        int Counter() => BinaryPrimitives.ReadInt32LittleEndian(FileBytes(copy.Path).AsSpan(
+            definition * database.Channel.PageSize + database.Channel.Format.TdefLastAutoNumberOffset));
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        for (int i = 1; i <= 3; i++) engine.ExecuteNonQuery($"INSERT INTO N (K) VALUES ('k{i}')");
+        Assert.Equal((slot, 0), (Slot(copy.Path, 1), Counter()));
+        Assert.False(ExclusiveIsFree(other, definition));
+        // The transaction holds its rows' pages on: the early write lets go of the definition page.
+        Assert.InRange(TestDatabases.AwaitPageFree(copy.Path, definition).TotalMilliseconds, 200, TestDatabases.DeferredWriteBound.TotalMilliseconds);
+        Assert.Equal((slot + 1, 3), (Slot(copy.Path, 1), Counter()));
+        Assert.True(ExclusiveIsFree(other, definition));
+
+        engine.ExecuteNonQuery("INSERT INTO N (K) VALUES ('k4')");
+        engine.ExecuteNonQuery("COMMIT");
+        Assert.Equal((slot + 2, 4), (Slot(copy.Path, 1), Counter()));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    private static int PageOfRow(JetDatabase database, string table, int id) => database.ReadConsistent(() =>
+        database.OpenTable(table).Rows().WithIds().Single(r => Convert.ToInt32(r.Values[0]) == id).Id.Page);
+
+    // SET Notes = Notes replaces the value, as any other SET of the column does (measured, ACE 16, the file calls traced:
+    // of a chained memo it took the reader's shared byte on the chain's first page, then the upgrade, and wrote a new
+    // chain, page 1, the column's map page and the row; beside another user's shared byte on that page it was refused
+    // with 3202 after one round, 2.2 s, and SET V = V of the row went ahead. Of a value on one page it locked that page
+    // and wrote the value again as a new row of it; beside another user holding the page, 3218 after one round. Of a
+    // value in its row, and of a Null, it wrote the data page alone).
+    [Fact]
+    public void An_UPDATE_setting_a_memo_to_itself_replaces_the_value()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        int first, single;
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+            (first, _, single) = CreateMemos(new QueryEngine(earlier), copy.Path);
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        long reading = JetLockLayout.SharedByte(JetLockRegion.WriteRead, first, OtherUser);
+        Assert.True(other.TryLock(reading, 1));
+        var wait = Stopwatch.StartNew();
+        var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery("UPDATE M SET Notes = Notes WHERE Id = 2"));
+        wait.Stop();
+        Assert.Equal(CouldNotSave, refused.Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 10_000);
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE M SET Tag = Tag WHERE Id = 2"));
+        other.Unlock(reading, 1);
+
+        HoldExclusive(other, single);
+        wait.Restart();
+        refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery("UPDATE M SET Notes = Notes WHERE Id = 1"));
+        wait.Stop();
+        Assert.Equal(CurrentlyLocked, refused.Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 10_000);
+        ReleaseExclusive(other, single);
+
+        // Let go, each is written again: the one-page value's page, and a chain on other pages than the old one's.
+        Assert.Equal(["single"], Rewritten(database, new() { ["single"] = single },
+            () => Assert.Equal(1, engine.ExecuteNonQuery("UPDATE M SET Notes = Notes WHERE Id = 1"))));
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE M SET Notes = Notes WHERE Id = 2"));
+        TestDatabases.AwaitDeferredWrite(database);   // the new chain is in the file ~500 ms after the UPDATE
+        Assert.Equal(2, HoldingText(copy.Path, '币').Length);
+        Assert.Equal(OnePage, (string?)engine.ExecuteQuery("SELECT Notes FROM M WHERE Id = 1").Rows.Single()[0]);
+        Assert.Equal(Chained, (string?)engine.ExecuteQuery("SELECT Notes FROM M WHERE Id = 2").Rows.Single()[0]);
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the SELECT's byte on the chain goes about 500 ms after it
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // The pages of the file holding two of <c> side by side, as text is stored uncompressed.
+    private static int[] HoldingText(string path, char c)
+    {
+        int pageSize = PageSize(path);
+        byte[] file = FileBytes(path);
+        return [.. Enumerable.Range(1, file.Length / pageSize - 1).Where(p =>
+            file.AsSpan(p * pageSize, pageSize).IndexOf(Encoding.Unicode.GetBytes(new string(c, 2))) >= 0)];
+    }
+
+    // The file as it is now, read beside the database that has it open.
+    private static byte[] FileBytes(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        byte[] file = new byte[stream.Length];
+        stream.ReadExactly(file);
+        return file;
+    }
+
     // A child row's foreign-key check takes ACE's shared byte on the parent's index page holding the key, and holds it as
     // the statement's page locks are held: to COMMIT or ROLLBACK in a transaction, to the statement's end on its own.
     // Another user's DELETE or INSERT of a parent row there needs the page exclusively, and is refused meanwhile. ACE 16,
@@ -396,6 +930,7 @@ public class PageLockStatementTests
 
         // On its own, for the statement alone.
         engine.ExecuteNonQuery("INSERT INTO C (Id, P) VALUES (10, 1)");
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // with its deferred write, about 500 ms after it
         AssertNothingLocked(other, copy.Path);
 
         foreach (string end in (string[])["COMMIT", "ROLLBACK"])
@@ -544,6 +1079,356 @@ public class PageLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
+    // A child row's check takes its shared byte on every page of the parent's index its seek goes down, the root to the
+    // leaf, whether the key is then found or not, and the transaction keeps them through a statement that fails and the
+    // rollback of a nested transaction. ACE 16 (measured): a four-level index over TEXT(255) keys — the INSERT of a child
+    // row takes the user's shared byte on all four pages; an INSERT naming no parent takes it on the four pages down to
+    // where the key would be, and fails with 3201; on its own, such a statement lets go of everything as it fails; inside
+    // a transaction a statement failing at the check, or after it at a unique index that follows the relationship's,
+    // lets go of the pages it wrote and keeps the bytes, and so does the ROLLBACK of a nested transaction; all go at the
+    // outer COMMIT or ROLLBACK.
+    [Fact]
+    public void A_child_rows_check_holds_every_page_its_seek_goes_down_found_or_not_through_failures_and_nested_rollbacks()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        string Key(int n) => $"Format({n}, '0000') & String(240, 'k')";
+        engine.ExecuteNonQuery("CREATE TABLE PT (K TEXT(255) CONSTRAINT pkPT PRIMARY KEY, I LONG)");
+        engine.ExecuteNonQuery($"INSERT INTO PT (K, I) VALUES ({Key(1)}, 1)");
+        for (int n = 1; n < 512; n *= 2)
+            engine.ExecuteNonQuery($"INSERT INTO PT (K, I) SELECT Format(I + {n}, '0000') & String(240, 'k'), I + {n} FROM PT");
+        engine.ExecuteNonQuery("CREATE TABLE CT (Id LONG CONSTRAINT pkCT PRIMARY KEY, K TEXT(255), X LONG, "
+            + "CONSTRAINT fkCT FOREIGN KEY (K) REFERENCES PT (K))");
+        engine.ExecuteNonQuery("CREATE UNIQUE INDEX uqCT ON CT (X)");   // after the relationship's index
+        engine.ExecuteNonQuery($"INSERT INTO CT (Id, K, X) VALUES (1, {Key(7)}, 1)");
+        Catalog.TableDefinition parent = database.Catalog.FindTable("PT")!;
+        int root = parent.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        int levels = IndexLevels(copy.Path, root);
+        Assert.True(levels >= 3, $"The parent's index has {levels} levels.");
+        int[] childPages = [.. database.Catalog.FindTable("CT")!.Indexes.Select(i => i.RootPage).Where(p => p > 0).Distinct()];
+        int user = database.Channel.UserNumber!.Value;
+        using JetLockFile other = OtherUserOf(copy.Path);
+        (int Page, bool Leaf)[] Held() => SharedBytesOnIndexOf(other, copy.Path, parent.DefinitionPage, user);
+
+        // Found: the root, each page below it and the leaf.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery($"INSERT INTO CT (Id, K, X) VALUES (2, {Key(300)}, 2)");
+        (int Page, bool Leaf)[] path = Held();
+        Assert.Equal(levels, path.Length);
+        Assert.Contains(path, p => p.Page == root);
+        Assert.Single(path, p => p.Leaf);
+        engine.ExecuteNonQuery("COMMIT");
+        AssertNothingLocked(other, copy.Path);
+
+        // Not found, on its own: the parent's index pages and the row's own go as the statement fails, and the table's
+        // definition page, which keeps the failure's counting, with its deferred write (measured, ACE 16, a child of
+        // this shape and INSERT … 'nokey': the row's pages and the parent's byte let go inside the statement, the
+        // definition page locked as it failed and written and let go 510 ms after).
+        Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("INSERT INTO CT (Id, K, X) VALUES (3, 'nokey', 3)"));
+        Assert.True(TestDatabases.NoPageIsLocked(copy.Path, CatalogDefinition(database, "CT")));
+        TestDatabases.AwaitDeferredWrite(copy.Path);
+        AssertNothingLocked(other, copy.Path);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        // Not found, in a transaction: the path down to where the key would be is kept, the pages written let go.
+        Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("INSERT INTO CT (Id, K, X) VALUES (3, 'nokey', 3)"));
+        (int Page, bool Leaf)[] missing = Held();
+        Assert.Equal(levels, missing.Length);
+        Assert.Contains(missing, p => p.Page == root);
+        Assert.All(childPages, page => Assert.True(ExclusiveIsFree(other, page), $"The child's page {page} is locked."));
+
+        // Found, and refused after the check by the unique index that follows the relationship's: the bytes are kept.
+        Assert.Throws<ConstraintViolationException>(() => engine.ExecuteNonQuery($"INSERT INTO CT (Id, K, X) VALUES (4, {Key(7)}, 1)"));
+        (int Page, bool Leaf)[] afterFailure = Held();
+        Assert.Superset(missing.Select(p => p.Page).ToHashSet(), afterFailure.Select(p => p.Page).ToHashSet());
+        Assert.Equal(2, afterFailure.Count(p => p.Leaf));
+        Assert.All(childPages, page => Assert.True(ExclusiveIsFree(other, page), $"The child's page {page} is locked."));
+
+        // A nested transaction's rollback keeps the bytes its statements took, and lets go of the pages they wrote.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery($"INSERT INTO CT (Id, K, X) VALUES (5, {Key(250)}, 5)");
+        (int Page, bool Leaf)[] nested = Held();
+        Assert.Equal(3, nested.Count(p => p.Leaf));
+        engine.ExecuteNonQuery("ROLLBACK");
+        Assert.Equal(nested, Held());
+        Assert.All(childPages, page => Assert.True(ExclusiveIsFree(other, page), $"The child's page {page} is locked."));
+
+        engine.ExecuteNonQuery("ROLLBACK");
+        AssertNothingLocked(other, copy.Path);
+        Assert.Equal(2, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM CT").Rows.Single()[0]));
+    }
+
+    // Which parents an UPDATE of a child row checks: those whose foreign key its SET names, the value changed or not,
+    // and no other. ACE 16, C(Id, Pid -> P, Qid -> Q, W) (measured): SET Pid = 6 and SET Pid = Pid take the shared bytes
+    // on P's index and nothing of Q; SET W = 5 and SET Id = 77 take none; SET Pid = Null takes none; SET Pid = 700,
+    // Qid = 2 takes both.
+    [Fact]
+    public void An_UPDATE_checks_the_parents_of_the_foreign_keys_its_SET_names_and_no_other()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE P (Id LONG CONSTRAINT pkP PRIMARY KEY)");
+        engine.ExecuteNonQuery("CREATE TABLE Q (Id LONG CONSTRAINT pkQ PRIMARY KEY)");
+        engine.ExecuteNonQuery("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG, Qid LONG, W LONG, "
+            + "CONSTRAINT fkCP FOREIGN KEY (Pid) REFERENCES P (Id), CONSTRAINT fkCQ FOREIGN KEY (Qid) REFERENCES Q (Id))");
+        foreach (int id in (int[])[1, 2]) engine.ExecuteNonQuery($"INSERT INTO P (Id) VALUES ({id})");
+        foreach (int id in (int[])[1, 2]) engine.ExecuteNonQuery($"INSERT INTO Q (Id) VALUES ({id})");
+        engine.ExecuteNonQuery("INSERT INTO C (Id, Pid, Qid, W) VALUES (10, 1, 1, 0)");
+        int user = database.Channel.UserNumber!.Value;
+        long OnIndexOf(string table) => JetLockLayout.SharedByte(JetLockRegion.WriteRead,
+            database.Catalog.FindTable(table)!.Indexes.Single(i => i.IsPrimaryKey).RootPage, user);
+        (long p, long q) = (OnIndexOf("P"), OnIndexOf("Q"));
+        using JetLockFile other = OtherUserOf(copy.Path);
+        bool Holds(long lockByte)
+        {
+            if (!other.TryLock(lockByte, 1)) return true;
+            other.Unlock(lockByte, 1);
+            return false;
+        }
+
+        foreach ((string set, bool parentP, bool parentQ) in ((string, bool, bool)[])[
+            ("Pid = 2", true, false), ("Pid = Pid", true, false), ("Qid = 2", false, true), ("W = 5", false, false),
+            ("Id = 77", false, false), ("Pid = Null", false, false), ("Pid = 2, Qid = 2", true, true)])
+        {
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            Assert.Equal(1, engine.ExecuteNonQuery($"UPDATE C SET {set} WHERE Id = 10"));
+            Assert.True(Holds(p) == parentP, $"SET {set}: P's index page is {(parentP ? "not " : "")}held.");
+            Assert.True(Holds(q) == parentQ, $"SET {set}: Q's index page is {(parentQ ? "not " : "")}held.");
+            engine.ExecuteNonQuery("ROLLBACK");
+            AssertNothingLocked(other, copy.Path);
+        }
+    }
+
+    // The parent's table-read byte is taken for the lookup and let go right after it, and the lookup comes where ACE's
+    // does: for an INSERT at the relationship's index, after the row's page and the indexes ahead and before that index's
+    // own page; for an UPDATE after the row's page and the paths of the indexes its SET names. ACE 16 (measured): INSERT
+    // INTO C — data page, primary key, [P's table-read byte, shared bytes down P's index, the table-read byte let go],
+    // the relationship's index page, the definition page; UPDATE C SET Pid — data page, the relationship's index page, [the
+    // same]; with P's region-4 window held exclusively by another user each fails with 3008, the table's name empty in
+    // it, after one round; with the root of P's index held exclusively, with 3624 after one round.
+    [Fact]
+    public void A_parents_read_byte_is_held_for_the_lookup_alone_which_comes_where_ACEs_does()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE P (Id LONG CONSTRAINT pkP PRIMARY KEY)");
+        engine.ExecuteNonQuery("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG, CONSTRAINT fkCP FOREIGN KEY (Pid) REFERENCES P (Id))");
+        foreach (int id in (int[])[1, 2]) engine.ExecuteNonQuery($"INSERT INTO P (Id) VALUES ({id})");
+        engine.ExecuteNonQuery("INSERT INTO C (Id, Pid) VALUES (10, 1)");
+        TestDatabases.AwaitDeferredWrite(database);   // the file has the last INSERT about 500 ms after it
+        Catalog.TableDefinition parent = database.Catalog.FindTable("P")!, child = database.Catalog.FindTable("C")!;
+        int parentIndex = parent.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        int primaryKey = child.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        int relationship = child.Indexes.First(i => !i.IsPrimaryKey && i.RootPage > 0).RootPage;
+        int dataPage = Assert.Single(HoldingRowsOf(copy.Path, child.DefinitionPage));
+        (long designOffset, long designLength) = JetLockLayout.ExclusiveRange(JetLockRegion.TableRead, parent.DefinitionPage, OtherUser);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        // Waiting for the relationship's index page, the INSERT has looked its parent up already and let the parent's
+        // read byte go: another user takes the parent's design lock meanwhile. It holds the parent's index page.
+        HoldExclusive(other, relationship);
+        bool designFree = false, keyHeld = false;
+        Thread probe = OnOwnThread(() =>
+        {
+            Thread.Sleep(700);
+            designFree = other.TryLock(designOffset, designLength);
+            if (designFree) other.Unlock(designOffset, designLength);
+            keyHeld = !ExclusiveIsFree(other, parentIndex);
+        });
+        var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery("INSERT INTO C (Id, Pid) VALUES (11, 2)"));
+        probe.Join();
+        Assert.Equal(CurrentlyLocked, refused.Message);
+        Assert.True(designFree, "The parent's read byte was still held after the lookup.");
+        Assert.True(keyHeld, "The parent's index page was not held while the INSERT waited for the relationship's index.");
+        ReleaseExclusive(other, relationship);
+        AssertNothingLocked(other, copy.Path);
+
+        // The order, by which lock refuses first with two held: an INSERT's primary key before the parent, the parent
+        // before the relationship's index; an UPDATE's row page, and the relationship's index, before the parent.
+        foreach ((string statement, int[] held, string message) in ((string, int[], string)[])[
+            ("INSERT INTO C (Id, Pid) VALUES (11, 2)", [primaryKey, parentIndex], CurrentlyLocked),
+            ("INSERT INTO C (Id, Pid) VALUES (11, 2)", [parentIndex, relationship], CouldNotRead),
+            ("UPDATE C SET Pid = 2 WHERE Id = 10", [dataPage, parentIndex], CurrentlyLocked),
+            ("UPDATE C SET Pid = 2 WHERE Id = 10", [relationship, parentIndex], CurrentlyLocked),
+            ("UPDATE C SET Pid = 2 WHERE Id = 10", [parentIndex], CouldNotRead)])
+        {
+            foreach (int page in held) HoldExclusive(other, page);
+            var wait = Stopwatch.StartNew();
+            refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(statement));
+            wait.Stop();
+            foreach (int page in held) ReleaseExclusive(other, page);
+            Assert.Equal(message, refused.Message);
+            Assert.InRange(wait.ElapsedMilliseconds, 1900, 4000);   // one round
+            AssertNothingLocked(other, copy.Path);
+        }
+
+        // The parent's design lock held by another user: one round, and 3008 naming no table.
+        Assert.True(other.TryLock(designOffset, designLength));
+        foreach (string statement in (string[])["INSERT INTO C (Id, Pid) VALUES (11, 2)", "UPDATE C SET Pid = 2 WHERE Id = 10"])
+        {
+            var wait = Stopwatch.StartNew();
+            refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(statement));
+            wait.Stop();
+            Assert.Equal("The table '' is already opened exclusively by another user, or it is already open through the user "
+                + "interface and cannot be manipulated programmatically.", refused.Message);
+            Assert.InRange(wait.ElapsedMilliseconds, 1900, 4000);
+        }
+
+        // A committed child's transaction reads no parent again: its COMMIT goes ahead beside the design lock.
+        other.Unlock(designOffset, designLength);
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("INSERT INTO C (Id, Pid) VALUES (12, 2)");
+        Assert.True(other.TryLock(designOffset, designLength));
+        var commit = Stopwatch.StartNew();
+        engine.ExecuteNonQuery("COMMIT");
+        commit.Stop();
+        other.Unlock(designOffset, designLength);
+        Assert.True(commit.ElapsedMilliseconds < 1000, $"The COMMIT took {commit.ElapsedMilliseconds} ms.");
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // A relationship declared NO INDEX is checked under the parent's read byte and no page lock. ACE 16 (measured):
+    // C3 (Pid, FOREIGN KEY NO INDEX (Pid) REFERENCES P (Id)) — its INSERT and its UPDATE of Pid take P's table-read byte
+    // and let it go, and no byte on a page of P's index; with the root of P's index held exclusively by another user the
+    // INSERT goes ahead at once, where one through an indexed relationship fails with 3624.
+    [Fact]
+    public void A_NO_INDEX_relationships_check_takes_no_lock_on_the_parents_index()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE P (Id LONG CONSTRAINT pkP PRIMARY KEY)");
+        engine.ExecuteNonQuery("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG, CONSTRAINT fkCP FOREIGN KEY NO INDEX (Pid) REFERENCES P (Id))");
+        foreach (int id in (int[])[1, 2]) engine.ExecuteNonQuery($"INSERT INTO P (Id) VALUES ({id})");
+        int parentIndex = database.Catalog.FindTable("P")!.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("INSERT INTO C (Id, Pid) VALUES (10, 1)");
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE C SET Pid = 2 WHERE Id = 10"));
+        Assert.True(ExclusiveIsFree(other, parentIndex));
+        engine.ExecuteNonQuery("COMMIT");
+
+        HoldExclusive(other, parentIndex);
+        var wait = Stopwatch.StartNew();
+        engine.ExecuteNonQuery("INSERT INTO C (Id, Pid) VALUES (11, 1)");
+        Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("INSERT INTO C (Id, Pid) VALUES (12, 9)"));
+        wait.Stop();
+        ReleaseExclusive(other, parentIndex);
+        Assert.True(wait.ElapsedMilliseconds < 1000, $"The INSERTs took {wait.ElapsedMilliseconds} ms.");
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the INSERT's pages go about 500 ms after it
+        AssertNothingLocked(other, copy.Path);
+        Assert.Equal(2, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM C").Rows.Single()[0]));
+    }
+
+    // The bytes are on the pages the seek goes down, not on the page the key is found on. ACE 16 (measured): P's primary
+    // key of two leaves, the row whose key is the last of the first leaf deleted and inserted again — its entry is then
+    // the first of the second leaf, the root's separator for the first leaf unchanged; a child row of that key takes its
+    // shared byte on the root and the FIRST leaf, none on the second, and is inserted; with the first leaf held exclusively
+    // by another user it fails with 3624 though the key is on the second.
+    [Fact]
+    public void A_key_found_on_the_leaf_after_the_one_the_seek_reaches_takes_no_byte_there()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE P (Id LONG CONSTRAINT pkP PRIMARY KEY, N TEXT(255))");
+        engine.ExecuteNonQuery("INSERT INTO P (Id, N) VALUES (1, String(200, 'q'))");
+        for (int n = 1; n < 1024; n *= 2) engine.ExecuteNonQuery($"INSERT INTO P (Id, N) SELECT Id + {n}, N FROM P");
+        engine.ExecuteNonQuery("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG, CONSTRAINT fkCP FOREIGN KEY (Pid) REFERENCES P (Id))");
+        Catalog.TableDefinition parent = database.Catalog.FindTable("P")!;
+        int root = parent.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        Assert.Equal(2, IndexLevels(copy.Path, root));
+        int pageSize = PageSize(copy.Path);
+
+        // The first leaf, and the key of its last entry: the row its row pointer names.
+        byte[] file = FileBytes(copy.Path);
+        int[] leaves = [.. Enumerable.Range(1, file.Length / pageSize - 1).Where(p => file[p * pageSize] == 0x04
+            && BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(p * pageSize + 4)) == parent.DefinitionPage)];
+        Assert.True(leaves.Length >= 2);
+        int first = leaves.Single(p => BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(p * pageSize + 0x0C)) == 0
+            && BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(p * pageSize + 0x10)) != 0);
+        int second = BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(first * pageSize + 0x10));
+        int entriesEnd = pageSize - BinaryPrimitives.ReadUInt16LittleEndian(file.AsSpan(first * pageSize + 2));
+        int lastPointer = BinaryPrimitives.ReadInt32BigEndian(file.AsSpan(first * pageSize + entriesEnd - 4));
+        int id = Convert.ToInt32(database.OpenTable("P").GetRow(RowId.FromPacked(lastPointer))![0]);
+
+        engine.ExecuteNonQuery($"DELETE FROM P WHERE Id = {id}");
+        engine.ExecuteNonQuery($"INSERT INTO P (Id, N) VALUES ({id}, String(200, 'q'))");
+        byte[] pointer = new byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(pointer, database.OpenTable("P").RowsWithKey([0], [id], _ => true).Single().Id.Packed);
+        file = FileBytes(copy.Path);
+        Assert.True(file.AsSpan(second * pageSize, pageSize).IndexOf(pointer) >= 0, "The key's entry is not on the second leaf.");
+        Assert.True(file.AsSpan(first * pageSize, pageSize).IndexOf(pointer) < 0, "The key's entry is on the first leaf.");
+
+        int user = database.Channel.UserNumber!.Value;
+        using JetLockFile other = OtherUserOf(copy.Path);
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Equal(1, engine.ExecuteNonQuery($"INSERT INTO C (Id, Pid) VALUES (1, {id})"));
+        Assert.Equal(new[] { root, first }.Order().ToArray(),
+            SharedBytesOnIndexOf(other, copy.Path, parent.DefinitionPage, user).Select(p => p.Page).Order().ToArray());
+        engine.ExecuteNonQuery("ROLLBACK");
+        AssertNothingLocked(other, copy.Path);
+
+        HoldExclusive(other, first);
+        var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery($"INSERT INTO C (Id, Pid) VALUES (1, {id})"));
+        ReleaseExclusive(other, first);
+        Assert.Equal(CouldNotRead, refused.Message);
+        // The row's pages go as the statement fails; the table's definition page and the maps' page, which keep what
+        // the failure keeps, go with its deferred write (measured, ACE 16, P and C of this shape, the parent's index
+        // page held: 3624 after one round, the row's pages let go, then the definition page and page 1 locked, written
+        // 510 ms after and let go).
+        Assert.True(TestDatabases.NoPageIsLocked(copy.Path, CatalogDefinition(database, "C"), 1));
+        TestDatabases.AwaitDeferredWrite(copy.Path);
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // How many levels the index rooted at <root> has, down its last children.
+    private static int IndexLevels(string path, int root)
+    {
+        int pageSize = PageSize(path);
+        byte[] file = FileBytes(path);
+        int levels = 1;
+        for (int page = root; file[page * pageSize] == 0x03; levels++)
+            page = BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(page * pageSize + 0x14));
+        return levels;
+    }
+
+    // The index pages of the table whose definition is on <tdef> on which <user> holds its shared byte and no exclusive
+    // lock, each with whether it is a leaf.
+    private static (int Page, bool Leaf)[] SharedBytesOnIndexOf(JetLockFile other, string path, int tdef, int user)
+    {
+        int pageSize = PageSize(path);
+        byte[] file = FileBytes(path);
+        var held = new List<(int, bool)>();
+        for (int page = 1; page < file.Length / pageSize; page++)
+        {
+            ReadOnlySpan<byte> bytes = file.AsSpan(page * pageSize, pageSize);
+            if (bytes[0] is not (0x03 or 0x04) || BinaryPrimitives.ReadInt32LittleEndian(bytes[4..]) != tdef) continue;
+            long shared = JetLockLayout.SharedByte(JetLockRegion.WriteRead, page, user);
+            if (other.TryLock(shared, 1)) other.Unlock(shared, 1);
+            else if (SharedIsFree(other, page)) held.Add((page, bytes[0] == 0x04));
+        }
+        return [.. held];
+    }
+
+    // The data pages holding rows of the table whose definition is on <tdef>.
+    private static int[] HoldingRowsOf(string path, int tdef)
+    {
+        int pageSize = PageSize(path);
+        byte[] file = FileBytes(path);
+        return [.. Enumerable.Range(1, file.Length / pageSize - 1).Where(p =>
+            file[p * pageSize] == 0x01 && BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(p * pageSize + 4)) == tdef)];
+    }
+
     // A chained memo is read under the reader's shared byte on the chain's first page, held for the statement and let go
     // when it returns — inside an explicit transaction too (locking.md §4, §5).
     [Fact]
@@ -564,16 +1449,23 @@ public class PageLockStatementTests
             foreach (int page in rest) Assert.True(ExclusiveIsFree(other, page));
             return 0;
         });
+        // The byte goes with what waits to be written, about 500 ms after the statement (as inside a transaction, below).
+        Assert.InRange(TestDatabases.AwaitDeferredWrite(copy.Path).TotalMilliseconds, 200, TestDatabases.DeferredWriteBound.TotalMilliseconds);
         AssertNothingLocked(other, copy.Path);
 
-        // A query's rows read after it returned hold it for the read alone.
+        // A query's rows read after it returned hold it the same way.
         Assert.Equal(Chained, (string?)engine.ExecuteQuery("SELECT Notes FROM M WHERE Id = 2").Rows.Single()[0]);
+        TestDatabases.AwaitDeferredWrite(copy.Path);
         AssertNothingLocked(other, copy.Path);
 
-        // Inside a transaction it goes when the statement returns, where the page the statement wrote is held to COMMIT.
+        // Inside a transaction it goes about 500 ms after the statement, not at COMMIT (measured, ACE 16: a SELECT of a
+        // chained memo inside a transaction let its byte go 512 ms after), where the page the statement wrote is held
+        // to COMMIT.
         engine.ExecuteNonQuery("BEGIN TRANSACTION");
         Assert.Equal(1, engine.ExecuteNonQuery("UPDATE M SET Tag = 1 WHERE Notes = @p",
             new Dictionary<string, object?> { ["@p"] = Chained }));
+        Assert.False(ExclusiveIsFree(other, first));
+        Assert.InRange(TestDatabases.AwaitPageFree(copy.Path, first).TotalMilliseconds, 200, TestDatabases.DeferredWriteBound.TotalMilliseconds);
         Assert.True(ExclusiveIsFree(other, first));
         Assert.False(AllFree(other, copy.Path));
         engine.ExecuteNonQuery("COMMIT");
@@ -611,6 +1503,7 @@ public class PageLockStatementTests
             Assert.True(quick.ElapsedMilliseconds < 1000, $"Reading with page {page} held took {quick.ElapsedMilliseconds} ms.");
             ReleaseExclusive(other, page);
         }
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the last SELECT's byte on the chain goes about 500 ms after it
         AssertNothingLocked(other, copy.Path);
     }
 
@@ -635,6 +1528,133 @@ public class PageLockStatementTests
             new Dictionary<string, object?> { ["@p"] = Chained }));
         Assert.InRange(wait.ElapsedMilliseconds, 400, 1900);
         release.Join();
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the UPDATE's pages go about 500 ms after it
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // A result holds the shared byte on the first page of the chained memo of the row its reading is on, through the
+    // connection's later statements, until the reading moves to its next row or is disposed; a query naming no
+    // long-value column takes none; an enumeration of the table itself holds it the same way (measured: an OLE DB
+    // reader holds the byte of the row it has fetched until its Read moves on or it is closed, with an UPDATE and a
+    // SELECT run meanwhile; SELECT Id, V takes none; a DAO read-only recordset holds a field's byte while it stays on
+    // the row).
+    [Fact]
+    public void A_result_holds_the_chained_memo_of_the_row_it_is_on_until_it_moves_on_or_is_disposed()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        (int first, _, _) = CreateMemos(engine, copy.Path);
+        engine.ExecuteNonQuery("INSERT INTO M (Id, Tag) VALUES (3, 3)");
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        using (IEnumerator<object?[]> rows = engine.ExecuteQuery("SELECT Id, Notes FROM M").Rows.GetEnumerator())
+        {
+            Assert.True(rows.MoveNext());   // row 1: a value on one page
+            AssertNothingLocked(other, copy.Path);
+            Assert.True(rows.MoveNext());   // row 2: the chain
+            Assert.Equal(Chained, rows.Current[1]);
+            Assert.False(ExclusiveIsFree(other, first));
+            Assert.True(SharedIsFree(other, first));
+            Assert.Equal(1, engine.ExecuteNonQuery("UPDATE M SET Tag = 5 WHERE Id = 1"));
+            Assert.Equal(3, engine.ExecuteQuery("SELECT Id FROM M").Rows.Count());
+            Assert.False(ExclusiveIsFree(other, first));
+            Assert.True(rows.MoveNext());   // row 3
+            // Moved on, the byte goes with what waits to be written — the UPDATE's page too — about 500 ms on.
+            TestDatabases.AwaitDeferredWrite(copy.Path);
+            AssertNothingLocked(other, copy.Path);
+        }
+
+        using (IEnumerator<object?[]> rows = engine.ExecuteQuery("SELECT Id, Notes FROM M").Rows.GetEnumerator())
+        {
+            Assert.True(rows.MoveNext() && rows.MoveNext());
+            Assert.False(ExclusiveIsFree(other, first));
+        }
+        TestDatabases.AwaitDeferredWrite(copy.Path);
+        AssertNothingLocked(other, copy.Path);
+
+        using (IEnumerator<object?[]> rows = engine.ExecuteQuery("SELECT Id, Tag FROM M").Rows.GetEnumerator())
+        {
+            Assert.True(rows.MoveNext() && rows.MoveNext());
+            AssertNothingLocked(other, copy.Path);
+        }
+
+        Table table = database.OpenTable("M");
+        using (IEnumerator<object?[]> rows = table.Rows().GetEnumerator())
+        {
+            Assert.True(rows.MoveNext() && rows.MoveNext());
+            Assert.False(ExclusiveIsFree(other, first));
+            Assert.True(rows.MoveNext());
+            TestDatabases.AwaitDeferredWrite(copy.Path);
+            AssertNothingLocked(other, copy.Path);
+        }
+        Assert.Equal(3, table.Rows().Count());
+        TestDatabases.AwaitDeferredWrite(copy.Path);
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // An UPDATE reads no long value its SET does not name, and a DELETE none it cannot lock (measured, with another
+    // handle holding the first page of the row's chained memo exclusively: UPDATE … SET V = 9 of the row 1.3 ms; SET
+    // Notes = 'x' 3624 after 2.19 s, 21 attempts of the shared byte; DELETE of the row 2.2 s, the row deleted and the
+    // chain left).
+    [Fact]
+    public void An_UPDATE_reads_no_chained_memo_it_does_not_set_and_a_DELETE_goes_ahead_without_one_it_cannot_read()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        (int first, _, _) = CreateMemos(engine, copy.Path);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        HoldExclusive(other, first);
+        var wait = Stopwatch.StartNew();
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE M SET Tag = 2 WHERE Id = 2"));
+        Assert.True(wait.ElapsedMilliseconds < 1000, $"The UPDATE took {wait.ElapsedMilliseconds} ms.");
+
+        wait.Restart();
+        Assert.Equal(CouldNotRead, Assert.Throws<InvalidOperationException>(
+            () => engine.ExecuteNonQuery("UPDATE M SET Notes = 'x' WHERE Id = 2")).Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 6000);
+
+        wait.Restart();
+        Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM M WHERE Id = 2"));
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 6000);
+        ReleaseExclusive(other, first);
+        Assert.Equal([1], engine.ExecuteQuery("SELECT Id FROM M").Rows.Select(r => Convert.ToInt32(r[0])));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // A writer of a chained memo takes its shared byte on the chain's first page and then the exclusive lock on top of
+    // it (measured: DELETE and every UPDATE naming the column lock the user's byte, then the upgrade): refused the
+    // upgrade by another user's shared byte, it holds its own byte while it waits.
+    [Fact]
+    public void A_DELETE_of_a_chained_memo_holds_its_shared_byte_while_it_waits_for_the_upgrade()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        (int first, _, _) = CreateMemos(engine, copy.Path);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        long reading = JetLockLayout.SharedByte(JetLockRegion.WriteRead, first, OtherUser);
+        long libReds = JetLockLayout.SharedByte(JetLockRegion.WriteRead, first, database.Channel.UserNumber!.Value);
+        Assert.True(other.TryLock(reading, 1));
+        bool? heldMeanwhile = null;
+        Thread probe = OnOwnThread(() =>
+        {
+            Thread.Sleep(800);
+            bool free = other.TryLock(libReds, 1);
+            if (free) other.Unlock(libReds, 1);
+            heldMeanwhile = !free;
+        });
+        Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM M WHERE Id = 2"));
+        probe.Join();
+        other.Unlock(reading, 1);
+        Assert.True(heldMeanwhile);
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the DELETE's pages go about 500 ms after it
         AssertNothingLocked(other, copy.Path);
     }
 
@@ -664,10 +1684,13 @@ public class PageLockStatementTests
         other.Unlock(reading, 1);
         Assert.Equal(Chained, (string?)engine.ExecuteQuery("SELECT Notes FROM M WHERE Id = 2").Rows.Single()[0]);
 
-        // Let go, it goes ahead; the lock goes when the statement returns, inside a transaction too.
+        // Let go, it goes ahead; the lock goes about 500 ms after the statement, inside a transaction too, not at its
+        // COMMIT (measured, ACE 16: the upgrade and the byte let go 514 ms after the UPDATE, nothing written).
         engine.ExecuteNonQuery("BEGIN TRANSACTION");
         Assert.Equal(1, engine.ExecuteNonQuery("UPDATE M SET Notes = @p WHERE Id = 2",
             new Dictionary<string, object?> { ["@p"] = OnePage + "x" }));
+        Assert.False(ExclusiveIsFree(other, first));
+        Assert.InRange(TestDatabases.AwaitPageFree(copy.Path, first).TotalMilliseconds, 200, TestDatabases.DeferredWriteBound.TotalMilliseconds);
         Assert.True(ExclusiveIsFree(other, first));
         engine.ExecuteNonQuery("COMMIT");
         AssertNothingLocked(other, copy.Path);
@@ -771,6 +1794,115 @@ public class PageLockStatementTests
         TestDatabases.AssertPageOwnership(reopened);
     }
 
+    // An UPDATE of a row that was moved out of its page writes the page holding its pointer with the page it was moved
+    // to, though the pointer stays as it is. ACE 16 (measured, the file calls traced: a row of RL grown out of its page,
+    // then UPDATE RL SET A = 5 and SET F = String(100, 'q') of it): the pointer's page locked, then the page the row is
+    // on, and both written.
+    [Fact]
+    public void An_UPDATE_of_a_relocated_row_writes_the_page_holding_its_pointer_too()
+    {
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int[] pages = CreateRoomOnThreePages(engine, database);
+        int id = database.ReadConsistent(() => Convert.ToInt32(   // a row on a full page
+            database.OpenTable("BT").Rows().WithIds().First(r => r.Id.Page == pages[3]).Values[0]));
+        Assert.Equal(1, engine.ExecuteNonQuery($"UPDATE BT SET Wide = String(250, 'y') WHERE Id = {id}"));
+        (int pointer, int moved) = database.ReadConsistent(() =>
+        {
+            Storage.Table table = database.OpenTable("BT");
+            var at = table.Rows().WithIds().Single(r => Convert.ToInt32(r.Values[0]) == id).Id;
+            Assert.True(Pages.DataPage.TryReadRow(database.Channel.ReadPageShared(at.Page), database.Channel.Format, at.Row,
+                out Pages.DataPage.RowSlot slot, out ReadOnlySpan<byte> bytes) && slot.HasOverflow);
+            return (at.Page, Pages.DataPage.ResolveRelocation(database.Channel, table.Definition.DefinitionPage, slot, bytes).Buffer.PageNumber);
+        });
+        Assert.NotEqual(pointer, moved);
+
+        byte pointerMarked = MarkLastByte(copy.Path, pointer), movedMarked = MarkLastByte(copy.Path, moved);
+        Assert.Equal(1, engine.ExecuteNonQuery($"UPDATE BT SET Kv = 5 WHERE Id = {id}"));
+        TestDatabases.AwaitDeferredWrite(database);   // both are in the file about 500 ms after the UPDATE
+        Assert.NotEqual(movedMarked, LastByte(copy.Path, moved));
+        Assert.NotEqual(pointerMarked, LastByte(copy.Path, pointer));
+    }
+
+    // A write goes down an index of more than two levels with its exclusive lock on the root and on the leaf, and its
+    // shared byte on each node between them. ACE 16 (measured, the file calls traced, a four-level index on a
+    // TEXT(255) column): INSERT — the root exclusively, two nodes with the shared byte, the leaf exclusively — and
+    // DELETE and an UPDATE moving the key the same; the bytes go with the statement's pages. With another user's
+    // exclusive lock on a node the INSERT and the DELETE are each refused after one round with 3624, "Could not read the
+    // record; currently locked by another user."; beside another user's shared byte there they go ahead.
+    [Fact]
+    public void A_write_goes_down_a_deep_index_with_its_shared_byte_on_the_nodes_between_the_root_and_the_leaf()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE PT (K TEXT(255) CONSTRAINT pkPT PRIMARY KEY, I LONG)");
+        engine.ExecuteNonQuery("INSERT INTO PT (K, I) VALUES (Format(1, '0000') & String(240, 'k'), 1)");
+        for (int n = 1; n < 512; n *= 2)
+            engine.ExecuteNonQuery($"INSERT INTO PT (K, I) SELECT Format(I + {n}, '0000') & String(240, 'k'), I + {n} FROM PT");
+        Catalog.TableDefinition table = database.Catalog.FindTable("PT")!;
+        int root = table.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        int levels = IndexLevels(copy.Path, root);
+        Assert.True(levels >= 3, $"The index has {levels} levels.");
+        int user = database.Channel.UserNumber!.Value;
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        // The index's nodes other than the root that LibRed holds in any way: the shared byte, or — a node a split
+        // changed — the exclusive lock on top of it, as ACE upgrades it (measured).
+        int HeldNodes()
+        {
+            int pageSize = PageSize(copy.Path);
+            byte[] file = FileBytes(copy.Path);
+            return Enumerable.Range(1, file.Length / pageSize - 1).Count(p => p != root && file[p * pageSize] == 0x03
+                && BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(p * pageSize + 4)) == table.DefinitionPage
+                && !ExclusiveIsFree(other, p));
+        }
+
+        // A DELETE changes no node: each node on its way holds the shared byte alone.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM PT WHERE I = 300"));
+        (int Page, bool Leaf)[] shared = SharedBytesOnIndexOf(other, copy.Path, table.DefinitionPage, user);
+        Assert.False(ExclusiveIsFree(other, root));
+        Assert.False(SharedIsFree(other, root));   // the root exclusively
+        Assert.DoesNotContain(shared, p => p.Leaf || p.Page == root);
+        Assert.Equal(levels - 2, shared.Length);
+        int node = shared[0].Page;
+        engine.ExecuteNonQuery("COMMIT");
+        AssertNothingLocked(other, copy.Path);
+
+        foreach (string statement in (string[])
+            ["INSERT INTO PT (K, I) VALUES (Format(7, '0000') & String(240, 'j'), 9007)",
+             "UPDATE PT SET K = Format(9, '0000') & String(240, 'j') WHERE I = 9007"])
+        {
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            Assert.Equal(1, engine.ExecuteNonQuery(statement));
+            Assert.False(SharedIsFree(other, root));
+            Assert.True(HeldNodes() >= levels - 2, $"{statement}: {HeldNodes()} nodes held.");
+            Assert.DoesNotContain(SharedBytesOnIndexOf(other, copy.Path, table.DefinitionPage, user), p => p.Leaf || p.Page == root);
+            engine.ExecuteNonQuery("COMMIT");
+            AssertNothingLocked(other, copy.Path);
+        }
+
+        // Another user's shared byte on a node stops nothing; its exclusive lock there refuses with ACE's 3624.
+        int beside = Convert.ToInt32(engine.ExecuteQuery("SELECT TOP 1 I FROM PT WHERE I < 300 ORDER BY I DESC").Rows.Single()[0]);
+        long byteOfOther = JetLockLayout.SharedByte(JetLockRegion.WriteRead, node, OtherUser);
+        Assert.True(other.TryLock(byteOfOther, 1));
+        Assert.Equal(1, engine.ExecuteNonQuery($"DELETE FROM PT WHERE I = {beside}"));
+        other.Unlock(byteOfOther, 1);
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the DELETE holds the node about 500 ms on
+        HoldExclusive(other, node);
+        var wait = Stopwatch.StartNew();
+        var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery($"DELETE FROM PT WHERE I = {beside - 1}"));
+        wait.Stop();
+        ReleaseExclusive(other, node);
+        Assert.Equal(CouldNotRead, refused.Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 1500, 10_000);
+        AssertNothingLocked(other, copy.Path);
+        Assert.Equal(1, engine.ExecuteNonQuery($"DELETE FROM PT WHERE I = {beside - 1}"));
+    }
+
     // The table ACE's INSERT and UPDATE beside a held data page were measured on: BT, 204 rows of 50 characters filling six
     // data pages, five rows then deleted from each of the first three, so those three and the tail are in its free map;
     // returns the six data pages in page order.
@@ -815,6 +1947,7 @@ public class PageLockStatementTests
         wait.Stop();
         Assert.InRange(wait.ElapsedMilliseconds, 1900, 10_000);
         other.Unlock(reading, 1);
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the DELETE's pages go about 500 ms after it
         AssertNothingLocked(other, copy.Path);
         Assert.Empty(engine.ExecuteQuery("SELECT Id FROM M WHERE Id = 2").Rows.ToList());
 
@@ -858,6 +1991,7 @@ public class PageLockStatementTests
         Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM T WHERE Id = 3"));
         Assert.Equal(marked, LastByte(copy.Path, objects));
         int user = database.Channel.UserNumber!.Value;
+        TestDatabases.AwaitDeferredWrite(database);   // the DELETE's batch, about 500 ms after it
         int slot = Slot(copy.Path, user);
         database.Dispose();
         Assert.Equal(marked, LastByte(copy.Path, objects));
@@ -914,6 +2048,7 @@ public class PageLockStatementTests
         Assert.Equal(2, engine.ExecuteNonQuery("DELETE FROM T"));
         Assert.Equal(marked, LastByte(copy.Path, objects));
         using JetLockFile other = OtherUserOf(copy.Path);
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the DELETE's pages go about 500 ms after it
         AssertNothingLocked(other, copy.Path);
     }
 
@@ -1095,6 +2230,7 @@ public class PageLockStatementTests
         ReleaseExclusive(other, child);
         statement.Join();
         Assert.Equal(1, affected);
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the statement's pages go about 500 ms after it
         AssertNothingLocked(other, copy.Path);
     }
 
@@ -1223,7 +2359,7 @@ public class PageLockStatementTests
         engine.ExecuteNonQuery("COMMIT");
         wait.Stop();
         Assert.InRange(wait.ElapsedMilliseconds, 0, 1000);
-        Assert.Equal(marked, LastByte(copy.Path, objects));
+        Assert.Equal(marked, LastByte(copy.Path, objects, heldByTheTest: true));
         ReleaseExclusive(other, objects);
         Assert.Equal(4, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM T").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture));
     }
@@ -1250,12 +2386,367 @@ public class PageLockStatementTests
         Assert.Equal(slot + 1, Slot(copy.Path, user));
     }
 
+    // That close with MSysObjects' definition page held by another user (ACE 16, measured, the file calls traced, after
+    // CREATE TABLE in the session): the page is tried once and, refused, left out — the close goes on at once and
+    // writes MSysACEs' definition page without it, its slot moved.
+    [Fact]
+    public void A_switched_on_sessions_close_refused_the_catalog_definition_page_writes_the_other()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE S (Id INTEGER)");
+        int objects = CatalogDefinition(database, "MSysObjects"), aces = CatalogDefinition(database, "MSysACEs");
+        int user = database.Channel.UserNumber!.Value;
+        int slot = Slot(copy.Path, user);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        byte objectsMarked = MarkLastByte(copy.Path, objects), acesMarked = MarkLastByte(copy.Path, aces);
+
+        HoldExclusive(other, objects);
+        var wait = Stopwatch.StartNew();
+        database.Dispose();
+        wait.Stop();
+
+        Assert.InRange(wait.ElapsedMilliseconds, 0, 1000);
+        Assert.Equal(objectsMarked, LastByte(copy.Path, objects, heldByTheTest: true));
+        Assert.NotEqual(acesMarked, LastByte(copy.Path, aces));
+        Assert.Equal(slot + 1, Slot(copy.Path, user));
+    }
+
+    // That close with a run of pages to give back and page 1 held by another user (ACE 16, measured, the file calls
+    // traced: a CREATE TABLE that reserved a run, then the close): pages 3 and 2 locked, page 1 tried 21 times — one
+    // round, with no probe — and the close then writes the two definition pages without it, its slot moved. A session
+    // with no run left does not lock page 1 at close (measured: CREATE TABLE onto pages free inside the file).
+    [Fact]
+    public void A_switched_on_sessions_close_refused_page_1_after_one_round_writes_the_catalog_definition_pages()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE S (Id INTEGER, A MEMO)");
+        // A long value of more pages than the file has free inside it: the INSERT reserves a run past its end.
+        engine.ExecuteNonQuery("INSERT INTO S (Id, A) VALUES (1, @a)", new Dictionary<string, object?> { ["@a"] = new string('m', 160_000) });
+        TestDatabases.AwaitDeferredWrite(database);
+        int objects = CatalogDefinition(database, "MSysObjects"), aces = CatalogDefinition(database, "MSysACEs");
+        int user = database.Channel.UserNumber!.Value;
+        int slot = Slot(copy.Path, user);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        byte objectsMarked = MarkLastByte(copy.Path, objects), acesMarked = MarkLastByte(copy.Path, aces);
+
+        HoldExclusive(other, 1);
+        var wait = Stopwatch.StartNew();
+        database.Dispose();
+        wait.Stop();
+
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 4000);
+        Assert.NotEqual(objectsMarked, LastByte(copy.Path, objects));
+        Assert.NotEqual(acesMarked, LastByte(copy.Path, aces));
+        Assert.Equal(slot + 1, Slot(copy.Path, user));
+    }
+
+    // A rename writes the table's definition page though no byte of it changes (ACE 16, measured, the file calls traced:
+    // DAO's TableDef.Name locks the table's region-4 window, the catalog row's page, MSysObjects' index page and then the
+    // table's definition page, and writes the three pages — the definition page byte for byte as it was; inside a
+    // workspace transaction the definition page is locked and written at CommitTrans).
+    [Fact]
+    public void A_rename_writes_the_tables_definition_page_as_it_is_and_in_a_transaction_at_COMMIT()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        CreateTwoRows(engine, database);
+        int tdef = CatalogDefinition(database, "T");
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        byte marked = MarkLastByte(copy.Path, tdef);
+        engine.ExecuteNonQuery("ALTER TABLE T RENAME TO U");
+        Assert.NotEqual(marked, LastByte(copy.Path, tdef));
+
+        marked = MarkLastByte(copy.Path, tdef);
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("ALTER TABLE U RENAME TO V");
+        Assert.True(ExclusiveIsFree(other, tdef), "The definition page is locked before COMMIT.");
+        engine.ExecuteNonQuery("COMMIT");
+        Assert.NotEqual(marked, LastByte(copy.Path, tdef));
+        Assert.Equal(2, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM V").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // The COMMIT of a design change beside another user's hold of a definition page (ACE 16, measured, the file calls
+    // traced). The table's own — BEGIN, CREATE INDEX ixV3 ON D (V), the page held, COMMIT: tried 21 times, and the
+    // COMMIT fails with 3218, the transaction left open; let go, a second COMMIT goes through. A catalog table's —
+    // BEGIN, CREATE TABLE D2 (Id LONG), MSysACEs' definition page held, COMMIT: tried once, and the COMMIT goes on at
+    // once.
+    [Fact]
+    public void A_COMMIT_of_a_design_change_waits_for_the_tables_definition_page_and_not_for_a_catalog_tables()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE D (Id LONG PRIMARY KEY, V LONG, W LONG)");
+        engine.ExecuteNonQuery("INSERT INTO D (Id, V, W) VALUES (1, 1, 1)");
+        TestDatabases.AwaitDeferredWrite(database);
+        int tdef = database.Catalog.FindTable("D")!.DefinitionPage, aces = CatalogDefinition(database, "MSysACEs");
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("CREATE INDEX ixV3 ON D (V)");
+        HoldExclusive(other, tdef);
+        var wait = Stopwatch.StartNew();
+        Assert.Equal(CurrentlyLocked, Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery("COMMIT")).Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 4000);
+        ReleaseExclusive(other, tdef);
+        engine.ExecuteNonQuery("COMMIT");
+        Assert.Contains(database.Catalog.FindTable("D")!.Indexes, i => i.Name == "ixV3");
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("CREATE TABLE D2 (Id LONG)");
+        HoldExclusive(other, aces);
+        wait.Restart();
+        engine.ExecuteNonQuery("COMMIT");
+        Assert.InRange(wait.ElapsedMilliseconds, 0, 1000);
+        ReleaseExclusive(other, aces);
+        Assert.Empty(engine.ExecuteQuery("SELECT Id FROM D2").Rows.ToList());
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // In a session that has written a system table, the COMMIT of a transaction rewrites MSysObjects' definition page
+    // once any statement in it opened a table — one that changed a row in place, read only, touched no row or was
+    // refused — and not when none ran. ACE 16 (measured, the file calls traced, after CREATE TABLE in the session):
+    // BEGIN, then each of UPDATE … SET N = 'x' WHERE Id = 1, an INSERT refused at the primary key, DELETE … WHERE Id =
+    // 999, a SELECT alone, then COMMIT: page 2 locked, read and written at the COMMIT, a batch of its own when nothing
+    // else is written; BEGIN, COMMIT: nothing; the same UPDATE on its own: its data page and no page 2; a ROLLBACK: nothing.
+    [Theory]
+    [InlineData("UPDATE T SET A = 'x' WHERE Id = 1", true)]
+    [InlineData("INSERT INTO T (Id, A) VALUES (1, 'dup')", true)]
+    [InlineData("DELETE FROM T WHERE Id = 999", true)]
+    [InlineData("SELECT A FROM T", true)]
+    [InlineData(null, false)]
+    public void A_transactions_COMMIT_rewrites_the_catalog_definition_page_once_a_statement_in_it_opened_a_table(string? statement, bool rewritten)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        CreateTwoRows(engine, database);
+        int objects = CatalogDefinition(database, "MSysObjects");
+        using JetLockFile other = OtherUserOf(copy.Path);
+        void Run(string sql)
+        {
+            if (sql.StartsWith("SELECT", StringComparison.Ordinal)) _ = engine.ExecuteQuery(sql).Rows.ToList();
+            else if (sql.Contains("'dup'", StringComparison.Ordinal)) Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery(sql));
+            else engine.ExecuteNonQuery(sql);
+        }
+
+        // On its own, a statement that adds or removes no row rewrites nothing of it.
+        byte marked = MarkLastByte(copy.Path, objects);
+        if (statement is not null) Run(statement);
+        Assert.Equal(marked, LastByte(copy.Path, objects));
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        if (statement is not null) Run(statement);
+        Assert.True(ExclusiveIsFree(other, objects));
+        Assert.Equal(marked, LastByte(copy.Path, objects));
+        engine.ExecuteNonQuery("COMMIT");
+        Assert.Equal(rewritten, marked != LastByte(copy.Path, objects));
+        AssertNothingLocked(other, copy.Path);
+
+        marked = MarkLastByte(copy.Path, objects);
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        if (statement is not null) Run(statement);
+        engine.ExecuteNonQuery("ROLLBACK");
+        Assert.Equal(marked, LastByte(copy.Path, objects));
+    }
+
+    // On its own, a statement rewrites MSysObjects' definition page by what it writes: an UPDATE through a join that
+    // writes a row does, and one matching no row does not. ACE 16 (measured, the file calls traced, after CREATE TABLE in
+    // the session): UPDATE T INNER JOIN H ON T.Id = H.Id SET T.N = 'j' locks the data page and page 2, and writes both;
+    // the same with WHERE T.Id = 99 locks and writes nothing.
+    [Fact]
+    public void An_UPDATE_through_a_join_rewrites_the_catalog_definition_page_only_when_it_writes_a_row()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        CreateTwoRows(engine, database);
+        engine.ExecuteNonQuery("CREATE TABLE H (Id INTEGER PRIMARY KEY, X INTEGER)");
+        engine.ExecuteNonQuery("INSERT INTO H (Id, X) VALUES (1, 7)");
+        int objects = CatalogDefinition(database, "MSysObjects");
+
+        byte marked = MarkLastByte(copy.Path, objects);
+        Assert.Equal(0, engine.ExecuteNonQuery("UPDATE T INNER JOIN H ON T.Id = H.Id SET T.A = 'j' WHERE T.Id = 99"));
+        Assert.Equal(marked, LastByte(copy.Path, objects));
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T INNER JOIN H ON T.Id = H.Id SET T.A = 'j'"));
+        Assert.NotEqual(marked, LastByte(copy.Path, objects));
+    }
+
+    // Inside a transaction a statement's rows are counted at COMMIT: the statement locks no definition page for its
+    // counts, and the COMMIT locks each, tried once. ACE 16 (measured, the file calls traced): BEGIN, DELETE FROM T WHERE
+    // Id = 7 locks the data and index pages; COMMIT locks T's definition page and writes it — an INSERT into a table
+    // with no AutoNumber, a DELETE with no WHERE and an UPDATE moving a key of a counting index the same. So a
+    // definition page another user holds while the statement runs and has let go by the COMMIT is counted on, and one
+    // held at the COMMIT is left as the file has it.
+    [Theory]
+    [InlineData("DELETE FROM N WHERE Id = 2", -1)]
+    [InlineData("INSERT INTO N (Id, G) VALUES (9, 9)", 1)]
+    public void Inside_a_transaction_a_statements_rows_are_counted_at_COMMIT(string statement, int rows)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase setup = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var create = new QueryEngine(setup);
+            create.ExecuteNonQuery("CREATE TABLE N (Id LONG CONSTRAINT pkN PRIMARY KEY, G LONG)");
+            for (int i = 1; i <= 3; i++) create.ExecuteNonQuery($"INSERT INTO N (Id, G) VALUES ({i}, {i})");
+        }
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int definition = CatalogDefinition(database, "N");
+        using JetLockFile other = OtherUserOf(copy.Path);
+        int RowCount() => Catalog.TableDefinition.ReadRowCount(
+            TestDatabases.ReadPage(copy.Path, definition), TestDatabases.FormatOf(copy.Path));
+        Assert.Equal(3, RowCount());
+
+        // Held through the statement, free at the COMMIT: counted.
+        HoldExclusive(other, definition);
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Equal(1, engine.ExecuteNonQuery(statement));
+        ReleaseExclusive(other, definition);
+        Assert.True(ExclusiveIsFree(other, definition));
+        engine.ExecuteNonQuery("COMMIT");
+        Assert.Equal(3 + rows, RowCount());
+        AssertNothingLocked(other, copy.Path);
+
+        // Free through the statement, held at the COMMIT: left as the file has it, and the COMMIT does not wait.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Equal(1, engine.ExecuteNonQuery(rows < 0 ? "DELETE FROM N WHERE Id = 3" : "INSERT INTO N (Id, G) VALUES (10, 10)"));
+        HoldExclusive(other, definition);
+        var wait = Stopwatch.StartNew();
+        engine.ExecuteNonQuery("COMMIT");
+        wait.Stop();
+        Assert.InRange(wait.ElapsedMilliseconds, 0, 1000);
+        ReleaseExclusive(other, definition);
+        Assert.Equal(3 + rows, RowCount());
+        Assert.Equal(3 + 2 * rows, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM N").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    // A DELETE locks a row's data page before the pages of its indexes, and a cascade the parent row's pages before a
+    // child's. ACE 16 (measured, the file calls traced): DELETE FROM PW WHERE Id IN (1, 20), each parent with two
+    // children on other pages — the parent row's data page, its table's usage-map page and its primary key, then each
+    // child's data page and indexes, then the next parent row and its children; the child's definition page,
+    // MSysObjects' and the parent's last. Waiting on a page held by another user, the statement holds what comes before.
+    [Fact]
+    public void A_DELETE_locks_the_rows_page_before_its_index_pages_and_a_parents_pages_before_its_childrens()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase setup = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var create = new QueryEngine(setup);
+            create.ExecuteNonQuery("CREATE TABLE P (Id LONG CONSTRAINT pkP PRIMARY KEY, N LONG)");
+            create.ExecuteNonQuery("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG, "
+                + "CONSTRAINT fkC FOREIGN KEY (Pid) REFERENCES P (Id) ON DELETE CASCADE)");
+            for (int i = 1; i <= 3; i++) create.ExecuteNonQuery($"INSERT INTO P (Id, N) VALUES ({i}, {i})");
+            for (int i = 1; i <= 3; i++) create.ExecuteNonQuery($"INSERT INTO C (Id, Pid) VALUES ({10 + i}, {i})");
+        }
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        Catalog.TableDefinition parent = database.Catalog.FindTable("P")!, child = database.Catalog.FindTable("C")!;
+        int parentData = PageOfRow(database, "P", 1), childData = PageOfRow(database, "C", 11);
+        int parentKey = parent.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        int childKey = child.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        // Refused the parent's index page, it holds the parent row's data page and nothing of the child.
+        HoldExclusive(other, parentKey);
+        Thread statement = OnOwnThread(() => Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("DELETE FROM P WHERE Id = 1")));
+        Thread.Sleep(600);
+        Assert.True(statement.IsAlive);
+        Assert.False(ExclusiveIsFree(other, parentData));
+        Assert.True(ExclusiveIsFree(other, childData));
+        Assert.True(ExclusiveIsFree(other, childKey));
+        statement.Join();
+        ReleaseExclusive(other, parentKey);
+
+        // Refused the child row's data page, it holds the parent row's data page and index page, and not the child's index.
+        HoldExclusive(other, childData);
+        statement = OnOwnThread(() => Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("DELETE FROM P WHERE Id = 1")));
+        Thread.Sleep(600);
+        Assert.True(statement.IsAlive);
+        Assert.False(ExclusiveIsFree(other, parentData));
+        Assert.False(ExclusiveIsFree(other, parentKey));
+        Assert.True(ExclusiveIsFree(other, childKey));
+        statement.Join();
+        ReleaseExclusive(other, childData);
+
+        Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM P WHERE Id = 1"));
+        Assert.Equal(2, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM C").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // A statement that fails keeps the counting of the rows it had finished with, and of a row it was deleting when a
+    // relationship refused it the index entries it had removed. ACE 16 (measured, this schema and these statements):
+    // FP's five rows all there after DELETE FROM FP is refused (3200) at its fourth row, its row count 5 -> 2, the index
+    // made over the rows (5, 5) -> (1, 1), the primary key's (0, 5) left; a second refused DELETE takes the row count
+    // to 0, not below, and the index to (0, 0). T(103 there): INSERT … SELECT refused at its third row leaves the row
+    // count two higher and each index's unique count higher by the new keys of the two rows before it.
+    [Fact]
+    public void A_failed_statement_keeps_the_counts_of_the_rows_before_the_one_it_was_refused_at()
+    {
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE S (Id LONG CONSTRAINT pkS PRIMARY KEY, V LONG)");
+        for (int i = 1; i <= 5; i++) engine.ExecuteNonQuery($"INSERT INTO S VALUES ({100 + i}, {i})");
+        engine.ExecuteNonQuery("CREATE TABLE FP (Id LONG CONSTRAINT pkFP PRIMARY KEY, N LONG)");
+        engine.ExecuteNonQuery("CREATE TABLE FC (Id LONG CONSTRAINT pkFC PRIMARY KEY, Pid LONG, CONSTRAINT fkFC FOREIGN KEY (Pid) REFERENCES FP (Id))");
+        engine.ExecuteNonQuery("INSERT INTO FP (Id, N) SELECT Id, Id FROM S");
+        engine.ExecuteNonQuery("CREATE INDEX ixFPN ON FP (N)");
+        engine.ExecuteNonQuery("INSERT INTO FC VALUES (1, 104)");
+        engine.ExecuteNonQuery("CREATE TABLE T (Id LONG CONSTRAINT pkT PRIMARY KEY, A LONG, N TEXT(50))");
+        engine.ExecuteNonQuery("CREATE INDEX ixA ON T (A)");
+        engine.ExecuteNonQuery("INSERT INTO T VALUES (103, 1, 'pre')");
+
+        // A table's row count, then each real index's total and unique counts, in index order.
+        string Counts(string table) => database.ReadConsistent(() =>
+        {
+            Catalog.TableDefinition definition = database.Catalog.FindTable(table)!;
+            byte[] page = database.Channel.ReadPage(definition.DefinitionPage).Span.ToArray();
+            return Catalog.TableDefinition.ReadRowCount(page, database.Channel.Format) + ":" + string.Concat(
+                definition.RealIndexes.Select(i => " " + Catalog.TableDefinition.ReadIndexCounts(page, database.Channel.Format, i.RealIndexOrdinal)));
+        });
+        Assert.Equal("5: (0, 5) (5, 5)", Counts("FP"));
+
+        Assert.Contains("includes related records", Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery("DELETE FROM FP")).Message, StringComparison.Ordinal);
+        Assert.Equal(5, engine.ExecuteQuery("SELECT Id FROM FP").Rows.Count());
+        Assert.Equal("2: (0, 5) (1, 1)", Counts("FP"));
+
+        // Inside a transaction too, at its COMMIT; and never below 0.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery("DELETE FROM FP"));
+        engine.ExecuteNonQuery("COMMIT");
+        Assert.Equal(5, engine.ExecuteQuery("SELECT Id FROM FP").Rows.Count());
+        Assert.Equal("0: (0, 5) (0, 0)", Counts("FP"));
+
+        Assert.Equal("1: (0, 1) (0, 1)", Counts("T"));
+        Assert.ThrowsAny<InvalidOperationException>(() => engine.ExecuteNonQuery("INSERT INTO T (Id, A, N) SELECT Id, V, 'x' FROM S"));
+        Assert.Equal(1, engine.ExecuteQuery("SELECT Id FROM T").Rows.Count());
+        // Rows 101 (A = 1, a key the index holds) and 102 (A = 2, a new one) stood; 103 was refused at the primary key.
+        Assert.Equal("3: (0, 3) (0, 2)", Counts("T"));
+    }
+
     private static int CatalogDefinition(JetDatabase database, string table) => database.Catalog.FindTable(table)!.DefinitionPage;
 
     // Changes the last byte of a page in the file behind the page cache, as another user's write that moved no slot
     // would, and returns it: a write of the page from LibRed's image puts it back.
     private static byte MarkLastByte(string path, int page)
     {
+        TestDatabases.AwaitPageFree(path, page);
         int at = (page + 1) * PageSize(path) - 1;
         byte marked;
         using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
@@ -1266,8 +2757,13 @@ public class PageLockStatementTests
         return marked;
     }
 
-    private static byte LastByte(string path, int page)
+    // Another user looks at a page of the file, or changes it (MarkLastByte), once nobody holds its lock: a statement
+    // on its own holds the pages it wrote until its deferred write has gone out, about 500 ms after it (measured,
+    // locking.md §5) — the wait asserts that bound — and a page it holds no lock on is one it does not write. A page the
+    // test itself holds as the other user is held by nobody else, and is looked at as it is.
+    private static byte LastByte(string path, int page, bool heldByTheTest = false)
     {
+        if (!heldByTheTest) TestDatabases.AwaitPageFree(path, page);
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         stream.Seek((page + 1) * (long)PageSize(path) - 1, SeekOrigin.Begin);
         return (byte)stream.ReadByte();
@@ -1284,6 +2780,7 @@ public class PageLockStatementTests
         engine.ExecuteNonQuery("CREATE TABLE M (Id INTEGER PRIMARY KEY, Tag INTEGER, Notes MEMO)");
         engine.ExecuteNonQuery("INSERT INTO M (Id, Notes) VALUES (1, @p)", new Dictionary<string, object?> { ["@p"] = OnePage });
         engine.ExecuteNonQuery("INSERT INTO M (Id, Notes) VALUES (2, @p)", new Dictionary<string, object?> { ["@p"] = Chained });
+        TestDatabases.AwaitDeferredWrite(engine.Database);   // the file has the last INSERT about 500 ms after it
 
         int pageSize = PageSize(path);
         byte[] file;
@@ -1310,6 +2807,144 @@ public class PageLockStatementTests
             database.OpenTable("T").Rows().WithIds().Select(r => r.Id.Page).Distinct().Single());
     }
 
+    // A design change locks its table's definition page after the catalog row's page and the row, index and map pages
+    // it writes, and inside a transaction not at all: the COMMIT locks it. ACE 16 (measured, the file calls traced, each
+    // of these statements): on its own the region-4 window, the catalog row's page, [the pages of the rows an ALTER
+    // COLUMN lays again, the table's usage-map page], the definition page, MSysObjects' definition page; in a
+    // transaction the statement stops before the definition page, and the COMMIT takes it and MSysObjects'.
+    [Theory]
+    [InlineData("CREATE INDEX ixN ON D (N)", false)]
+    [InlineData("DROP INDEX ixA ON D", false)]
+    [InlineData("ALTER TABLE D ADD COLUMN X LONG", false)]
+    [InlineData("ALTER TABLE D ADD COLUMN X LONG DEFAULT 5", false)]
+    [InlineData("ALTER TABLE D ALTER COLUMN N TEXT(80)", true)]
+    [InlineData("ALTER TABLE D ALTER COLUMN A DOUBLE", true)]
+    [InlineData("ALTER TABLE D DROP COLUMN B", false)]
+    [InlineData("ALTER TABLE D ADD CONSTRAINT uqB UNIQUE (B)", false)]
+    public void A_design_change_locks_the_definition_page_after_its_other_pages_and_in_a_transaction_at_COMMIT(string statement, bool laysRowsAgain)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE D (Id LONG CONSTRAINT pkD PRIMARY KEY, A LONG, B LONG, N TEXT(50))");
+        engine.ExecuteNonQuery("CREATE INDEX ixA ON D (A)");
+        for (int i = 1; i <= 3; i++) engine.ExecuteNonQuery($"INSERT INTO D VALUES ({i}, {i * 10}, {i * 100}, 'n{i}')");
+        int definition = database.Catalog.FindTable("D")!.DefinitionPage;
+        int catalogDefinition = database.Catalog.FindTable("MSysObjects")!.DefinitionPage;
+        int data = PageOfRow(database, "D", 1);
+        int catalogRow = database.ReadConsistent(() =>
+        {
+            Table objects = database.OpenTable("MSysObjects");
+            int id = objects.Definition.Columns.First(c => c.Name == "Id").Index;
+            return objects.Rows().WithIds().Single(r => Convert.ToInt32(r.Values[id], System.Globalization.CultureInfo.InvariantCulture) == definition).Id.Page;
+        });
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        // On its own, refused the definition page: it holds the catalog row's page, and the rows' page when it lays
+        // them again, by then.
+        HoldExclusive(other, definition);
+        Thread waiting = OnOwnThread(() => Assert.ThrowsAny<InvalidOperationException>(() => engine.ExecuteNonQuery(statement)));
+        Thread.Sleep(600);
+        Assert.True(waiting.IsAlive);
+        Assert.False(ExclusiveIsFree(other, catalogRow));
+        Assert.Equal(!laysRowsAgain, ExclusiveIsFree(other, data));
+        waiting.Join();
+        ReleaseExclusive(other, definition);
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // what the refused statement left waiting goes about 500 ms on
+        AssertNothingLocked(other, copy.Path);
+
+        // In a transaction the statement leaves the definition page, and MSysObjects', to the COMMIT.
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery(statement);
+        Assert.False(ExclusiveIsFree(other, catalogRow));
+        Assert.Equal(!laysRowsAgain, ExclusiveIsFree(other, data));
+        Assert.True(ExclusiveIsFree(other, definition));
+        Assert.True(ExclusiveIsFree(other, catalogDefinition));
+        engine.ExecuteNonQuery("COMMIT");
+        AssertNothingLocked(other, copy.Path);
+        Assert.Equal(3, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM D").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    // The catalog's own definition pages too: a CREATE TABLE, a DROP TABLE and a relationship inside a transaction hold
+    // the catalog rows' pages and none of MSysObjects', MSysACEs' and MSysRelationships' definition pages, which the
+    // COMMIT locks. ACE 16 (measured, the file calls traced): CREATE TABLE in a transaction takes the new table's
+    // region-4 window, MSysObjects' data and index pages, MSysComplexColumns' table locks and MSysACEs' data and index
+    // pages, and its COMMIT pages 2 and 3; ADD CONSTRAINT … FOREIGN KEY the same and MSysRelationships' pages, its
+    // COMMIT pages 3, 2, both tables' definition pages and 5; DROP TABLE its COMMIT pages 3 and 2.
+    [Fact]
+    public void Inside_a_transaction_the_catalog_definition_pages_are_locked_at_COMMIT()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE P (Id LONG CONSTRAINT pkP PRIMARY KEY, N LONG)");
+        Catalog.TableDefinition objects = database.Catalog.FindTable("MSysObjects")!;
+        int[] catalogDefinitions =
+        [
+            objects.DefinitionPage, database.Catalog.FindTable("MSysACEs")!.DefinitionPage,
+            database.Catalog.FindTable("MSysRelationships")!.DefinitionPage,
+        ];
+        int parentDefinition = database.Catalog.FindTable("P")!.DefinitionPage;
+        int objectsKey = objects.Indexes.Single(i => i.IsPrimaryKey).RootPage;
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        foreach (string statement in (string[])
+            [
+                "CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, Pid LONG)",
+                "ALTER TABLE C ADD CONSTRAINT fkC FOREIGN KEY (Pid) REFERENCES P (Id)",
+                "ALTER TABLE C DROP CONSTRAINT fkC",
+                "DROP TABLE C",
+            ])
+        {
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            engine.ExecuteNonQuery(statement);
+            Assert.False(ExclusiveIsFree(other, objectsKey), statement);
+            Assert.All(catalogDefinitions, page => Assert.True(ExclusiveIsFree(other, page), $"{statement}: page {page}"));
+            Assert.True(ExclusiveIsFree(other, parentDefinition), statement);
+            engine.ExecuteNonQuery("COMMIT");
+            AssertNothingLocked(other, copy.Path);
+        }
+        Assert.Null(database.Catalog.FindTable("C"));
+    }
+
+    // A design change reads its table's first row once it has the design lock. ACE 16 (measured, the file calls
+    // traced): right after the region-4 window, ALTER TABLE in every form, CREATE INDEX and DROP INDEX take the user's
+    // shared byte on the first page of each chained long value of the table's first row — a table whose first row's
+    // memo is short takes none, though a later row's is chained — and let it go with the statement's pages.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_design_change_holds_the_shared_byte_of_the_first_rows_chained_long_values(bool firstRowChained)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE M (Id LONG CONSTRAINT pkM PRIMARY KEY, A LONG, Notes MEMO)");
+        engine.ExecuteNonQuery($"INSERT INTO M VALUES (1, 10, {(firstRowChained ? "String(10000, 'a')" : "'short'")})");
+        engine.ExecuteNonQuery("INSERT INTO M VALUES (2, 20, String(10000, 'b'))");
+        int definition = database.Catalog.FindTable("M")!.DefinitionPage;
+        using JetLockFile other = OtherUserOf(copy.Path);
+        int pages = (int)(new FileInfo(copy.Path).Length / PageSize(copy.Path));
+
+        // Waiting for the definition page, its last lock, the statement holds what it took before it: the pages LibRed
+        // holds its shared byte on are those another user can take its own byte on and not the whole window.
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the last INSERT's pages go about 500 ms after it
+        HoldExclusive(other, definition);
+        Thread waiting = OnOwnThread(() => Assert.ThrowsAny<InvalidOperationException>(() => engine.ExecuteNonQuery("ALTER TABLE M ADD COLUMN X LONG")));
+        Thread.Sleep(600);
+        Assert.True(waiting.IsAlive);
+        int[] shared = [.. Enumerable.Range(0, pages).Where(page => page != definition && SharedIsFree(other, page) && !ExclusiveIsFree(other, page))];
+        waiting.Join();
+        ReleaseExclusive(other, definition);
+
+        Assert.Equal(firstRowChained ? 1 : 0, shared.Length);
+        TestDatabases.AwaitDeferredWrite(copy.Path);   // the byte goes with what waits, about 500 ms after the statement
+        AssertNothingLocked(other, copy.Path);
+    }
+
     // A thread of its own rather than the pool's: a statement waiting for a lock blocks its thread, and under the
     // suite's parallel load a pool work item can wait longer than ACE's retries to be started.
     private static Thread OnOwnThread(Action work)
@@ -1325,10 +2960,13 @@ public class PageLockStatementTests
     private static JetLockFile OtherUserOf(string databasePath) =>
         JetLockFile.Open(JetLockFile.PathFor(databasePath)!, createIfMissing: false);
 
+    // The other user's exclusive lock on a page nobody holds. The connection's last statement on its own holds the
+    // pages it wrote until its deferred write has gone out, about 500 ms after it (measured, locking.md §5): a test
+    // that takes one of them waits that out first, and says so (TestDatabases.AwaitDeferredWrite, AwaitPageFree).
     private static void HoldExclusive(JetLockFile other, int page)
     {
         (long offset, long length) = JetLockLayout.ExclusiveRange(JetLockRegion.WriteRead, page, OtherUser);
-        Assert.True(other.TryLock(offset, length));
+        Assert.True(other.TryLock(offset, length), $"Page {page} is locked.");
     }
 
     private static void ReleaseExclusive(JetLockFile other, int page)
@@ -1353,7 +2991,9 @@ public class PageLockStatementTests
         return true;
     }
 
-    // No page of the file is locked by LibRed: user 2 can take its exclusive lock on every one.
+    // No page of the file is locked by LibRed, now: user 2 can take its exclusive lock on every one. After a statement
+    // on its own that is so once its deferred write has gone out, about 500 ms after it (measured, locking.md §5): a
+    // test waits that out first, and says so (TestDatabases.AwaitDeferredWrite).
     private static void AssertNothingLocked(JetLockFile other, string path)
     {
         int pageSize = PageSize(path);
@@ -1423,5 +3063,125 @@ public class PageLockStatementTests
             return;
         }
         Assert.Fail($"'{from}' is not in the file.");
+    }
+
+    // A failed statement on its own writes what ACE's writes (measured, ACE 16, this schema and these statements, the
+    // file calls traced; locking.md §6): an UPDATE refused at its first row nothing; an INSERT the table's definition
+    // page, once with the AutoNumber it drew and, refused at a unique index, once more. (An UPDATE refused at a later
+    // row is another matter: ACE keeps the rows before it, and LibRed takes the whole statement back.)
+    [Theory]
+    [InlineData("UPDATE F1 SET U = 2 WHERE Id = 1", 0, "")]
+    [InlineData("INSERT INTO F1 (U) VALUES (3)", 2, "tdef")]
+    [InlineData("INSERT INTO F1 (U) VALUES (5000)", 1, "tdef")]
+    public void A_failed_statement_on_its_own_writes_the_batches_and_the_pages_ACE_writes(string statement, int batches, string written)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        CreateF1(copy.Path);
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        Dictionary<string, int> pages = PagesOfF1(database);
+        int before = Slot(copy.Path, 1);
+
+        string[] rewritten = Rewritten(database, pages,
+            () => Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery(statement)));
+
+        Assert.Equal(before + batches, Slot(copy.Path, 1));
+        Assert.Equal(written, string.Join(',', rewritten));
+        Assert.Equal(5, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM F1 WHERE U = Id AND T = 't' & Id").Rows.Single()[0]));
+    }
+
+    // Inside a transaction the pages a statement changed are written by its COMMIT though a later statement put them
+    // back as they were (measured, ACE 16, this schema: BEGIN, the two UPDATEs, COMMIT wrote the data page and the
+    // slot; with ROLLBACK in place of COMMIT nothing at all).
+    [Theory]
+    [InlineData("UPDATE F1 SET T = 'zz' WHERE Id = 1|UPDATE F1 SET T = 't1' WHERE Id = 1", "COMMIT", 1, "data")]
+    [InlineData("UPDATE F1 SET T = 'zz' WHERE Id = 1|UPDATE F1 SET T = 't1' WHERE Id = 1", "ROLLBACK", 0, "")]
+    [InlineData("UPDATE F1 SET T = 'zz' WHERE Id = 1", "ROLLBACK", 0, "")]
+    public void A_transactions_COMMIT_writes_the_pages_it_changed_though_they_are_as_they_were(
+        string statements, string end, int batches, string written)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        CreateF1(copy.Path);
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        Dictionary<string, int> pages = PagesOfF1(database);
+        int before = Slot(copy.Path, 1);
+
+        string[] rewritten = Rewritten(database, pages, () =>
+        {
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            foreach (string statement in statements.Split('|')) engine.ExecuteNonQuery(statement);
+            engine.ExecuteNonQuery(end);
+        });
+
+        Assert.Equal(before + batches, Slot(copy.Path, 1));
+        Assert.Equal(written, string.Join(',', rewritten));
+        Assert.Equal(5, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM F1 WHERE U = Id AND T = 't' & Id").Rows.Single()[0]));
+    }
+
+    // In a session of its own, closed: the statements under test then run in a session that has written no system table.
+    private static void CreateF1(string path)
+    {
+        using JetDatabase database = JetDatabase.Open(path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE F1 (Id COUNTER PRIMARY KEY, U LONG CONSTRAINT ux UNIQUE, T TEXT(10), M MEMO)");
+        engine.ExecuteNonQuery("ALTER TABLE F1 ADD CONSTRAINT ck CHECK (U < 1000)");
+        for (int i = 1; i <= 5; i++) engine.ExecuteNonQuery($"INSERT INTO F1 (U, T) VALUES ({i}, 't{i}')");
+        engine.ExecuteNonQuery("CREATE TABLE FC (Id COUNTER PRIMARY KEY, P LONG CONSTRAINT fk REFERENCES F1 (Id))");
+        engine.ExecuteNonQuery("INSERT INTO FC (P) VALUES (2)");
+    }
+
+    private static Dictionary<string, int> PagesOfF1(JetDatabase database)
+    {
+        Catalog.TableDefinition table = database.Catalog.FindTable("F1")!;
+        return new()
+        {
+            ["tdef"] = table.DefinitionPage,
+            ["data"] = database.ReadConsistent(() => database.OpenTable("F1").Rows().WithIds().Select(r => r.Id.Page).Distinct().Single()),
+            ["pk"] = table.Indexes.Single(i => i.IsPrimaryKey).RootPage,
+            ["ux"] = table.Indexes.Single(i => i.Name == "ux").RootPage,
+        };
+    }
+
+    // Which of <pages> LibRed wrote during <action>, changed or not: each is read first, so that LibRed holds its image,
+    // and then a byte of its unused space is changed in the file behind LibRed's back — no slot moves, so the image
+    // stays — and a page written since holds LibRed's byte there again.
+    private static string[] Rewritten(JetDatabase database, Dictionary<string, int> pages, Action action)
+    {
+        string path = database.Channel.Path;
+        int pageSize = database.Channel.PageSize;
+        var marks = new Dictionary<string, long>();
+        foreach (int number in pages.Values) database.ReadConsistent(() => database.Channel.ReadPage(number).Span[0]);
+        using (var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+        {
+            byte[] page = new byte[pageSize];
+            foreach ((string name, int number) in pages)
+            {
+                file.Seek((long)number * pageSize, SeekOrigin.Begin);
+                file.ReadExactly(page);
+                int unused = page.AsSpan().LastIndexOf(new byte[64]);   // the last run: past an index page's entries
+                Assert.True(unused >= 0, $"Page {number} has no unused space to mark.");
+                marks[name] = (long)number * pageSize + unused + 32;
+                file.Seek(marks[name], SeekOrigin.Begin);
+                file.WriteByte(0xEE);
+            }
+        }
+
+        action();
+        // What a statement on its own wrote is in the file about 500 ms after it (locking.md §5).
+        TestDatabases.AwaitDeferredWrite(database);
+
+        var rewritten = new List<string>();
+        using (var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+            foreach ((string name, long mark) in marks)
+            {
+                file.Seek(mark, SeekOrigin.Begin);
+                if (file.ReadByte() != 0xEE) rewritten.Add(name);
+                file.Seek(mark, SeekOrigin.Begin);
+                file.WriteByte(0);
+            }
+        return [.. rewritten];
     }
 }

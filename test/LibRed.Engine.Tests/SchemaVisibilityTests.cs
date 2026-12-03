@@ -65,6 +65,14 @@ public class SchemaVisibilityTests
 
             first.ExecuteNonQuery("CREATE TABLE Later (Id LONG PRIMARY KEY, V TEXT(10))");
             first.ExecuteNonQuery("INSERT INTO Later (Id, V) VALUES (1, 'a')");
+            // The CREATE TABLE is in the file as it returns. The INSERT, a statement on its own, waits to be written,
+            // and another connection reads it once it is in the file: about 500 ms after it, or sooner when its
+            // connection runs its next statement, which writes what waits first, as here (ACE 16, measured, these
+            // statements with a second connection of the process open: the INSERT's batch 508–511 ms after it, the
+            // other connection not reading it sooner; a SELECT 1 on the writing connection wrote the batch as it
+            // began). locking.md §5.
+            Assert.Single(first.ExecuteQuery("SELECT 1").Rows);
+            LibRed.Core.Tests.TestDatabases.AssertNothingWaits(firstDb);   // written: the file has it
 
             Assert.Contains("Later", secondDb.Catalog.Tables.Select(t => t.Name));
             Assert.Equal("a", second.ExecuteQuery("SELECT V FROM Later").Rows.Single()[0]);
@@ -107,10 +115,18 @@ public class SchemaVisibilityTests
             const string sql = "SELECT Id FROM Later WHERE Id = @id";
 
             writer.ExecuteNonQuery("CREATE TABLE Later (Id LONG PRIMARY KEY)");
+            // Each INSERT, a statement on its own, waits to be written, and the other connection reads it once it is in
+            // the file: about 500 ms after it, or sooner when the writing connection runs its next statement, which
+            // writes what waits first, as here (ACE 16, measured, these statements: the batches 508–514 ms after; a
+            // SELECT 1 on the writing connection wrote the batch as it began). locking.md §5.
             writer.ExecuteNonQuery("INSERT INTO Later (Id) VALUES (1)");
+            Assert.Single(writer.ExecuteQuery("SELECT 1").Rows);
+            LibRed.Core.Tests.TestDatabases.AssertNothingWaits(writerDb);   // written: the file has it
             Assert.Equal(1, reader.ExecuteQuery(sql, new Dictionary<string, object?> { ["id"] = 1 }).Rows.Single()[0]);
 
             writer.ExecuteNonQuery("INSERT INTO Later (Id) VALUES (2)");
+            Assert.Single(writer.ExecuteQuery("SELECT 1").Rows);
+            LibRed.Core.Tests.TestDatabases.AssertNothingWaits(writerDb);   // written: the file has it
             Assert.Equal(2, reader.ExecuteQuery(sql, new Dictionary<string, object?> { ["id"] = 2 }).Rows.Single()[0]);
 
             writer.ExecuteNonQuery("DROP TABLE Later");
@@ -118,6 +134,8 @@ public class SchemaVisibilityTests
 
             writer.ExecuteNonQuery("CREATE TABLE Later (Id TEXT(20) PRIMARY KEY)");
             writer.ExecuteNonQuery("INSERT INTO Later (Id) VALUES ('changed')");
+            Assert.Single(writer.ExecuteQuery("SELECT 1").Rows);
+            LibRed.Core.Tests.TestDatabases.AssertNothingWaits(writerDb);   // written: the file has it
             var result = reader.ExecuteQuery(sql, new Dictionary<string, object?> { ["id"] = "changed" });
             Assert.Equal(typeof(string), result.ColumnTypes.Single());
             Assert.Equal("changed", result.Rows.Single()[0]);
@@ -141,6 +159,11 @@ public class SchemaVisibilityTests
             Assert.Equal("7", before.RequireColumn("V").DefaultValue);
 
             writer.ExecuteNonQuery("INSERT INTO CounterShape (V) VALUES (1)");
+            // The INSERT waits to be written, and the other connection reads it once it is in the file: about 500 ms
+            // after it, or sooner when the writing connection runs its next statement, as here (ACE 16, measured, this
+            // table: the batch 509 ms after; a SELECT 1 on the writing connection wrote it as it began). locking.md §5.
+            Assert.Single(writer.ExecuteQuery("SELECT 1").Rows);
+            LibRed.Core.Tests.TestDatabases.AssertNothingWaits(writerDb);   // written: the file has it
             var after = readerDb.Catalog.FindTable("CounterShape")!;
             Assert.Equal(1, after.RowCount);
             Assert.Equal(2, after.RequireColumn("Id").Seed);
@@ -180,6 +203,12 @@ public class SchemaVisibilityTests
             var row = objects.Rows().WithIds().Single(r => Equals(r.Values[name], "Orders"));
             row.Values[flags] = (int)row.Values[flags]! | (int)LibRed.Formats.ObjectAttributes.Hidden;
             objects.Update(row.Id, row.Values, new HashSet<int> { flags });
+            // A row written through the Core API with no transaction open is a recordset's Update: it waits to be
+            // written, and the other connection reads it once it is in the file — about 500 ms after it, or sooner when
+            // its connection next opens a table to read, as here (ACE 16, measured through DAO: the Update's batch
+            // 512–530 ms after; OpenRecordset wrote the waiting batch before its own first lock). locking.md §5.
+            Assert.Single(objects.Rows(), r => Equals(r[name], "Orders"));
+            LibRed.Core.Tests.TestDatabases.AssertNothingWaits(writer);   // written: the file has it
 
             Assert.True(reader.Catalog.FindTable("Orders")!.IsSystem);
             Assert.False(before.IsSystem);

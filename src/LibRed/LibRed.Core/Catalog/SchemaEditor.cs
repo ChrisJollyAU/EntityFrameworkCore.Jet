@@ -56,15 +56,56 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     /// moves the version byte to 0x06 and nothing else; docs/format/page-00-database.md). A Jet MDB cannot take an
     /// ACE version and is refused. It joins the caller's transaction, so a failed statement takes the version back
     /// down with it, and it runs after the statement's checks, so a read-only database is refused rather than
-    /// written.</summary>
-    private void RaiseFormatFor(IReadOnlyList<ColumnSpec> columns)
+    /// written. Returns whether it raised the version: page 0 is then written, and locked where the caller locks it
+    /// (<see cref="DeclareMinimumVersion"/>).</summary>
+    private bool RaiseFormatFor(IReadOnlyList<ColumnSpec> columns)
     {
         JetVersion needed = columns
             .SelectMany(c => (JetVersion[])[
                 JetDataTypeVersions.Required(c.Type)?.Min ?? JetVersion.Version3,
                 c.CalculatedExpression is not null ? JetVersion.Version14_2010 : JetVersion.Version3])
             .DefaultIfEmpty(JetVersion.Version3).Max();
-        _channel.RaiseFormatVersion((byte)needed);
+        return _channel.RaiseFormatVersion((byte)needed);
+    }
+
+    /// <summary>The Access build a column's type has its table declare as the least that may read, write and design
+    /// it — the table's <c>FCMinReadVer</c>, <c>FCMinWriteVer</c> and <c>FCMinDesignVer</c> properties
+    /// (system-catalog §11) — or null for a type that declares none (measured: a <c>BIGINT</c> and a
+    /// <c>DATETIME2</c> column, created with the table, added, or made by <c>ALTER COLUMN</c>).</summary>
+    private static string? DeclaredMinimumVersion(JetDataType type) => type switch
+    {
+        JetDataType.Int64 => "16.0.7124.1000",
+        JetDataType.DateTimeExtended => "16.0.12600.10000",
+        _ => null,
+    };
+
+    /// <summary>Has the table at <paramref name="tdefPage"/> declare the build <paramref name="column"/>'s type needs
+    /// (<see cref="DeclaredMinimumVersion"/>), as ACE does for a table gaining such a column, whether or not the
+    /// statement raises the file's version: the three table-level version properties, text with the flag byte
+    /// <c>0x00</c>, each written on its own — the blob stored again and the one it replaces freed, so the three leave
+    /// two zero-length records behind on the long-value page (measured). A table that already declares a build at
+    /// least as high is left alone (measured: a <c>BIGINT</c> added to a table with a <c>DATETIME2</c> column writes
+    /// no property; a <c>DATETIME2</c> added to one with a <c>BIGINT</c> replaces the three). Nothing takes them away:
+    /// dropping the column, or altering it to another type, leaves them (measured).</summary>
+    /// <param name="tdefPage">The table's definition page, its object id.</param>
+    /// <param name="column">The column the table gains.</param>
+    /// <param name="properties">The table's properties so far, for a table being created; null to read them from its
+    /// catalog row.</param>
+    private void DeclareMinimumVersion(int tdefPage, ColumnSpec column, List<PropertyBlob.Property>? properties = null)
+    {
+        if (DeclaredMinimumVersion(column.Type) is not { } needed) return;
+        byte[] blob = properties is null ? ReadObjectProperties(tdefPage) ?? [] : [];
+        properties ??= [.. PropertyBlob.Read(blob)];
+        int at = properties.FindIndex(p => p.IsOwnedBy("") && p.Name == CalculatedVersionProperties[0]);
+        if (at >= 0 && Version.TryParse(properties[at].Value, out Version? declared) && declared >= Version.Parse(needed)) return;
+        foreach (string name in CalculatedVersionProperties)
+        {
+            var property = new PropertyBlob.Property("", name, needed, JetDataType.Text) { Flags = 0 };
+            at = properties.FindIndex(p => p.IsOwnedBy("") && p.Name == name);
+            if (at >= 0) properties[at] = property with { Block = properties[at].Block };
+            else properties.Add(property);
+            WriteObjectProperties(tdefPage, PropertyBlob.Write(properties, blob));
+        }
     }
 
     public void Create(
@@ -143,18 +184,16 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
             if (columns.FirstOrDefault(c => string.Equals(c.Name, column, StringComparison.OrdinalIgnoreCase)) is { } spec)
                 defaults.TryAdd(spec.Name, PropertyBlob.DefaultValue(spec.Name, spec.Type, defaultSql));
 
-        RaiseFormatFor(columns);
+        bool raised = RaiseFormatFor(columns);
         JetFormatBase format = _channel.Format;
 
         // Allocate the pages the table needs through the global free-pages map (so Access accounts
         // for them). Like Access, a fresh table has NO data page — the first is allocated lazily on
         // the first insert — so its usage maps start empty.
         int tdefPage = _allocator.Allocate();
-        // ACE locks the new table's definition page as a DROP or ALTER locks the table's, and opens MSysComplexColumns
-        // for writing (locking.md §4).
-        _channel.LockTable(tdefPage, name, TableUse.Design);
-        if (_catalog.FindTable("MSysComplexColumns") is { } complexColumns)
-            _channel.LockTable(complexColumns.DefinitionPage, complexColumns.Name, TableUse.Write);
+        // ACE locks the new table's definition page as a DROP or ALTER locks the table's (locking.md §4).
+        _channel.LockTable(tdefPage, name, TableUse.Design, out _);
+        TableDefinition? complexColumns = _catalog.FindTable("MSysComplexColumns");
         int usageMapPage = _allocator.Allocate();
 
         // Key the long-value maps by the column's *id*, not its position. The two coincide on an ordinary
@@ -351,6 +390,11 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
             : columns.Any(c => c.Type == JetDataType.Complex) ? ObjectAttributes.OwnsComplexColumns
             : ObjectAttributes.None;
         _catalog.AddObjectRow(name, tdefPage, ObjectType.Table, JetCatalog.ObjectContainerParentId, flags: unchecked((int)objectFlags));
+        // ACE opens MSysComplexColumns for writing once the table's MSysObjects row is written, before its permission
+        // rows, and refused one of its locks fails as an INSERT's target does, naming the table being created
+        // (measured, locking.md §4, §7).
+        if (complexColumns is not null)
+            _channel.LockTable(complexColumns.DefinitionPage, name, TableUse.Insert, out _);
 
         // A key declared after a column with extended properties gets its root after those properties are written, and
         // a foreign key's after its relationship's rows (both below); until then the definition names page 0.
@@ -405,6 +449,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         for (int position = 0; position < columns.Count; position++)
         {
             ColumnSpec col = columns[position];
+            // The build a BIGINT or DATETIME2 column needs, ahead of the column's own properties (measured).
+            DeclareMinimumVersion(tdefPage, col, written);
             if (defaults.TryGetValue(col.Name, out PropertyBlob.Property def)) Write(def);
             if (!col.IsNullable) Write(PropertyBlob.Bool(col.Name, PropertyBlob.RequiredProperty, true));
             foreach (PropertyBlob.Property calculated in CalculatedProperties(col)) Write(calculated);
@@ -413,6 +459,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         }
         foreach (int i in owners)
             if (afterProperties[i] && indexPlans[i].Fk is null && columnsBefore[i] > columns.Count) AllocateRoot(i);
+        // Page 0, where ACE's CREATE TABLE that raises the version locks it: after the pages its properties take.
+        if (raised) _channel.LockForUpdate(0);
         if (checkConstraints.Count > 0)
             Write(new PropertyBlob.Property("", PropertyBlob.CheckConstraintsProperty,
                 PropertyBlob.WriteCheckList([.. checkConstraints.Select(c => (c.Name, c.Expression))])));
@@ -590,18 +638,30 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     /// <remarks>Found, it is locked for the design change as ACE locks it, exclusively in the table-read region
     /// (<see cref="PageChannel.LockTable"/>; measured for ALTER TABLE and CREATE INDEX): refused with ACE's 3211 while
     /// another user has the table in use. A Jet user that has added or removed a row of a system table then rewrites
-    /// MSysObjects' definition page (<see cref="PageChannel.RewriteCatalog"/>), as ACE's session does for every design
+    /// MSysObjects' definition page (<see cref="CatalogRewrite.DesignChange"/>), as ACE's session does for every design
     /// change but most of <c>ADD COLUMN</c>s (measured): that passes <paramref name="rewritesCatalog"/> false and rewrites
     /// it only when it stores a property, the file is ACE 14 or later, or it is ACE 12 and the table already has a Memo
     /// column (locking.md §4). Otherwise the page is
     /// locked as the statement ends, after the pages the change writes, where ACE's <c>CREATE INDEX</c> locks it
     /// (measured) — unless the change has locked it already, before the table's definition page
     /// (<see cref="LocksCatalogBeforeDefinition"/>).</remarks>
-    private TableDefinition DesignTable(string name, bool rewritesCatalog = true)
+    /// <param name="name">The table.</param>
+    /// <param name="rewritesCatalog">See the remarks.</param>
+    /// <param name="parent">The table is a relationship's parent, not the one the statement alters or indexes. The
+    /// statement's own table has its first row read once it is locked, as ACE reads it — for a row holding chained long
+    /// values, the user's shared byte on the first page of each, held as a statement's long-value read is (measured:
+    /// <c>ADD</c>, <c>ALTER</c> and <c>DROP COLUMN</c>, <c>CREATE</c> and <c>DROP INDEX</c>, <c>ADD</c> and
+    /// <c>DROP CONSTRAINT</c>, those that then fail included; none for a first row with no chained value, for a
+    /// relationship's parent, or for <c>DROP TABLE</c>).</param>
+    private TableDefinition DesignTable(string name, bool rewritesCatalog = true, bool parent = false)
     {
         TableDefinition table = _catalog.FindTable(name) ?? throw new InvalidOperationException("Cannot find table or constraint.");
-        _channel.LockTable(table.DefinitionPage, table.Name, TableUse.Design);
-        if (rewritesCatalog) _channel.RewriteCatalog(last: true);
+        _channel.LockTable(table.DefinitionPage, table.Name, TableUse.Design, out _);
+        // Read for its locks alone, which only a Jet user takes.
+        if (!parent && _channel.UserNumber is not null
+            && table.Columns.Any(c => c.Type is JetDataType.Memo or JetDataType.Ole || c.HasLongValueMap))
+            _ = new Table(_channel, table, _catalog).Rows().FirstOrDefault();
+        if (rewritesCatalog) _channel.CatalogRewrite.DesignChange();
         return table;
     }
 
@@ -621,7 +681,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         if (!fk.ReferencesPrimaryKey) return fk;
         bool selfInCreate = creatingTable is not null
                             && string.Equals(fk.ReferencedTable, creatingTable, StringComparison.OrdinalIgnoreCase);
-        IndexDef primaryKey = (selfInCreate ? null : DesignTable(fk.ReferencedTable).Indexes.FirstOrDefault(i => i.IsPrimaryKey))
+        IndexDef primaryKey = (selfInCreate ? null : DesignTable(fk.ReferencedTable, parent: true).Indexes.FirstOrDefault(i => i.IsPrimaryKey))
             ?? throw new InvalidOperationException(
                 $"Cannot create relationship. Referenced table '{fk.ReferencedTable}' does not have a primary key.");
         return fk with
@@ -634,7 +694,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
 
     private (int Page, int ReferencedOrdinal, int NextIndexNumber) ResolveParent(RelationshipSpec fk, int childPage)
     {
-        TableDefinition parent = DesignTable(fk.ReferencedTable);
+        TableDefinition parent = DesignTable(fk.ReferencedTable, parent: true);
         if (parent.DefinitionPage == childPage)
             throw new InvalidOperationException($"Self-referencing foreign key '{fk.Name}' should have been handled inline.");
 
@@ -1016,7 +1076,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
 
         // ACE refuses a relationship the existing rows already break — an orphan, or a partly null composite key
         // (verified; the ON DELETE action makes no difference).
-        if (fk.IsEnforced && DesignTable(fk.ReferencedTable) is var parent
+        if (fk.IsEnforced && DesignTable(fk.ReferencedTable, parent: true) is var parent
             && !ExistingRowsHaveParents(child.Name, parent.Name, fk.Columns))
             throw new InvalidOperationException(
                 "Cannot create relationships to enforce referential integrity. Existing data in table "
@@ -1149,6 +1209,9 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         {
             TableDefinition parent = _catalog.FindTable(rel.ReferencedTable)
                 ?? throw new InvalidOperationException($"Table '{rel.ReferencedTable}' was not found.");
+            // The parent's design changes with the child's: ACE takes the parent's design lock too, for a DROP
+            // CONSTRAINT of the relationship and for a DROP TABLE of the child (measured).
+            _channel.LockTable(parent.DefinitionPage, parent.Name, TableUse.Design, out _);
             TableDefinition.Parts parentParts = TableDefinition.ReadParts(_channel, parent.DefinitionPage);
             TableDefinition.RemoveIndexBlocks(_channel.Format, parentParts, removeDataOrdinal: null, removeLogical: b =>
                 IsIncomingBlockFor(b, number, child.DefinitionPage));
@@ -1184,7 +1247,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         TableDefinition? table = _catalog.FindTable(tableName);
         if (table is null) return false;
         _channel.RefuseIfReadOnly(ReadOnlyWrite.Design, table.Name);
-        _channel.LockTable(table.DefinitionPage, table.Name, TableUse.Design);   // ACE's DROP TABLE lock (locking.md §4)
+        _channel.LockTable(table.DefinitionPage, table.Name, TableUse.Design, out _);   // ACE's DROP TABLE lock (locking.md §4)
 
         // The relationships this table owns as the child (referencing) side, each with its outgoing block's number
         // where it is enforced. They are detached once the table itself is gone, below.
@@ -1431,7 +1494,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // create-side check exists to prevent (RenameNameValidationAccessTests).
         JetName.Validate(newName, "table name");
         _channel.RefuseIfReadOnly(ReadOnlyWrite.Design, table.Name);
-        _channel.LockTable(table.DefinitionPage, table.Name, TableUse.Design);   // an ALTER TABLE, as DesignTable locks
+        _channel.LockTable(table.DefinitionPage, table.Name, TableUse.Design, out _);   // an ALTER TABLE, as DesignTable locks
         // The table being renamed is not a collision with itself: renaming to the same name is a no-op that ACE
         // allows (and EF's schema "move" degrades to exactly that on a schema-less engine), as is a case-only
         // change. Both verified — RenameFanOutProbeTest.
@@ -1443,6 +1506,11 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // The object's MSysObjects row — its Id is the table's TDEF page.
         UpdateCatalogRows("MSysObjects", "Id", table.DefinitionPage, required: true, ("Name", newName));
         RepointRelationships(columnOf: null, oldName, newName);
+        // ACE's rename locks the table's definition page after the catalog row's page and MSysObjects' index page, and
+        // writes it with them though no byte of it changes — inside a transaction at its commit (measured: DAO's
+        // TableDef.Name, alone and in a workspace transaction) — as a design change's definition page (WriteTdef).
+        _channel.LockAtCommit(table.DefinitionPage);
+        _channel.WritePage(table.DefinitionPage, _channel.ReadPageShared(table.DefinitionPage).Span, parsed: null, rewrite: true);
         return true;
     }
 
@@ -1821,11 +1889,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
                 r => IndexTree.WithTrailer(IndexKeyCodec.Encode(byKey.Columns, r.Values), r.Id.Packed),
                 Comparer<byte[]>.Create((a, b) => IndexTree.CompareBytes(a, b)))];
         foreach ((RowId id, object?[] values) in rows)
-        {
-            foreach (IndexDef index in t.RealIndexes)
-                table.RemoveIndexEntry(index, values, id);
-            new RowInserter(table.Channel, t).Delete(id);
-        }
+            new RowInserter(table.Channel, t).Delete(id, values);
     }
 
     /// <summary>Follows a renamed complex column in its <c>MSysComplexColumns</c> row. The catalog matches the
@@ -2029,7 +2093,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         if (!spec.IsNullable) props.Add(PropertyBlob.Bool(spec.Name, PropertyBlob.RequiredProperty, true));
         props.AddRange(CalculatedProperties(spec));
 
-        RaiseFormatFor([spec]);
+        bool raised = RaiseFormatFor([spec]);
         // ACE's session rewrites MSysObjects' definition page for an ADD COLUMN that stores a property, for any ADD
         // COLUMN in a file of format version 3 (ACE 14) or later, and in an ACE 12 file for one to a table that already
         // has a Memo column (measured: whatever column is added; an OLE column alone does not). A Jet 4 file's Memo
@@ -2040,12 +2104,17 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // Where it is locked: LocksCatalogBeforeDefinition.
         bool memoTable = LocksCatalogBeforeDefinition(format.Version, table);
         if (!memoTable && (props.Count > 0 || _channel.Format.Version >= JetVersion.Version14_2010))
-            _channel.RewriteCatalog(last: true);
+            _channel.CatalogRewrite.DesignChange();
         // A Memo or OLE column's map records first: ACE locks the table's usage-map page before the catalog row's page
         // and the definition page (measured: the first long-value column of a table, and a second Memo).
         if (lvMaps is { } placed) WriteLongValueMaps(placed);
         WriteTdef(table.DefinitionPage, parts, rewriteCatalog: memoTable);
 
+        // The build the column's type needs, then page 0 when the statement raised the version, then the column's own
+        // properties: ACE's order (measured: the catalog row's page, the long-value page of the table's properties and
+        // MSysObjects' usage-map page, page 0, and the definition page after them).
+        DeclareMinimumVersion(table.DefinitionPage, spec);
+        if (raised) _channel.LockForUpdate(0);
         if (props.Count > 0) SetColumnProperties(table.DefinitionPage, spec.Name, props);
 
         _catalog.Invalidate();
@@ -2600,8 +2669,17 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         {
             // As ADD COLUMN asks it, of the file as the statement found it.
             bool catalogBeforeDefinition = LocksCatalogBeforeDefinition(_channel.Format.Version, oldDef);
-            RaiseFormatFor([newSpec]);
+            bool raised = RaiseFormatFor([newSpec]);
             JetFormatBase format = _channel.Format;
+
+            // ACE locks the catalog row's page — then, for a type that declares a build, the pages its table's version
+            // properties take and page 0 when the version is raised (DeclareMinimumVersion) — and then the pages of
+            // the rows it lays again, ahead of the usage-map page its index rebuilds write and of the definition page
+            // (measured: 323, the data page, the map page, then the definition page and MSysObjects').
+            TouchObject(oldDef.DefinitionPage);
+            DeclareMinimumVersion(oldDef.DefinitionPage, newSpec);
+            if (raised) _channel.LockForUpdate(0);
+            foreach (int page in rows.Select(r => r.Id.Page).Distinct()) _channel.LockForUpdate(page);
 
             // 2. One TDEF edit for the whole modify: patch only the target descriptor (bump 0x29 / 0x2B — its
             //    appended fixed offset is where the live fixed columns end) AND re-point every
@@ -2642,7 +2720,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
             }
 
             // The statement-end lock DesignTable asked for then finds MSysObjects' definition page held already.
-            WriteTdef(oldDef.DefinitionPage, parts, rewriteCatalog: catalogBeforeDefinition);
+            WriteTdef(oldDef.DefinitionPage, parts, rewriteCatalog: catalogBeforeDefinition, touched: true);
             _catalog.Invalidate();
 
             if (oldMaps is not null)
@@ -2929,7 +3007,9 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     /// </summary>
     public bool DropColumn(string tableName, string columnName)
     {
-        TableDefinition table = DesignTable(tableName);
+        // MSysObjects' definition page is rewritten once the column is one that can go (below): ACE's DROP COLUMN
+        // refused — no such column, a column of an index — has its COMMIT rewrite nothing (measured).
+        TableDefinition table = DesignTable(tableName, rewritesCatalog: false);
         ColumnDef? col = table.Columns.FirstOrDefault(c => string.Equals(c.Name, columnName, StringComparison.OrdinalIgnoreCase));
         if (col is null) return false;
         _channel.RefuseIfReadOnly(ReadOnlyWrite.Design, table.Name);
@@ -2981,6 +3061,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         if (table.Indexes.Any(ix => ix.Columns.Any(c => c.Column.ColumnId == col.ColumnId)))
             throw new InvalidOperationException(
                 $"Cannot drop column '{columnName}': it is part of an index or key — drop the index/constraint first.");
+        _channel.CatalogRewrite.DesignChange();
 
         // A long-value column's maps, read from the TDEF before it loses them.
         var definition = new TableDefinition();
@@ -3108,11 +3189,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         var rows = table.RowsWhere([nameIdx],
             values => string.Equals(values[nameIdx] as string, name, StringComparison.OrdinalIgnoreCase)).ToList();
         foreach ((RowId id, object?[] values) in rows)
-        {
-            foreach (IndexDef index in msys.RealIndexes)
-                table.RemoveIndexEntry(index, values, id);
-            new RowInserter(table.Channel, msys).Delete(id);
-        }
+            new RowInserter(table.Channel, msys).Delete(id, values);
     }
 
     /// <summary>The name text of a logical index's TDEF name entry.</summary>
@@ -3133,14 +3210,17 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
 
     /// <summary>Writes a table's definition, its catalog row's timestamp first (<see cref="TouchObject"/>): ACE's design
     /// changes lock the catalog row's page before the table's definition page (measured: <c>ADD</c>, <c>ALTER</c> and
-    /// <c>DROP COLUMN</c>, <c>CREATE</c> and <c>DROP INDEX</c>). <paramref name="rewriteCatalog"/> locks MSysObjects'
-    /// definition page between the two (<see cref="PageChannel.RewriteCatalog"/>), where ACE's <c>ADD COLUMN</c> and
+    /// <c>DROP COLUMN</c>, <c>CREATE</c> and <c>DROP INDEX</c>), and the definition page itself after every row, index
+    /// and map page they write — inside a transaction at its <c>COMMIT</c> (<see cref="PageChannel.LockAtCommit"/>).
+    /// <paramref name="rewriteCatalog"/> locks MSysObjects'
+    /// definition page between the two (<see cref="CatalogRewrite.DesignChange"/>), where ACE's <c>ADD COLUMN</c> and
     /// <c>ALTER COLUMN</c> lock it (<see cref="LocksCatalogBeforeDefinition"/>).</summary>
-    private void WriteTdef(int tdefPage, TableDefinition.Parts parts, bool rewriteCatalog = false)
+    private void WriteTdef(int tdefPage, TableDefinition.Parts parts, bool rewriteCatalog = false, bool touched = false)
     {
-        // Every definition edit also advances its catalog timestamp.
-        TouchObject(tdefPage);
-        if (rewriteCatalog) _channel.RewriteCatalog();
+        // Every definition edit also advances its catalog timestamp — which the caller has done already when touched.
+        if (!touched) TouchObject(tdefPage);
+        if (rewriteCatalog) _channel.CatalogRewrite.DesignChange(beforeDefinition: true);
+        _channel.LockAtCommit(tdefPage);
         TableDefinition.WriteParts(_channel, _allocator, tdefPage, parts);
     }
 

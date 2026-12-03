@@ -98,6 +98,51 @@ public class TableLockAccessTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // The parent's side of a relationship: a DELETE of a parent row opens the child table for writing to look for the
+    // row's children, a child there or not, and inside a transaction keeps it open so to the end (ACE 16, measured, the
+    // file calls traced: the child's region-4 and region-5 bytes let go at COMMIT). So the child table is in use to
+    // the other engine's design change — each way round.
+    [Fact]
+    public void A_child_table_opened_to_look_for_a_parent_rows_children_refuses_the_other_engines_ALTER_TABLE_until_the_transaction_ends()
+    {
+        string path = TemporaryDatabase.CopyPath(Northwind, "libred-tablelock-ace-");
+        try
+        {
+            using JetDatabase database = JetDatabase.Open(path, readOnly: false);
+            var engine = new QueryEngine(database);
+            engine.ExecuteNonQuery("CREATE TABLE PN (Id LONG CONSTRAINT pkPN PRIMARY KEY, N TEXT(10))");
+            engine.ExecuteNonQuery("CREATE TABLE CN (Id LONG CONSTRAINT pkCN PRIMARY KEY, Pid LONG, CONSTRAINT fkCN FOREIGN KEY (Pid) REFERENCES PN (Id))");
+            for (int i = 1; i <= 3; i++) engine.ExecuteNonQuery($"INSERT INTO PN (Id, N) VALUES ({i}, 'n')");
+            engine.ExecuteNonQuery("INSERT INTO CN (Id, Pid) VALUES (11, 1)");
+            // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §5).
+            LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(database);
+
+            using OleDbConnection ace = AceTestDatabase.Open(path);
+            Assert.Equal(1, AceCount(ace, "CN"));
+
+            // LibRed's transaction deletes a parent row that has no child.
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM PN WHERE Id = 2"));
+            var refused = Assert.Throws<OleDbException>(() => Exec(ace, "ALTER TABLE CN ADD COLUMN X INTEGER"));
+            Assert.Equal("3211", refused.Errors[0].SQLState);
+            Assert.Contains(InUse("CN"), refused.Message, StringComparison.Ordinal);
+            engine.ExecuteNonQuery("COMMIT");
+            Exec(ace, "ALTER TABLE CN ADD COLUMN X INTEGER");
+
+            // ACE's transaction does.
+            using (OleDbTransaction transaction = ace.BeginTransaction())
+            {
+                Exec(ace, "DELETE FROM PN WHERE Id = 3", transaction);
+                var inUse = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery("ALTER TABLE CN ADD COLUMN Y INTEGER"));
+                Assert.Equal(InUse("CN"), inUse.Message);
+                transaction.Commit();
+            }
+            engine.ExecuteNonQuery("ALTER TABLE CN ADD COLUMN Y INTEGER");
+            Assert.Equal(1, LibRedCount(engine, "PN"));
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
     [Fact]
     public void A_table_one_engine_creates_and_drops_appears_and_disappears_for_the_other()
     {
@@ -334,6 +379,8 @@ public class TableLockAccessTests
         engine.ExecuteNonQuery("CREATE TABLE T (Id INTEGER PRIMARY KEY, A TEXT(20))");
         for (int id = 1; id <= count; id++)
             engine.ExecuteNonQuery($"INSERT INTO T (Id, A) VALUES ({id}, 'row{id}')");
+        // The file has the last, for ACE to read, about 500 ms after it (locking.md §5).
+        LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(engine.Database);
     }
 
     private static string[] Values(QueryEngine engine, int count) =>

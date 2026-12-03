@@ -73,8 +73,8 @@ public sealed class Table
     /// <remarks>The key has to be in each column's own kind already, because an index answers only in its
     /// column's kind; a caller that cannot promise that uses <see cref="RowsWhere"/>. A null in the key scans,
     /// since how an index keys a null is not the question a key comparison asks.
-    /// <para>Sought in a row's reference check (<see cref="CheckReferences"/>), the key is one a foreign key references,
-    /// and the index page it is found on is locked as ACE locks it, held for the transaction
+    /// <para>Sought in a row's reference check (<see cref="PageChannel.CheckReference"/>), the key is one a foreign key
+    /// references, and the index pages the seek goes down are locked as ACE locks them, held for the transaction
     /// (<see cref="SeekRowsWithIds"/>).</para></remarks>
     public IEnumerable<(RowId Id, object?[] Values)> RowsWithKey(
         int[] columns, object?[] key, Func<object?[], bool> match)
@@ -95,7 +95,7 @@ public sealed class Table
     /// <summary>A row decoder over this table's columns — reuse one across a seek/scan rather than allocating
     /// per row (each carries a shared <see cref="LongValueStore"/>).</summary>
     private RowCodec NewDecoder(bool[]? decode = null) =>
-        new(Definition.Columns, Channel.Format, longValues: new LongValueStore(Channel), decode: decode);
+        new(Definition.Columns, Channel.Format, longValues: new LongValueStore(Channel) { Table = this }, decode: decode);
 
     /// <summary>The decoder seeks and unmasked row lookups read with: the last one made, while it was made for the same column
     /// mask (the same array — a caller works one out and passes it to every seek), else a new one.</summary>
@@ -133,8 +133,55 @@ public sealed class Table
     /// taken, and owned by the caller, only outside every statement — a Core API read, or a query's rows read after it
     /// returned — and held until the read or the enumeration ends; inside a statement, the statement or its transaction
     /// already holds it. None for the catalog's own reads of its tables.</summary>
-    internal OpenResult? LockForRead() =>
-        _locked ? Channel.LockTable(Definition.DefinitionPage, Name, TableUse.Read) : null;
+    /// <remarks>Inside a statement the channel is asked the first time, and again only once the statement no longer
+    /// holds what it was told (<see cref="PageChannel.StatementSerial"/>): a row fetched or a key sought after that
+    /// costs a few field reads, not the channel's lookup and its scans of the locks the statement holds. Outside one,
+    /// a read made while a result of the channel being read holds the table's read lock — each key sought, each row
+    /// fetched for a handed-back result's rows — is covered by that result and takes nothing
+    /// (<see cref="ConnectionLocks.ResultReading"/>): the result is found once, and each read after it asks only whether
+    /// it still holds its locks. A read nothing covers takes the lock for itself, which covers the reads made while it
+    /// holds it; the connection's results are looked through again only once the reading of one has begun since
+    /// (<see cref="ConnectionLocks.ReadingsBegun"/>), so a row fetched with nothing covering it costs its own lock and
+    /// no more. On a channel that is no Jet user there is no lock to take, and the read of one row outside a statement
+    /// asks for nothing; one that lasts (<paramref name="lasting"/>: an enumeration of the table's rows, which its
+    /// caller may leave open) is recorded all the same, as a recordset open on the table: the connection's own design
+    /// change of the table is refused beside it, on an exclusive open as on a shared one (measured, DAO), and a
+    /// rollback of the transaction it began in closes it.</remarks>
+    internal OpenResult? LockForRead(bool lasting = false)
+    {
+        if (!_locked) return null;
+        long statement = Channel.StatementSerial;
+        if (statement == 0)
+        {
+            if (_cover is { Held: true } || !lasting && Channel.UserNumber is null) return null;
+            ConnectionLocks locks = Channel.Locks;
+            if (locks.ReadingsBegun != _readingsSeen
+                && (_cover = locks.ResultReading(Definition.DefinitionPage, begun: true)) is not null)
+                return null;
+            Channel.LockTable(Definition.DefinitionPage, Name, TableUse.Read, out _cover);
+            _readingsSeen = locks.ReadingsBegun;
+            return _cover;
+        }
+
+        int depth = Channel.ScopeDepth;
+        if (statement == _readStatement && depth >= _readDepth) return null;
+        Channel.LockTable(Definition.DefinitionPage, Name, TableUse.Read, out OpenResult? none);   // the statement's
+        (_readStatement, _readDepth) = (statement, depth);
+        return none;
+    }
+
+    // The statement, and the scope depth, at which this table was last told its read lock is held; the result its
+    // reads outside a statement were last covered by — the connection's, or the lock one of them took for itself — and
+    // the connection's count of readings begun when it last had none (LockForRead).
+    private long _readStatement;
+    private int _readDepth;
+    private OpenResult? _cover;
+    private int _readingsSeen;
+
+    /// <summary>The result this table's reads outside a statement are made under while it holds the table's read lock
+    /// (<see cref="LockForRead"/>) — the one a row's chained long value is read for
+    /// (<see cref="ConnectionLocks.ReadLongValue{T}"/>); null with none.</summary>
+    internal OpenResult? ReadingUnder => _cover is { Held: true } cover ? cover : null;
 
     private object?[]? GetRow(RowId id, RowCodec decoder)
     {
@@ -172,22 +219,45 @@ public sealed class Table
         RowCodec decoder = SeekDecoder(decode);
         foreach (RowId id in IndexReader.Seek(index, values))
             if (GetRow(id, decoder) is { } row)
+            {
                 yield return row;
+                held?.NextRow();
+            }
     }
 
     /// <summary>Like <see cref="SeekRows"/> but yields each matching row together with its <see cref="RowId"/> —
     /// for an UPDATE/DELETE join that must know which physical row to rewrite/remove, not just its values.
     /// <paramref name="decode"/> is as for <see cref="Rows"/>: a row that is then written has to be read again
-    /// in full. In a row's reference check (<see cref="CheckReferences"/>), a seek of a table opened for a statement is
-    /// of the key a foreign key references, and locks the index page it is found on as ACE does
-    /// (<see cref="IndexTree.Seek"/>); the catalog's own tables take no such lock.</summary>
+    /// in full. In a row's reference check (<see cref="PageChannel.CheckReference"/>), a seek of a table opened for a
+    /// statement is of the key a foreign key references: made under the table's read byte, taken for the seek and let
+    /// go after it, as ACE takes and lets go of the parent's (<see cref="TableUse.Reference"/>), and locking the index
+    /// pages it goes down as ACE does (<see cref="IndexTree.Seek"/>); the catalog's own tables take no such
+    /// lock.</summary>
     public IEnumerable<(RowId Id, object?[] Values)> SeekRowsWithIds(IndexDef index, object?[] values, bool[]? decode = null)
     {
-        using OpenResult? held = LockForRead();
-        RowCodec decoder = SeekDecoder(decode);
-        foreach (RowId id in IndexReader.Seek(index, values, referencedKey: _locked && Channel.CheckingReferences))
-            if (GetRow(id, decoder) is { } row)
-                yield return (id, row);
+        bool reference = _locked && Channel.CheckingReferences;
+        // A reference check's lookup is made under the table's read byte — this seek's to let go, when the connection
+        // has one to take (ConnectionLocks.LockTable) — and any other seek under the table's read lock.
+        OpenResult? held = null;
+        bool momentary = reference && Channel.LockTable(Definition.DefinitionPage, Name, TableUse.Reference, out held);
+        if (!reference) held = LockForRead();
+        // A NO INDEX relationship's key is held by nothing in ACE, and its lookup under the read byte is all of it.
+        if (momentary && !Channel.LockingReferencedKeys) Channel.ReferencedKeyLocked();
+        try
+        {
+            RowCodec decoder = SeekDecoder(decode);
+            foreach (RowId id in IndexReader.Seek(index, values, referencedKey: _locked && Channel.LockingReferencedKeys))
+                if (GetRow(id, decoder) is { } row)
+                {
+                    yield return (id, row);
+                    held?.NextRow();
+                }
+        }
+        finally
+        {
+            if (momentary) Channel.Locks.UnlockReferencedTable(Definition.DefinitionPage);
+            held?.Dispose();
+        }
     }
 
     /// <summary>Yields the rows whose <paramref name="index"/> key lies in [<paramref name="low"/>,
@@ -205,7 +275,10 @@ public sealed class Table
         RowCodec decoder = SeekDecoder(decode);
         foreach (RowId id in IndexReader.SeekRange(index, low, high))
             if (GetRow(id, decoder) is { } row)
+            {
                 yield return (id, row);
+                held?.NextRow();
+            }
     }
 
     /// <summary>Inserts a row (values aligned to column <see cref="ColumnDef.Index"/>) into the table.</summary>
@@ -216,11 +289,13 @@ public sealed class Table
     /// <param name="order">See <paramref name="defaults"/>.</param>
     /// <param name="validate">The caller's own checks of the row, run once its ids are drawn and before anything is
     /// written — so a row they refuse still uses up its AutoNumber, as ACE's does (measured).</param>
-    /// <param name="reference">The caller's check of the row's references to other tables' rows, run once the row is
-    /// written and before its keys go into the indexes, where ACE refuses a missing parent (measured: the refused row
-    /// has taken its page).</param>
+    /// <param name="reference">The caller's check of the reference the row makes through one of the table's
+    /// relationships — a logical index whose <see cref="LogicalIndexDef.ForeignKeyType"/> is outgoing — returning why
+    /// the row is refused, or null. Run for each relationship once the row is written, as the row's key is about to go
+    /// into that relationship's index, the indexes ahead of it having theirs: where ACE looks the parent up and
+    /// refuses a missing one (measured: the refused row has taken its page and the index pages ahead).</param>
     public void Insert(object?[] values, object?[]? defaults = null, IReadOnlyList<int>? order = null,
-        Action<object?[]>? validate = null, Action<object?[]>? reference = null) =>
+        Action<object?[]>? validate = null, Func<object?[], LogicalIndexDef, string?>? reference = null) =>
         Write(() => new RowInserter(Channel, Definition).Insert(values, updateIndexes: true, defaults, order, validate, reference));
 
     /// <summary>Every column but the calculated ones — what rewriting or deleting a row reads of it. A calculated
@@ -231,29 +306,83 @@ public sealed class Table
     // mutable mask passed to GetRow still creates a fresh decoder on every call.
     private bool[] StoredColumns => field ??= DecodeOnly(Definition.Columns.Where(c => !c.IsCalculated).Select(c => c.Index));
 
+    /// <summary>What rewriting a row that sets <paramref name="set"/>, or deleting one (null), reads of it:
+    /// <see cref="StoredColumns"/> without the Memo and OLE columns it does not set, unless an index has them or the
+    /// table has a calculated column, whose expression may read them. ACE's
+    /// <c>UPDATE</c> reads no long value its <c>SET</c> does not name, and its <c>DELETE</c> none it cannot lock: beside
+    /// another user's lock on a chain's first page the one goes ahead at once and the other deletes the row and leaves
+    /// the chain (measured, locking.md §4).</summary>
+    /// <param name="set">The columns the rewrite sets, or null for a delete.</param>
+    /// <param name="rules">The columns the caller reads besides, to hold the row to rules of its own that the table
+    /// does not check — a statement's <c>CHECK</c>s and required columns, and the columns it names: read whatever
+    /// they are.</param>
+    internal bool[] ReadToWrite(IReadOnlySet<int>? set, IEnumerable<int>? rules = null)
+    {
+        _unsetLongValues ??= Definition.Columns.Any(c => c.IsCalculated) ? [] : [.. Definition.Columns
+            .Where(c => c.Type is JetDataType.Memo or JetDataType.Ole
+                && !Definition.Indexes.Concat(Definition.RealIndexes).Any(i => i.Columns.Any(k => k.Column.Index == c.Index)))
+            .Select(c => c.Index)];
+        bool[] read = _unsetLongValues.Length == 0 ? StoredColumns
+            : set is null || !_unsetLongValues.Any(set.Contains) ? _storedButLongValues ??= Without(StoredColumns, _unsetLongValues)
+            : Without(StoredColumns, [.. _unsetLongValues.Where(c => !set.Contains(c))]);
+        if (rules is null) return read;
+        read = (bool[])read.Clone();
+        foreach (int column in rules) read[column] = true;
+        return read;
+
+        static bool[] Without(bool[] mask, int[] columns)
+        {
+            bool[] without = (bool[])mask.Clone();
+            foreach (int column in columns) without[column] = false;
+            return without;
+        }
+    }
+
+    private int[]? _unsetLongValues;
+    private bool[]? _storedButLongValues;
+
     /// <summary>Rewrites the row at <paramref name="id"/> in place with new values (row id preserved).
-    /// <paramref name="changedColumns"/> are the columns that actually changed — an unchanged memo/OLE column
-    /// keeps its stored descriptor (no re-materialise), a changed one has its old LVAL pages reclaimed. Every row
-    /// this table object updates is built in one buffer, as ACE builds a statement's (RowCodec's <c>Encode</c>); a
-    /// statement opens its own.</summary>
-    public void Update(RowId id, object?[] values, IReadOnlySet<int> changedColumns)
+    /// <paramref name="setColumns"/> are the columns the caller sets — an <c>UPDATE</c>'s are those its <c>SET</c>
+    /// names — whether or not the value it gives one is the value the row holds; a column whose value differs counts
+    /// as set too. A memo/OLE column not set keeps its stored descriptor (no re-materialise); one set is written
+    /// again and has its old LVAL pages reclaimed. Every row this table object updates is built in one buffer, as ACE
+    /// builds a statement's (RowCodec's <c>Encode</c>); a statement opens its own.</summary>
+    /// <remarks>What is written follows the columns set, not the bytes that change, as ACE's <c>UPDATE</c> does
+    /// (measured, locking.md §4): the row's page, though the row comes out as it was; then, for each index on a column
+    /// set, in the table's index order, the leaf holding the row's entry, every page from the root down to it locked
+    /// on the way; then each entry whose key changed is moved. Each such index counts a key moved, changed or not
+    /// (<see cref="MoveIndexEntry"/>).
+    /// <para><paramref name="reference"/> is the caller's check of the reference the row makes through one of the
+    /// table's relationships, as <see cref="Insert"/>'s is, returning why the row is refused, or null: run for each
+    /// relationship whose index has a column set — the others are not checked, as ACE checks only the foreign keys an
+    /// <c>UPDATE</c> names — once the row's page and every such index's path are locked, and before the entry of that
+    /// relationship's index is moved, where ACE looks the parent up (measured).</para></remarks>
+    public void Update(RowId id, object?[] values, IReadOnlySet<int> setColumns,
+        Func<object?[], LogicalIndexDef, string?>? reference = null)
     {
         Write(() =>
         {
-            bool[] stored = StoredColumns;
+            Channel.CatalogRewrite.RowUpdated();
+            bool[] stored = ReadToWrite(setColumns);
             object?[] original = GetRow(id, SeekDecoder(stored)) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
-            var changed = new HashSet<int>(changedColumns);
+            var set = new HashSet<int>(setColumns);
             for (int i = 0; i < values.Length; i++)
-                if (i < stored.Length && !stored[i]) continue;   // a calculated result: never read
+                if (i < stored.Length && !stored[i]) continue;   // a calculated result, a long value not set: never read
                 else if (original[i] is byte[] oldBytes && values[i] is byte[] newBytes
                     ? !oldBytes.AsSpan().SequenceEqual(newBytes) : !Equals(original[i], values[i]))
-                    changed.Add(i);
+                    set.Add(i);
 
-            new RowInserter(Channel, Definition).Update(id, values, changed,
-                _updateBuffer ??= new byte[Channel.Format.PageSize]);
-            foreach (IndexDef index in Definition.RealIndexes
-                .Where(i => i.Columns.Any(c => changed.Contains(c.Column.Index))))
+            var writer = new RowInserter(Channel, Definition);
+            writer.Update(id, values, set, _updateBuffer ??= new byte[Channel.Format.PageSize]);
+            IndexDef[] indexes = [.. Definition.RealIndexes.Where(i => i.Columns.Any(c => set.Contains(c.Column.Index)))];
+            var tree = new IndexTree(Channel, Definition);
+            foreach (IndexDef index in indexes)
+                tree.RewriteEntry(index, original, id);
+            foreach (IndexDef index in indexes)
+            {
+                if (reference is not null) writer.CheckReferences(index, values, reference, gained: null);
                 MoveIndexEntry(index, original, values, id);
+            }
         });
     }
 
@@ -262,14 +391,15 @@ public sealed class Table
         Update(id, values, new HashSet<int>(System.Linq.Enumerable.Range(0, values.Length)));
 
     /// <summary>Moves a row's entry in one index when its key changes (remove old key, add new; row id
-    /// unchanged), and counts the move in the index's statistics as ACE does. Used by UPDATE of an indexed
-    /// column.</summary>
+    /// unchanged), and counts a move in the index's statistics as ACE does, whether or not the key changed
+    /// (<see cref="RowInserter.CountKeyMoved"/>). Used by UPDATE of an indexed column.</summary>
     internal void MoveIndexEntry(IndexDef index, object?[] oldValues, object?[] newValues, RowId id)
     {
         new IndexTree(Channel, Definition).MoveEntry(index, oldValues, newValues, id);
-        // An IGNORE NULL index the row was absent from never counted it, so has nothing to count out.
+        // An IGNORE NULL index the row was absent from never counted it, so has nothing to count out. A table opened
+        // for a statement has its moves counted as the statement ends, as its deleted rows are (Delete).
         if (!(index.IgnoreNulls && IndexTree.HasNullKey(index, oldValues)))
-            new RowInserter(Channel, Definition).CountKeyMoved(index);
+            new RowInserter(Channel, Definition).CountKeyMoved(index, atStatementEnd: _locked);
     }
 
     /// <summary>Whether <paramref name="values"/>' key already exists in <paramref name="index"/> for a row
@@ -277,13 +407,13 @@ public sealed class Table
     public bool HasDuplicateKey(IndexDef index, object?[] values, RowId excludeRow) =>
         new IndexTree(Channel, Definition).KeyExists(index, values, excludeRow.Packed);
 
-    /// <summary>Soft-deletes the row at <paramref name="id"/> (row bytes kept, slot flagged; TDEF row count
-    /// decremented), removing every index entry before reclaiming the row.</summary>
+    /// <summary>Deletes the row at <paramref name="id"/>: its space reclaimed, its entry removed from every index, its
+    /// long values freed and the table's counts lowered (<see cref="RowInserter.Delete"/>).</summary>
     public void Delete(RowId id)
     {
         Write(() =>
         {
-            object?[] values = GetRow(id, StoredColumns) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
+            object?[] values = GetRow(id, SeekDecoder(ReadToWrite(null))) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
             // Only a table with a complex column has values elsewhere to remove, so only it asks MSysComplexColumns:
             // on a file whose registry is damaged, ACE deletes from any other table as usual (measured).
             IEnumerable<ComplexColumn> complexColumns = Definition.Columns.Any(c => c.Type == JetDataType.Complex)
@@ -299,11 +429,9 @@ public sealed class Table
                     && Convert.ToInt32(link, System.Globalization.CultureInfo.InvariantCulture) == recordId).ToList())
                     flat.Delete(flatId);
             }
-            foreach (IndexDef index in Definition.RealIndexes)
-                RemoveIndexEntry(index, values, id);
             // A table opened for a statement has its rows counted as the statement ends; a complex column's flat table,
             // opened here, counts each as it goes (RowInserter.Delete).
-            new RowInserter(Channel, Definition).Delete(id, atStatementEnd: _locked);
+            new RowInserter(Channel, Definition).Delete(id, values, atStatementEnd: _locked);
         });
     }
 
@@ -312,10 +440,6 @@ public sealed class Table
     /// column's flat rows included, which ACE leaves too: the caller keeps to tables that no relationship names as
     /// its parent and that hold no CHECK constraint.</summary>
     public void Truncate() => Write(() => new RowInserter(Channel, Definition).Truncate());
-
-    /// <inheritdoc cref="RowInserter.CountKeysBeforeRefusal"/>
-    public void CountKeysBeforeRefusal(IndexDef refusing, object?[] values) =>
-        new RowInserter(Channel, Definition).CountKeysBeforeRefusal(refusing, values);
 
     private void Write(Action action)
     {
@@ -341,32 +465,33 @@ public sealed class Table
     /// it reads a row, and whether its <c>FROM</c> <paramref name="joins"/> more than one source. Refused on a read-only
     /// database with ACE's message for an <c>UPDATE</c>.</summary>
     /// <remarks>The table is opened for writing, as ACE opens it (<see cref="LockForWrite"/>); through a join, the
-    /// statement rewrites the catalog's definition page as it ends (<see cref="PageChannel.RewriteCatalogAtStatementEnd"/>).</remarks>
+    /// statement rewrites the catalog's definition page as it ends (<see cref="CatalogRewrite.UpdateThroughJoin"/>).</remarks>
     public void BeginUpdate(bool joins)
     {
-        Channel.RefuseIfReadOnly(ReadOnlyWrite.Row);
         LockForWrite(TableUse.Update);
-        if (joins) Channel.RewriteCatalogAtStatementEnd();
+        Channel.RefuseIfReadOnly(ReadOnlyWrite.Row);
+        if (joins) Channel.CatalogRewrite.UpdateThroughJoin();
     }
 
     /// <summary>States that a <c>DELETE</c> is about to remove rows of this table, its target, before it reads a row.
     /// Refused on a read-only database with ACE's message for a <c>DELETE</c>.</summary>
-    /// <remarks>The table is opened for writing, as ACE opens it (<see cref="LockForWrite"/>).</remarks>
+    /// <remarks>The table is opened for writing, as ACE opens it (<see cref="LockForWrite"/>) — by a read-only user
+    /// too, whose statement is refused once the table is open, as ACE's is (measured: its <c>UPDATE</c>, <c>DELETE</c>
+    /// and <c>INSERT</c> take the table's read byte, deny-write lock and table-write byte and then fail, the locks kept
+    /// to the end of a transaction).</remarks>
     public void BeginDelete()
     {
-        Channel.RefuseIfReadOnly(ReadOnlyWrite.RowDelete);
         LockForWrite(TableUse.Delete);
+        Channel.RefuseIfReadOnly(ReadOnlyWrite.RowDelete);
     }
 
-    /// <summary>Runs <paramref name="reference"/>, the caller's check of the references a row about to be rewritten by
-    /// <see cref="Update(RowId, object?[], IReadOnlySet{int})"/> makes to other tables' rows, on
-    /// <paramref name="values"/>, its new values — as <see cref="Insert"/> runs its <c>reference</c> check of a row it
-    /// inserts (<see cref="PageChannel.CheckReferences"/>).</summary>
-    public void CheckReferences(object?[] values, Action<object?[]> reference)
-    {
-        ArgumentNullException.ThrowIfNull(reference);
-        Channel.CheckReferences(reference, values);
-    }
+    /// <summary>States that rows of this table are about to be looked for as the children of a row of a relationship's
+    /// parent that a statement deletes or re-keys — the table holding the relationship's foreign key.</summary>
+    /// <remarks>The table is opened for writing, as ACE opens each child table to look, whether or not a child is then
+    /// found or a cascade writes one, and keeps it open so to the end of the transaction (measured, locking.md §4:
+    /// <i>The parent's side</i>); refused, with the table's name empty in ACE's error
+    /// (<see cref="TableUse.Children"/>).</remarks>
+    public void BeginChildSearch() => LockForWrite(TableUse.Children);
 
     /// <summary>The table's write locks (<see cref="PageChannel.LockTable"/>), taken by each write, and by a statement
     /// for its target before it reads a row (<see cref="BeginUpdate"/>, <see cref="BeginDelete"/>): ACE opens the table
@@ -376,10 +501,6 @@ public sealed class Table
     /// the statement — or <see cref="TableUse.Write"/>.</summary>
     private void LockForWrite(TableUse use = TableUse.Write)
     {
-        if (_locked) Channel.LockTable(Definition.DefinitionPage, Name, use);
+        if (_locked) Channel.LockTable(Definition.DefinitionPage, Name, use, out _);
     }
-
-    /// <summary>Removes a deleted row's entry from one index.</summary>
-    internal void RemoveIndexEntry(IndexDef index, object?[] values, RowId id) =>
-        new IndexTree(Channel, Definition).DeleteEntry(index, values, id);
 }

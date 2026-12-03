@@ -41,10 +41,13 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > relationship and key) is held once. `ALTER TABLE … ADD FOREIGN KEY` reads the same way, checking every existing child row against its
 > parent, so it registers one condition for the relationship: while it survives, every child row still has its
 > parent. ACE gets the same guarantee by holding both tables exclusively until the transaction ends. Between Jet
-> users the child's check is met earlier, as ACE meets it: the check takes the shared byte on the parent's index
-> page holding the key and holds it to the transaction's end, so the other connection's `DELETE` of the parent is
-> refused at the statement with 3218, and the child's `INSERT` beside an uncommitted parent `DELETE` with 3624
-> (locking.md §4); the read set stays, for connections that take no locks. A savepoint rollback drops the conditions recorded after it, and their keys, along with the writes that
+> users the child's check is met earlier, as ACE meets it: the check takes the shared byte on every page of the
+> parent's index its seek of the key goes down and holds them to the transaction's end, so the other connection's
+> `DELETE` or `INSERT` of a parent row is refused at the statement with 3218, and the child's `INSERT` beside an
+> uncommitted parent `DELETE` with 3624 (locking.md §4). A reference checked under those bytes is not recorded in
+> the read set (`PageChannel.CheckReference`, `DependOn`): the bytes hold it, and the commit reads no parent again,
+> as ACE's reads none. The read set stays for connections that take no locks — an exclusive open, off Windows —
+> for a reference whose check could not seek through an index, and for the parent's side, a Jet user's included. A savepoint rollback drops the conditions recorded after it, and their keys, along with the writes that
 > needed them.
 > Schema-changing commits also advance a shared per-file catalog generation; other open
 > connections invalidate their parsed table/relationship/view caches on the next catalog access, while ordinary
@@ -67,8 +70,9 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > during a multi-page batch, and what a kill while a slot holds `00 00` leaves for the next open. The values
 > themselves are measured: a multi-page batch writes `00 00`, the pages, then the user's counter plus one; a
 > one-page batch writes the page then counter plus one only. LibRed now does the **registration** (on Windows):
-> a shared or read-only open takes a user number in the `.laccdb` exactly as ACE does — the group-0 and group-1
-> bytes, the 64-byte record — and its close deregisters it and deletes the file when nobody else is connected
+> a shared or read-only open takes a user number in the lock file exactly as ACE does — the group-0 byte, the
+> group-1 byte in row-level locking mode, the 64-byte record — and its close deregisters it and deletes the file,
+> which any other user's handle on it refuses
 > (`JetUserRegistration`, one per `PageChannel`: every connection is a Jet user of its own, see "Connections of
 > one process" below). And it does the **commit slots**: `PageChannel.PublishBatch`, which every publication goes through —
 > a commit's overlay and a write outside a transaction alike — writes appended pages, then `00 00` before two or
@@ -82,7 +86,11 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > the point its commit baseline is recorded, so the baseline is read under the lock; outside one, inside the
 > one-page publication — with ACE's exclusive range on the `.laccdb` handle, and lets go after the batch that
 > writes it has ended with its slot write, or when the transaction, or the savepoint frame that first wrote it, is
-> rolled back. The baseline map is the record of what is held (a page with a baseline is a locked page). The OS
+> rolled back. An index page a write goes through on its way down to an entry is locked the same and joins the
+> overlay as the file has it (`PageChannel.LockOnTheWay`), so it is held and let go as a written page is and no
+> batch writes it; and a page an `UPDATE` writes for a row it matched, or for an index on a column it names, is
+> one the commit writes though it is as committed (`WritePage`'s `rewrite`, noted in `_changed` as a changed page
+> is) — both as ACE does (locking.md §4). The baseline map is the record of what is held (a page with a baseline is a locked page). The OS
 > lock belongs to the channel's own lock-file handle: `JetUserRegistration` counts the channel's holders of each
 > lock — its transaction, its statement, a result being read — under a lock of its own, takes the range when the
 > count leaves zero and releases it when it returns there. A refused lock is retried as ACE retries it (21
@@ -107,7 +115,7 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > committed that wrote something is not run again — the commit cannot be undone, and a second run would do it twice
 > — and the exception stands; a commit that left every page as committed stops nothing. A write
 > into another file through `IN` externaldatabase is part of the statement that reaches it
-> (`PageChannel.StatementsFrom`): a stale read met there is that statement's, it is not run again on its own, and
+> (its channel shares that database's `StatementScope`): a stale read met there is that statement's, it is not run again on its own, and
 > the statement's run keeps nothing a failure keeps in any file it is writing — its own database's or the external
 > one's, wherever the stale lock was taken — since the whole statement is run again and counts its rows again. A caller writing through the Core API outside every scope cannot be
 > re-run and sees the exception, and neither is a scope Core opens for itself — a close's writes. And it takes **ACE's table locks**: `JetDatabase.OpenTable` — where
@@ -121,12 +129,17 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > the statement, the outermost `ReadConsistent`/`WriteExclusive` scope, as does every lock outside a transaction.
 > An `UPDATE` and a `DELETE` take their target's write locks before reading a row (`Table.BeginUpdate`,
 > `Table.BeginDelete`), as ACE holds a table whose `UPDATE` matched nothing; an `INSERT` opens its target for
-> writing (`JetDatabase.BeginInsert`). The channel's lock table
+> writing (`JetDatabase.BeginInsert`); a relationship's child table is opened for writing as a parent row's
+> children are looked for (`Table.BeginChildSearch`). A read-only user's statement opens its target the same way
+> and is refused once it has. Outside a statement the Core API is DAO's recordset: a read or enumeration takes the
+> table's read byte for itself (`OpenResult`), is refused as `OpenRecordset` is, and is closed by the rollback of
+> a transaction it began in; a write opens the table as an updatable recordset does (`TableUse.Write`). The channel's lock table
 > (`JetUserRegistration`) carries every lock by region and page with its shared and exclusive holder counts, and
-> takes a table's exclusive lock over the channel's own shared byte, as ACE's upgrade. The per-frame lock count
+> takes a page's exclusive lock over the channel's own shared byte as ACE's upgrade; a table's design lock is
+> always the single range, its first lock of the table, as ACE's is. The per-frame lock count
 > `Transaction` keeps says which of the transaction's locks earlier statements took: a design change of a table
-> the transaction wrote in an earlier statement, or one a result of the connection's own is still reading, is
-> refused at once with 3211 (`PageChannel.InUseByThisConnection`), as ACE refuses it on shared and exclusive
+> the transaction wrote in an earlier statement — or, through the Core API with no statement, wrote at all — or
+> one a result or an enumeration of the connection's own is still reading, is refused at once with 3211 (`ConnectionLocks.InUseByThisConnection`), as ACE refuses it on shared and exclusive
 > opens alike — so every channel keeps these lists, registered or not, and only the OS locks are a registered
 > user's. A table lock newly taken after another user's slot moved throws
 > `StaleReadException` too, and the statement's scope re-runs every statement — reads included — in a new scope,
@@ -142,10 +155,11 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > allocator's one read of the global maps, locks their holder page first for every caller that may change them
 > (a take from the run already reserved changes no map and locks nothing). Held to the end of the transaction, but
 > for the global maps' pages in an explicit transaction: a statement that succeeds there, having changed the maps
-> only by taking pages (bits cleared in place, `PageAllocator.TakenOnly`), publishes those pages as a batch of their
-> own as it returns, drops them from the overlay and lets them go (`PageChannel.PublishAheadOfCommit`), as ACE
-> writes page 1 and lets it go about 500 ms after an `INSERT`. The allocator records the pages so taken; a rollback,
-> of the transaction or to a savepoint, frees those its undone writes took and keeps the rest of the run
+> only by taking pages (bits cleared in place, `PageAllocator.TakenOnly`), drops those pages from the overlay as it
+> returns and leaves them waiting to be written, locked (`PageChannel.PublishAheadOfCommit`; the waiting batch, §5):
+> written and let go about 500 ms after it, as ACE writes page 1 and lets it go about 500 ms after an `INSERT`. The allocator records the pages so taken; a rollback,
+> of the transaction or to a savepoint, leaves those its undone writes took for the session's next look at the
+> maps and keeps the rest of the run
 > (`PageAllocator.RollBackTo`). Maps the transaction freed a page in, grew or converted stay in the overlay to
 > `COMMIT`. In the same batch go the TDEF pages the transaction has changed only in counters — the offsets
 > `KeepThroughRollback` recorded: each is published as its committed image with the AutoNumbers drawn (the counters
@@ -156,18 +170,44 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > `LockForUpdate` of the page — an `INSERT`, a `DELETE`, a design lock (`LockTable`), a write — and its `COMMIT`
 > (`PublishTransaction`, before the conflict check) lock it again, read it as the file has it, and rebuild the
 > overlay image on top: each counter as its change since the image published added to the file's value, every
-> other byte the transaction left as published taken from the file (`PageChannel.Rebased`), the kept counters moved
-> with it; a write made from the image before that is rebuilt the same way. So another user's AutoNumber and
+> other byte the transaction left as published taken from the file (`TdefCounters.Rebased`), the kept counters moved
+> with it (`TdefCounters.Move`); a write made from the image before that is rebuilt the same way. So another user's AutoNumber and
 > another user's row count stay, as ACE's `COMMIT` keeps them (measured). A savepoint rollback that drops the page
 > from the overlay leaves the file's page, and writes a kept counter onto it as a change, not a value. A TDEF page
 > changed in more than counters, a catalog table's, and one a rollback to an open savepoint would put an image of
-> back, stay in the overlay to `COMMIT`. A rollback's frees and the close-time merge lock page 1 up front and read it under
-> the lock, never refusing. Pages appended past the end of the file are the user's own (the map gave them); a
-> zero page appended only to keep the file contiguous is not written once the file reaches it, and growth and a
-> failed publication's cut-back are measured against the file. A chained long value is read under the shared byte on
-> its first page, held for the statement; an `UPDATE` or `DELETE` of one locks the old chain's first page
-> exclusively for the statement. A query's table read locks are its own, not its transaction's: they pass to its
-> result and go when the result's reader is closed, before `COMMIT` — see [locking.md §4](../format/locking.md).
+> back, stay in the overlay to `COMMIT`. A **definition page a design change writes** is in the overlay with no
+> region-2 lock at all until the commit (`PageChannel.LockAtCommit`, `LockLeftToCommit`): the table's own, which
+> the design lock keeps every other user from, is locked as any written page is — as the statement ends on its own,
+> at `COMMIT` inside a transaction — and a catalog table's, written for the counts of the rows the change added to
+> or removed from it, is registered as a page published early is (`_publishedEarly`, the image it was counted on),
+> tried once at the commit, and its counting rebuilt on the page as the file has it then; held by another user
+> then, it is dropped from the batch and the counts are left as the file has them. Page 0, written by a statement
+> that raises the format version, is left the same way to where the statement locks it (after the pages its
+> table's version properties take), or to the commit. A statement's row and index counts on a table it opened — the rows an
+> `INSERT` into a table with no AutoNumber added, the rows a `DELETE` removed, a table one emptied, the keys an
+> `UPDATE` moved — are not written as each row goes: `PageChannel.CountAtStatementEnd` keeps them by table, in the
+> order they went, and `PageChannel.WriteCounts` writes each table's in one write as a statement on its own commits,
+> and inside a caller's transaction as that commits (a savepoint's release writes none), the tables a cascade reached
+> before the statement's own and MSysObjects' definition page between them — where ACE locks those pages (measured).
+> A rollback to a savepoint drops its frame's; one a statement's failure caused first counts what the statement had
+> finished with (`JetDatabase.AcceptCounters`), and of a row a `DELETE` was refused at the index entries alone, onto
+> the definition pages for the rollback to keep (`PageChannel.KeepCountsOfFailure`), as ACE's failed `DELETE` and
+> `INSERT` keep them. A rollback locks and writes nothing of the global maps: the pages its undone writes took, a
+> chain a statement gave back and a rewritten definition's old continuation pages wait for the session's next look
+> at the maps (`PageAllocator.Look`: ACE's probe of the other users' bytes, page 1 locked and read under it, the
+> pages set in the free map), which a statement on its own makes as it begins, as one that gave pages back ends and
+> as it fails, a `COMMIT` for what waited before it, and the close — never refusing the statement: a look refused
+> leaves the pages waiting. A page the map has just given the user, past the end of the file or inside it, is its
+> own and is written with no lock; a
+> page it only stepped over to reach one is never written — the batch's one-byte write at the end of its highest
+> new page grows the file over it, as ACE's does — and a failed publication's cut-back is measured against the file. A chained long value is read under the shared byte on
+> its first page, held for the statement — or, read for a row of a result or of an enumeration after the statement
+> returned, while the reading stays on that row; an `UPDATE` or `DELETE` of one takes that byte and then the
+> exclusive lock on top of it, for the statement. A query's table read locks are its own, not its transaction's:
+> they pass to its result and go when the result's reader is closed, before `COMMIT`; the write byte of a table a
+> transaction wrote while a result of the table was open stays with that result when the transaction ends; and a
+> rollback closes the results handed back inside the transaction it rolls back — see
+> [locking.md §4](../format/locking.md).
 > What ships today is the deferred-write overlay, the write-conflict check on commit, process-local page locks,
 > the user registration, the commit slots, ACE's page write locks, its long-value read and write locks, its table
 > locks, its TDEF-first and page-1 discipline for counters and allocation, and page 1 and the AutoNumbers written
@@ -367,24 +407,27 @@ See the deferral note above.
   the clear leaves the Jet "suspect" signal (later, with `JetLockManager`) → repair path. (Measured:
   a user killed inside ACE's ~500 ms deferral after an autocommit `UPDATE` had written nothing — the
   update is lost and the file is not suspect. A kill between the two slot writes of a multi-page
-  batch leaves the slot at `00 00`; what the next open does is not measured.)
+  batch leaves the slot at `00 00`, and every later open — ACE's and LibRed's — is refused with
+  *"Unrecognized database format"*, [locking.md §6](../format/locking.md).)
   With the self-consistent manager, recovery is process-local (no cross-process crash
   interop claimed yet).
 
 ## 5. Flush / commit ordering (matching Jet, staying ACE-safe)
 
-**What ACE does (measured: ACE 16 over OLE DB, Process Monitor).** ACE never forces the OS
-cache to disk — no `FlushFileBuffers` on a statement, on an explicit `COMMIT`, or at close —
-and it opens the file without write-through. Its durability is the OS file cache plus the
-commit-byte protocol, nothing more. What its settings change is only *when* the write
-reaches the OS:
+**What ACE does (measured: ACE 16 over OLE DB, its file calls traced).** ACE forces the OS
+cache to disk on a timer alone — `FlushFileBuffers` at the first of the connection's 5-second
+ticks that comes 2 seconds or more after its last batch, and never on a statement, on an
+explicit `COMMIT`, or at close ([locking.md §6](../format/locking.md)) — and it opens the file
+without write-through. Its durability is the OS file cache, that flush and the commit-byte
+protocol, nothing more. What its settings change is only *when* the write reaches the OS:
 
 | Setting (registry default) | Effect |
 | --- | --- |
-| `ImplicitCommitSync` = **no** | A lone statement's writes are issued *after* the statement returns — deferred, and flushed to the OS when the next statement starts or the timeout fires |
-| `UserCommitSync` = **yes** | An explicit `BEGIN…COMMIT` writes its pages inside `COMMIT`, before it returns |
-| `FlushTransactionTimeout` = **500 ms** | How long a deferred write waits; overrides `SharedAsyncDelay` (50) and `ExclusiveAsyncDelay` (2000) |
-| `PageTimeout` = **5000 ms** | How long another user's cached pages may stay stale |
+| `ImplicitCommitSync` = **no** | A lone statement's writes are issued *after* the statement returns — its pages wait, locked, and are written when the wait is over or sooner by the connection's next statement on its own, its `COMMIT`, `ROLLBACK` or close. Set to yes, they are written inside the statement (measured) |
+| `UserCommitSync` = **yes** | An explicit `BEGIN…COMMIT` writes its pages inside `COMMIT`, before it returns. Set to no, the `COMMIT` returns with its pages waiting as a lone statement's do (measured) |
+| `FlushTransactionTimeout` = **500 ms** | How long a waiting batch waits (measured: set to 1500, 1511 ms); at 0 it is `SharedAsyncDelay` (50 ms; measured), on a shared connection |
+| `PageTimeout` = **5000 ms** | The period of the connection's read of the commit slots (measured: set to 2000, every 2 s) |
+| `LockRetry` = **20**, `LockDelay` = **100 ms** | How many times a refused lock is tried again, and the wait between two attempts (measured: 5 gives 6 attempts; 300 gives attempts 311 ms apart) |
 
 Two orderings hold in every mode, and they are the ones that matter for concurrency:
 
@@ -398,19 +441,73 @@ Two orderings hold in every mode, and they are the ones that matter for concurre
   the slot (`00 00`), the pages, the slot (counter + 1) ([page-00 §2.2](../format/page-00-database.md)). An
   explicit transaction writes nothing at all until its commit — apart from an `INSERT`'s
   TDEF page (its AutoNumber only) and page 1 (the run it reserved), written about 500 ms after the `INSERT`
-  ([locking.md §5](../format/locking.md)). LibRed writes both as the statement returns.
-- File growth is a 1-byte write at the last byte of the new page, then the page itself;
-  newly appended pages are written before a multi-page batch's leading slot write.
+  ([locking.md §5](../format/locking.md)), or in the `COMMIT`'s batch when that comes first.
+- File growth is a 1-byte write at the last byte of the highest new page, then the new pages
+  themselves; new pages — appended, or taken from the free pages inside the file — are written
+  before a multi-page batch's leading slot write.
+- A `COMMIT` writes every page its transaction changed, one changed back included.
 
-**What LibRed does.** The same, deliberately: a commit publishes every overlay page to the
-OS under the publish lock, and neither a commit nor a close forces them to disk. An
-autocommit statement writes its pages immediately rather than deferring them — stricter
-than ACE's default, and the deferral is what the engine-settings work would add. Each publication is one
+**What LibRed does.** The same, deliberately: a commit publishes every page its transaction
+changed to the OS under the publish lock, and neither a commit nor a close forces them to disk —
+the channel's 5-second tick does, as ACE's (`PageChannel.FlushAtNextTick`). Each publication is one
 batch with ACE's slot writes around it (`PageChannel.PublishBatch`, [locking.md §6](../format/locking.md)):
 the closing slot write goes to the OS at once, and with it everything the batch wrote. Never
 leave a header pointing at pages the OS has not been given. No structure is written that
 Access cannot parse — the commit-byte table and lock offsets are the only
 concurrency-visible state, exactly as Jet uses them.
+
+**The waiting batch** ([locking.md §5](../format/locking.md); `JetEngineSettings` holds ACE's settings under ACE's names).
+The overlay has a second stage. A transaction's pages are private to it in the overlay until it commits; a
+statement's own transaction — an implicit commit, `CommitTransaction(flush: false)` — then commits them not to the
+file but into the channel's **waiting batch** (`PageChannel.PublishLater`): the page images, the images of them the
+file holds, and the page write locks, which stay held. The transaction is over — its table locks go, its allocator
+and counter state are the session's — and only the writing is left. Until it is done:
+
+- **the channel reads the batch before the cache** (`ReadPage`, `ReadCommittedPageOrNull`, the parse cache, the page
+  count), so the connection reads what it wrote and a transaction it begins derives its pages from the images that
+  wait; the shared cache and the file still hold the pages as they were, which is all another connection of the
+  process, or another user, can read;
+- **it is written** (`WriteWaiting`: one `PublishBatch`, then the locks) by the channel's one-shot timer when the
+  wait is over (`FlushTransactionTimeout` from the last time a page joined it), by the connection's next statement on
+  its own as it begins (`Statement`), by a read through the Core API with no statement open (a recordset opened), in
+  the batch of its `COMMIT` (`PublishNow` writes what waits under the transaction's pages) and of anything else
+  written at once — a design change, a `ROLLBACK`'s kept counters, the look — and at close;
+- **what else waits with it**: the early write of a transaction (`PublishAheadOfCommit`), what a failed statement
+  keeps (the second of `RollbackTransaction`'s two batches), and locks that only wait to be let go
+  (`UnlockLater`: a statement's long-value locks, a result's row bytes, a foreign key's bytes).
+
+Thread-safety rests on the publish gate. The batch is added to only by the connection's thread holding the gate
+exclusively (a commit), and written only under that gate — by the connection's thread, by the timer's, or by the
+thread of another connection of the process whose statement holds the gate while it waits for a lock
+(`WaitRefused` → `PageCache.WriteDue`, which first sets the cache's images of the pages aside so that the waiting
+statement's lock of one of them compares what it read with what is there now, as after another user's commit). A
+reading statement that waits for a lock lets the shared gate go for each wait (`PageCache.Yield`) and counts as
+having met another user's commit when a batch was published meanwhile. So a statement never runs while its own
+connection's batch is being written: its start writes the batch itself, or waits for the thread that is. Outside
+the gate the connection's thread only reads the batch, which no thread changes once another may read it — but for
+its parses (a concurrent map) and its locks to let go (`_waitingGate`) — and the stream's position and the page
+codec are shared with the writing thread under `_io`.
+
+A write of the waiting batch that fails leaves it waiting, its page locks held. A thread with nobody to tell — the
+timer's, or another connection's whose statement holds the gate while it waits for a lock — tries once
+(`WriteWaitingUntold`): nothing leaves that thread, nothing of what the write failed with is kept, and no such
+thread tries again (`PageBatch.Tried`). Whatever takes the batch next makes the write again on the caller's thread
+and fails with what it meets then: the connection's next statement on its own (`WriteWaiting`), and its `COMMIT` or
+`ROLLBACK`, whose own batch carries what waits (`PublishNow`) — ACE's 3046 text where the file refused the bytes
+(`locking.md` §6). Another connection is told nothing: it finds the batch's pages locked. A page that joins what waits starts the wait,
+and the timer's one attempt, again. A close makes its writes (`PageChannel.Closing`): a transaction left open is
+rolled back — its rollback's batch carries what waits, and refused with it the close makes no batch of its own,
+the allocator not having been put back — then what waits, then the database's own batch, which carries what still waits, or what
+waits again when there is none — two attempts, as ACE's close makes (`locking.md` §6) — and what the file refuses
+both times is lost with the connection, the batch that was to carry it not written, nothing reported
+(`PageChannel.IsFileRefusal`: a refusal by a lock on the bytes, the file left as it was — never a failure of
+another kind, nor a batch that could not be taken back). The close then lets go of everything — the open
+transaction's locks, the timers, the file, the registration, the shared cache and lock manager — each whatever the
+one before it met, once, whichever thread calls it first, and reports afterwards what its steps met.
+
+A shared open that is no Jet user (off Windows) commits straight to the file: its commit is checked against the
+other connections' only as it publishes (below), and a batch refused after its statement had returned would have
+nobody to tell. An exclusive open has no other connection, and waits as ACE's does.
 
 ## 6. Phased implementation plan
 
@@ -482,12 +579,13 @@ don't move.
   file), so no two of its statements wait on each other. Against another user — another process's, or another
   connection of this one with a transaction open — two writers each holding a page the other wants do not
   deadlock forever: each waits out ACE's retries (about 2 s) and fails with 3218, as ACE itself does.
-- **`.ldb`/`.laccdb` lifecycle** — measured for the `.laccdb` (created by the first shared user,
-  deleted by a user that closes cleanly and finds no other; left behind by a kill and reused —
-  [locking.md](../format/locking.md)); the `.ldb` of an `.mdb` is not measured. LibRed follows the
-  `.laccdb` lifecycle on Windows (a shared open creates or reuses it, the last close deletes it when alone, an
-  exclusive open creates none), and takes the `.ldb` beside an `.mdb` the same way, unmeasured. When the lock file
-  cannot be created or opened it carries on unregistered — what ACE does then is not measured.
+- **`.ldb`/`.laccdb` lifecycle** — measured ([locking.md §1](../format/locking.md)): the lock file is named by
+  the database's format (`.laccdb` for an ACE file, `.ldb` for a Jet one, whatever the database's extension),
+  created by the first shared user, deleted by every user that closes — the delete going through only when no
+  other handle is open on it — and left behind by a kill and reused. LibRed follows it on Windows (a shared open
+  creates or reuses it, every close tries the delete, an exclusive open creates none). When the lock file cannot
+  be opened the database is opened as ACE then opens it: read-only when access to it is denied, exclusively when
+  another process holds it, and a read-only open is refused (3050).
 
 ## 8. Connections of one process
 
@@ -507,25 +605,27 @@ left other processes seeing one user where ACE shows two.
 What the channels of a process still share:
 
 - **The page cache** (`PageCache`, one per file per process), and with it the publish gate. A connection
-  therefore reads another's commit on its next statement, where an ACE connection reads it at its 5-second
-  refresh. The cache watches the commit slots for the whole process: a slot one of its own channels writes is
+  therefore reads another's batch on its next statement after the batch is written — a `COMMIT`'s at once, a
+  statement's own commit once its wait is over (§5: until then only the connection that made it reads it) —
+  where an ACE connection reads it at its 5-second refresh. The cache watches the commit slots for the whole process: a slot one of its own channels writes is
   noted as seen, so only another process's commit drops the cache.
 - **The publish gate.** One writing statement at a time per file per process, held through a refused lock's
   retries. So a connection waiting on a page another connection of the process holds in an open transaction
   cannot be overtaken by that connection's `COMMIT` on another thread: the `COMMIT` waits for the statement to
   fail. ACE behaves the same (measured: the `COMMIT` returned when the waiting `UPDATE` had failed with 3218).
-  And because nothing in the process commits while a statement holds the gate, a lock one connection takes after
-  another connection let go needs no re-read: what the statement read through the shared cache is what that
-  connection committed.
+  No connection of the process commits while a statement holds the gate; what can be written under it is another
+  connection's waiting batch, by the waiting statement's own thread between its attempts (`PageCache.WriteDue`),
+  with the images the cache held of its pages set aside first — so the lock the statement then takes compares the
+  page it read with the page as written, as after another user's commit (§5).
 
 The commit-time comparison of each overlay page with the committed image it was derived from
 (`PublishTransaction`) is unchanged. Between registered connections it no longer decides anything for a page that
 was in the file — the page's lock was taken before its baseline was read — and it remains the only arbiter where
-there is no Jet user: off Windows, and when the lock file cannot be opened. (An exclusive open is alone on its
+there is no Jet user: off Windows. (An exclusive open is alone on its
 file: `FileShare.None` refuses a second channel.) There, connections stay optimistic among themselves, and the
 transaction that commits second is refused with a write conflict.
 
-A user number is taken per open, and the lock file has 255: a process holding more connections than that on one
-file leaves the rest unregistered (what ACE does there is not measured). `LibRed.Ado` does not pool connections,
+A user number is taken per open, and the lock file has 255: with every one taken a further open is refused with
+ACE's 3239, "Too many active users.", after ACE's wait of about 1.5 s (measured). `LibRed.Ado` does not pool connections,
 so a closed connection gives its number back at once, as an ACE connection does with or without OLE DB pooling
 (measured).

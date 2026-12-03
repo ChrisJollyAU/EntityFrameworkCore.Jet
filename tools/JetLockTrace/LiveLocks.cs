@@ -258,13 +258,13 @@ public static class LiveLocks
     }
 
     /// <summary>
-    ///     Resolves the database path and the lock file beside it; reports and returns false when the database is
-    ///     missing or has an extension Jet/ACE does not lock.
+    ///     Resolves the database path and the lock file beside it, which the database's format names; reports and
+    ///     returns false when the database is missing.
     /// </summary>
     private static bool TryLocateLockFile(string database, out string databasePath, out string? lockPath)
     {
         databasePath = Path.GetFullPath(database);
-        lockPath = JetLockFile.PathFor(databasePath);
+        lockPath = null;
 
         if (!File.Exists(databasePath))
         {
@@ -272,12 +272,8 @@ public static class LiveLocks
             return false;
         }
 
-        if (lockPath is null)
-        {
-            Console.Error.WriteLine($"'{databasePath}' is not a .accdb, .accde, .mdb or .mdw file.");
-            return false;
-        }
-
+        using var file = new FileStream(databasePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        lockPath = JetLockFile.PathFor(databasePath, JetFormatBase.Detect(file).IsAccdb);
         return true;
     }
 

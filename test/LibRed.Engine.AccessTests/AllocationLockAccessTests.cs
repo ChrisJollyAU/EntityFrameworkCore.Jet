@@ -44,6 +44,8 @@ public class AllocationLockAccessTests
                 var engine = new QueryEngine(database);
                 engine.ExecuteNonQuery("CREATE TABLE T (Id AUTOINCREMENT PRIMARY KEY, Who TEXT(10), A MEMO)");
                 engine.ExecuteNonQuery("INSERT INTO T (Who) VALUES ('first')");
+                // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §5).
+                LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(database);
 
                 using OleDbConnection ace = AceTestDatabase.Open(path);
                 Assert.Equal(1, Count(ace));
@@ -84,6 +86,8 @@ public class AllocationLockAccessTests
                 var engine = new QueryEngine(database);
                 engine.ExecuteNonQuery("CREATE TABLE T (Id AUTOINCREMENT PRIMARY KEY, Who TEXT(10), A MEMO)");
                 engine.ExecuteNonQuery("INSERT INTO T (Who) VALUES ('first')");
+                // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §5).
+                LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(database);
                 using OleDbConnection ace = AceTestDatabase.Open(path);
                 Assert.Equal(1, Count(ace));
 
@@ -217,6 +221,151 @@ public class AllocationLockAccessTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // The table's definition page held by a third handle (ACE 16, measured): an INSERT into a table whose AutoNumber is
+    // random, and into one with a complex column — its id a counter of the definition page's — locks the definition page
+    // first and waits for it as a sequential AutoNumber's does, 21 attempts, then 3218; one into a table whose key is a
+    // replication id (a GUID column ADOX makes with Jet OLEDB:AutoGenerate) tries the page once, last, and goes ahead, as
+    // a table with no AutoNumber does. LibRed's do the same. A random AutoNumber's counter moves on by one for each id
+    // drawn, ACE's and LibRed's alike.
+    [Fact]
+    public void With_the_definition_page_held_an_INSERT_waits_for_a_random_AutoNumber_and_a_complex_id_and_not_for_a_replication_id()
+    {
+        object? daoEngine = AceTestDatabase.CreateDaoEngine();
+        Type? adoConnection = Type.GetTypeFromProgID("ADODB.Connection"), adoxCatalog = Type.GetTypeFromProgID("ADOX.Catalog"),
+            adoxTable = Type.GetTypeFromProgID("ADOX.Table");
+        Assert.SkipWhen(daoEngine is null || adoConnection is null || adoxCatalog is null || adoxTable is null,
+            "DAO, ADODB or ADOX is not registered in this process.");
+        string path = TemporaryDatabase.CopyPath(Northwind, "libred-alloclock-ace-");
+        try
+        {
+            // TR: a random AutoNumber; TC: a multi-value column; TG: a replication id. SQL DDL makes none of the last two.
+            dynamic dao = ((dynamic)daoEngine!).OpenDatabase(path);
+            dynamic random = dao.CreateTableDef("TR");
+            dynamic randomId = random.CreateField("Id", 4);   // dbLong
+            randomId.Attributes = 16;                          // dbAutoIncrField
+            random.Fields.Append(randomId);
+            random.Fields.Append(random.CreateField("V", 4));
+            dao.TableDefs.Append(random);
+            dao.TableDefs["TR"].Fields["Id"].DefaultValue = "GenUniqueID()";
+            dynamic complex = dao.CreateTableDef("TC");
+            complex.Fields.Append(complex.CreateField("Id", 4));
+            complex.Fields.Append(complex.CreateField("V", 4));
+            complex.Fields.Append(complex.CreateField("Tags", 104));   // dbComplexLong
+            dao.TableDefs.Append(complex);
+            dao.Close();
+            string provider;
+            using (OleDbConnection probe = AceTestDatabase.Open(path)) provider = probe.ConnectionString;
+            dynamic ado = Activator.CreateInstance(adoConnection!)!;
+            ado.Open(provider);
+            dynamic catalog = Activator.CreateInstance(adoxCatalog!)!;
+            catalog.ActiveConnection = ado;
+            dynamic guid = Activator.CreateInstance(adoxTable!)!;
+            guid.Name = "TG";
+            guid.ParentCatalog = catalog;
+            guid.Columns.Append("Id", 72);   // adGUID
+            guid.Columns["Id"].Properties["Jet OLEDB:AutoGenerate"].Value = true;
+            guid.Columns.Append("V", 3);     // adInteger
+            catalog.Tables.Append(guid);
+            ado.Close();
+            AceTestDatabase.ReleaseAbandonedComObjects();
+
+            using (JetDatabase database = JetDatabase.Open(path, readOnly: false))
+            {
+                var engine = new QueryEngine(database);
+                using OleDbConnection ace = AceTestDatabase.Open(path);
+                using LibRed.IO.JetLockFile third = LibRed.IO.JetLockFile.Open(LibRed.IO.JetLockFile.PathFor(path)!, createIfMissing: false);
+                foreach ((string table, bool waits) in ((string, bool)[])[("TR", true), ("TC", true), ("TG", false)])
+                {
+                    int tdef = database.Catalog.FindTable(table)!.DefinitionPage;
+                    (long offset, long length) = LibRed.IO.JetLockLayout.ExclusiveRange(LibRed.IO.JetLockRegion.WriteRead, tdef, 3);
+                    Assert.True(third.TryLock(offset, length), $"{table}'s definition page is held.");
+                    var clock = Stopwatch.StartNew();
+                    if (waits)
+                    {
+                        Assert.Equal("3218", Assert.Throws<OleDbException>(() => Exec(ace, $"INSERT INTO {table} (V) VALUES (1)")).Errors[0].SQLState);
+                        Assert.InRange(clock.ElapsedMilliseconds, 1900, 10_000);
+                        clock.Restart();
+                        Assert.Equal(CurrentlyLocked, Assert.Throws<InvalidOperationException>(
+                            () => engine.ExecuteNonQuery($"INSERT INTO {table} (V) VALUES (2)")).Message);
+                        Assert.InRange(clock.ElapsedMilliseconds, 1900, 10_000);
+                    }
+                    else
+                    {
+                        Exec(ace, $"INSERT INTO {table} (V) VALUES (1)");
+                        Assert.InRange(clock.ElapsedMilliseconds, 0, 1500);
+                        clock.Restart();
+                        Assert.Equal(1, engine.ExecuteNonQuery($"INSERT INTO {table} (V) VALUES (2)"));
+                        Assert.InRange(clock.ElapsedMilliseconds, 0, 1500);
+                    }
+
+                    third.Unlock(offset, length);
+                }
+
+                // The random AutoNumber's counter: one more for ACE's row, and one more for LibRed's.
+                int counter = database.Catalog.FindTable("TR")!.DefinitionPage;
+                int before = LastAutoNumber(path, counter);
+                // ACE's statement is kept a second and more clear of its deferred write for the INSERT INTO TG above: a
+                // statement ACE begins sooner after its last deferred write went out is left unwritten by its timer in
+                // about half the runs, to its next statement or its close, and one begun a second or more after is
+                // written about 510 ms after it (measured, ACE alone, the file calls traced: unwritten in 24 runs of 43
+                // begun 9 to 980 ms after the write, written in 29 of 29 begun 991 ms to 2.5 s after).
+                LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(database);
+                Thread.Sleep(AceWritesOnTime);
+                Exec(ace, "INSERT INTO TR (V) VALUES (3)");
+                Thread.Sleep(1000);   // ACE's write, about 500 ms after the INSERT
+                Assert.Equal(before + 1, LastAutoNumber(path, counter));
+                Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO TR (V) VALUES (4)"));
+                LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(database);
+                Assert.Equal(before + 2, LastAutoNumber(path, counter));
+
+                // The complex id (0x1C) is written early inside a transaction, the row count (0x10) left to COMMIT, and
+                // a ROLLBACK keeps it — ACE's (measured: 2 to 3 about 500 ms after the INSERT, the row count still 2;
+                // 5 after two more; still 5 after the ROLLBACK) and LibRed's alike. ACE's early write is its timer's, and
+                // comes as surely as its write above: the INSERT is kept as clear of ACE's last deferred write.
+                int ids = database.Catalog.FindTable("TC")!.DefinitionPage;
+                (int id, int rows) = (Counter(path, ids, 0x1C), Counter(path, ids, 0x10));
+                Thread.Sleep(AceWritesOnTime);
+                using (OleDbTransaction transaction = ace.BeginTransaction())
+                {
+                    using (OleDbCommand insert = ace.CreateCommand())
+                    {
+                        insert.Transaction = transaction;
+                        insert.CommandText = "INSERT INTO TC (V) VALUES (5)";
+                        insert.ExecuteNonQuery();
+                    }
+
+                    Thread.Sleep(1000);   // ACE's early write, about 500 ms after the INSERT
+                    Assert.Equal((id + 1, rows), (Counter(path, ids, 0x1C), Counter(path, ids, 0x10)));
+                    transaction.Rollback();
+                }
+
+                Assert.Equal((id + 1, rows), (Counter(path, ids, 0x1C), Counter(path, ids, 0x10)));
+                engine.ExecuteNonQuery("BEGIN TRANSACTION");
+                Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO TC (V) VALUES (6)"));
+                LibRed.Core.Tests.TestDatabases.AwaitPageFree(path, ids);   // LibRed's early write, about 500 ms after
+                Assert.Equal((id + 2, rows), (Counter(path, ids, 0x1C), Counter(path, ids, 0x10)));
+                engine.ExecuteNonQuery("ROLLBACK");
+                Assert.Equal((id + 2, rows), (Counter(path, ids, 0x1C), Counter(path, ids, 0x10)));
+            }
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // How long after ACE's last deferred write its next statement is begun, for ACE's timer to write that one too.
+    private const int AceWritesOnTime = 1500;
+
+    // The AutoNumber counter (0x14 of an ACE-format definition page) as the file has it.
+    private static int LastAutoNumber(string path, int tdef) => Counter(path, tdef, 0x14);
+
+    private static int Counter(string path, int tdef, int at)
+    {
+        byte[] counter = new byte[4];
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        stream.Seek(tdef * 4096L + at, SeekOrigin.Begin);
+        stream.ReadExactly(counter);
+        return BitConverter.ToInt32(counter);
+    }
+
     // A long value that takes more pages than one run of 32 holds, so the INSERT reserves a run of its own.
     private const int RunOfPagesLength = 160_000;
 
@@ -228,6 +377,8 @@ public class AllocationLockAccessTests
         engine.ExecuteNonQuery("CREATE TABLE T (Id AUTOINCREMENT PRIMARY KEY, Who TEXT(10), A MEMO)");
         engine.ExecuteNonQuery("CREATE TABLE U (Id AUTOINCREMENT PRIMARY KEY, Who TEXT(10), A MEMO)");
         engine.ExecuteNonQuery("INSERT INTO T (Who) VALUES ('first')");
+        // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §5).
+        LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(engine.Database);
     }
 
     private static void AceInsertInto(OleDbConnection ace, string table, OleDbTransaction? transaction = null)
@@ -273,9 +424,12 @@ public class AllocationLockAccessTests
                     try
                     {
                         for (int i = 1; i <= Rows; i++)
+                        {
                             LibRedRetrying(log, clock, $"insert {i}", () => engine.ExecuteNonQuery(memo
                                 ? $"INSERT INTO T (Who, A) VALUES ('libred', {LibRedMemo})"
                                 : "INSERT INTO T (Who) VALUES ('libred')"));
+                            LibRedLetsGo(i);
+                        }
                     }
                     catch (Exception e) { libRedFailure = e; }
                 }) { IsBackground = true };
@@ -421,6 +575,10 @@ public class AllocationLockAccessTests
     {
         if (row % 10 == 0) Thread.Sleep(700);
     }
+
+    // And so LibRed's statements, which keep their page locks until the next starts as ACE's do: every tenth row it
+    // pauses past the deferral too.
+    private static void LibRedLetsGo(int row) => AceLetsGo(row);
 
     private static void LibRedRetrying(ConcurrentQueue<string> log, Stopwatch clock, string what, Action statement)
     {

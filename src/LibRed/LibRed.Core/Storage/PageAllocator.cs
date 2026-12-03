@@ -17,9 +17,9 @@ namespace LibRed.Storage;
 /// allocates them: they were released by a session that has not yet merged them back into the free map. Both
 /// maps are located only through their page-0 pointers, row included — page 1 rows 0 and 1 where ACE creates
 /// them, but ACE follows the pointers wherever they lead (docs/format/page-05-usage-maps.md §9.1).
-/// Freed pages take one of two routes, as ACE's do: <see cref="Free"/> makes a page reusable at once, and
-/// <see cref="Release"/> holds it until <see cref="ReturnReleasedPages"/> runs when the handle closes — and puts it in
-/// the free map, or, with another user connected, in the released map.
+/// Freed pages take one of two routes, as ACE's do (<see cref="Release"/>): to the free map the next time the session
+/// looks at the maps with no other user connected (<see cref="Look"/>), or held until <see cref="ReturnReleasedPages"/>
+/// runs when the handle closes — and puts them in the free map, or, with another user connected, in the released map.
 /// </remarks>
 internal sealed class PageAllocator
 {
@@ -31,31 +31,38 @@ internal sealed class PageAllocator
     private Dictionary<(int Row, int Page), (int Start, byte Bits)> _groups = [];
     private Dictionary<(int Row, int Page), int> _otherGroups = [];
     private Dictionary<(int Row, int Page), (int Page, int Held)> _dataGroups = [];
-    private List<int> _heldUntilCommit = [];
     // The pages the open transaction has taken out of the global free map in a publication of its own ahead of COMMIT
     // (PageChannel's early publication of the maps, locking.md §5), in the order published: their bits are clear in the
     // committed map because of this session, not another user. A rollback gives back those its undone writes had taken.
     private readonly List<int> _takenEarly = [];
+    // The pages this session is to set in the global free map the next time it looks at the maps (Look): those the
+    // undone writes of a rollback had taken, and a chain's a committed statement gave back that could not go at once.
+    // Clear in the free map and in no table's map: nothing uses them, and a look that is refused leaves them here.
+    private readonly List<int> _pending = [];
+    // Whether pages have been given back — pending above, or held to close (PageChannel.ReleaseAtClose) — since the
+    // session last looked at the maps.
+    private bool _lookDue;
 
     /// <summary>Session allocation state captured with a transaction or savepoint's page images. <c>TakenEarly</c> is
     /// how many pages the transaction had taken in an early publication then.</summary>
     internal sealed record AllocationState(int Start, uint Bits, int BitmapSlot, Dictionary<(int Row, int Page), int> Owners,
         Dictionary<(int Row, int Page), (int Start, byte Bits)> Groups, Dictionary<(int Row, int Page), int> OtherGroups,
-        Dictionary<(int Row, int Page), (int Page, int Held)> DataGroups, List<int> HeldUntilCommit, int TakenEarly);
+        Dictionary<(int Row, int Page), (int Page, int Held)> DataGroups, int TakenEarly);
 
     internal AllocationState State =>
         new(_reservationStart, _reservationBits, _bitmapSlot, new(_owners), new(_groups), new(_otherGroups), new(_dataGroups),
-            [.. _heldUntilCommit], _takenEarly.Count);
+            _takenEarly.Count);
 
     /// <summary>
     /// Rolls the session's allocation back to <paramref name="state"/>, as ACE rolls back a transaction: all of it
     /// but the shared reservation, which a rollback does not give back. The pages the undone writes took from the
-    /// reservation go to the global free map rather than back into it — held to close instead when another user is
-    /// connected or page 1 is refused past the retries — and what it still holds stays held, its bits clear (measured).
+    /// reservation are not taken again and not given back here: ACE's rollback locks and writes nothing, and gives them
+    /// to the global free map the next time the session looks at the maps (<see cref="Look"/>) — so they wait in
+    /// <see cref="_pending"/> — and what the reservation still holds stays held, its bits clear (measured).
     /// Called once the undone writes are discarded, so the global map is again the one
     /// <paramref name="state"/> was taken with — but for the pages taken since in an early publication (see
     /// <see cref="TakenEarly"/>), which are clear in it because this session took them: those the reservation and the
-    /// groups still hold stay held, and the rest, taken for the undone writes, go back to the free map.
+    /// groups still hold stay held, and the rest, taken for the undone writes, wait with the others.
     /// </summary>
     internal void RollBackTo(AllocationState state)
     {
@@ -76,25 +83,23 @@ internal sealed class PageAllocator
         _groups = new(state.Groups);
         _otherGroups = new(state.OtherGroups);
         _dataGroups = new(state.DataGroups);
-        _heldUntilCommit = [.. state.HeldUntilCommit];
 
         // What the undone writes took — from the reservation they started with, and of the pages taken early those the
-        // reservation and the groups no longer hold — goes to the free map at once, as from a statement alone
-        // (FreeWhileAlone); with another user connected, or page 1 refused past the retries, it is held to close, as
-        // ACE's close then puts it in the free map, or the released map beside another user, or — page 1 refused still
-        // — in neither (measured). What the reservation holds that the restored map shows free is reserved again.
+        // reservation and the groups no longer hold — waits for the session's next look at the maps (Look), which
+        // gives it to the free map; a close beside another user puts it in the released map (measured). What the
+        // reservation holds that the restored map shows free is reserved again.
+        // A page waiting from a rollback before this one that the restored map shows free was taken from a reservation
+        // this rollback has undone the taking of: it is free already, and waits for nothing.
+        _pending.RemoveAll(page => FreeBit(page, free) == true);
         uint taken = state.Start == start ? state.Bits & ~bits : state.Bits;
-        List<int> undone = [];
         for (int bit = 0; bit < 32; bit++)
         {
             if ((taken & 1u << bit) == 0) continue;
-            undone.Add(state.Start + bit);
+            GiveBackAtLook(state.Start + bit);
             takenEarly.Remove(state.Start + bit);
         }
-        undone.AddRange(takenEarly.Order().Where(page => !Reserved(page) && !_groups.Values.Any(g => LowestHeld(g, page) == page)));
-        if (undone.Count != 0 && !FreeWhileAlone(() => undone.ForEach(Free), refuseStale: false))
-            foreach (int page in undone) Release(page);
-        (free, released) = ReadGlobalMaps(claim: false);
+        foreach (int page in takenEarly.Order().Where(page => !Reserved(page) && !_groups.Values.Any(g => LowestHeld(g, page) == page)))
+            GiveBackAtLook(page);
         for (int bit = 0; bit < 32; bit++)
         {
             if ((bits & ~before & 1u << bit) == 0) continue;
@@ -115,23 +120,24 @@ internal sealed class PageAllocator
     }
 
     /// <summary>Locks the global maps' holder pages ahead of a rollback to <paramref name="state"/> that will change
-    /// them — one whose shared reservation differs from <paramref name="state"/>'s, so that <see cref="RollBackTo"/>
-    /// frees what the undone writes took from it, or reserves pages again, or one that has taken pages early since —
-    /// while the transaction is still open to hold them (<see cref="ReadGlobalMaps"/>). The rollback reads the maps
+    /// them — one that reserves pages again (<see cref="RollBackTo"/>): the shared reservation holds pages
+    /// <paramref name="state"/>'s did not, taken in the undone writes and in no early publication, so that the maps as
+    /// restored show them free — while the transaction is still open to hold them (<see cref="ReadGlobalMaps"/>). Any
+    /// other rollback locks nothing, as ACE's locks nothing (measured). The rollback reads the maps
     /// only after this, so a lock taken after another user committed only drops the cache. Refused past ACE's retries,
     /// it is left to each write of the rollback to wait for the page as it comes, as a write outside a transaction does.</summary>
     internal void LockGlobalMapsFor(AllocationState state)
     {
-        if (state.Start == _reservationStart && state.Bits == _reservationBits && state.TakenEarly == _takenEarly.Count) return;
+        uint added = _reservationBits & ~(state.Start == _reservationStart ? state.Bits : 0);
+        for (int i = state.TakenEarly; i < _takenEarly.Count; i++)
+            if (_takenEarly[i] >= _reservationStart && _takenEarly[i] < _reservationStart + 32)
+                added &= ~(1u << (_takenEarly[i] - _reservationStart));
+        if (added == 0) return;
         try { ReadGlobalMaps(claim: true, refuseStale: false); }
         catch (Exception e) when (e is InvalidOperationException or InvalidDataException) { }   // the rollback meets it
     }
 
     internal PageAllocator(PageChannel channel) => _channel = channel;
-
-    // How many rounds of retries a close alone on the file makes for page 1 before it gives up (ReturnReleasedPages):
-    // three, as ACE's (measured).
-    private const int CloseRounds = 3;
 
     /// <summary>
     /// Allocates a fresh page by growing the file by one page, returning its number. Jet also
@@ -305,6 +311,7 @@ internal sealed class PageAllocator
         EnsurePhysicalAllocation(page);
         _groups[holder] = (start, (byte)(bits & ~(1 << (page - start))));
         _owners[owner.Value] = page;
+        _channel.Taken(page);
         return page;
     }
 
@@ -382,27 +389,17 @@ internal sealed class PageAllocator
         if (owner is { } pointer) _owners[pointer] = page;
         if (!reserve && owner is { } groupOwner)
             _groups[groupOwner] = (first, (byte)(reservation & ~(1u << (page - first))));
+        _channel.Taken(page);
         return page;
     }
 
-    /// <summary>Returns unused owner-private group pages, and the pages held until commit, at statement commit;
-    /// shared reservations survive.</summary>
+    /// <summary>Returns unused owner-private group pages at statement commit; shared reservations survive.</summary>
     internal void ReturnGroups()
     {
         foreach (var group in _groups.Values) ReturnGroup(group, toReservation: false);
         _groups.Clear();
         _otherGroups.Clear();
         _dataGroups.Clear();
-        ReturnHeldUntilCommit();
-    }
-
-    /// <summary>Returns the pages held until commit (<see cref="Release"/>) to the free map: at statement commit, and as a
-    /// definition written outside a transaction is written (<see cref="TableDefinition.WriteParts"/>), that write being
-    /// its own commit.</summary>
-    internal void ReturnHeldUntilCommit()
-    {
-        foreach (int page in _heldUntilCommit) Free(page);
-        _heldUntilCommit.Clear();
     }
 
     /// <summary>Returns an owner group's held pages to the free map — or, with <paramref name="toReservation"/>, to
@@ -433,16 +430,14 @@ internal sealed class PageAllocator
         if (materialize) EnsurePhysicalAllocation(page);
         _reservationBits &= ~(1u << (page - _reservationStart));
         if (owner is { } reservedOwner) _owners[reservedOwner] = page;
+        _channel.Taken(page);
         return page;
     }
 
     /// <summary>Returns a page to the global free-pages map now (sets its bit), so it can be reused — the
-    /// inverse of <see cref="Allocate"/>. ACE frees this way only a chained long value's pages, when an UPDATE
-    /// replaces the value or a DELETE removes its row, and the page such an UPDATE takes unwritten — and those only in
-    /// a statement on its own with no other user connected and page 1 to be had (<see cref="FreeWhileAlone"/>); every
-    /// other freed page is held, through
-    /// <see cref="Release"/> (page-05 §9.1). It also gives back pages taken and not used: a reservation's, a group's, a
-    /// rollback's.</summary>
+    /// inverse of <see cref="Allocate"/>: under the holder page's lock, at a look at the maps (<see cref="Look"/>) or
+    /// at close (<see cref="ReturnReleasedPages"/>) — every freed page waits for one of them (<see cref="Release"/>;
+    /// page-05 §9.1) — and for pages taken and not used: a reservation's, a group's.</summary>
     public void Free(int page)
     {
         (MapRecord free, MapRecord released) = ReadGlobalMaps();
@@ -491,18 +486,62 @@ internal sealed class PageAllocator
     /// the pages a delete empties: it is not reusable while this handle stays open, and goes back to the global
     /// free map — or, with another user connected, into the released-pages map — only when
     /// <see cref="ReturnReleasedPages"/> runs at close. Inside a transaction it is released
-    /// only if the transaction commits. With <paramref name="untilCommit"/> it is held only until the statement's
-    /// transaction commits, as ACE holds a rewritten definition's old continuation pages — or, outside one, until the
-    /// definition's write ends (<see cref="ReturnHeldUntilCommit"/>).
+    /// only if the transaction commits.
     /// </summary>
-    public void Release(int page, bool untilCommit = false)
+    /// <param name="page">The page.</param>
+    /// <param name="atLook">The page is a chained long value's, given back by the <c>UPDATE</c> that replaced the value
+    /// or the <c>DELETE</c> that removed its row, one such an <c>UPDATE</c> took unwritten, or a rewritten definition's
+    /// old continuation page: it goes to the free map when the session next looks at the maps with no other user
+    /// connected (<see cref="Look"/>) — as the statement ends, when it is a row's statement on its own — rather than
+    /// at close (measured).</param>
+    public void Release(int page, bool atLook = false)
     {
         (MapRecord free, MapRecord released) = ReadGlobalMaps(claim: false);   // only checked: the release is held
         // A page past the end of the file is one taken unwritten, held as Free would have freed it.
         ValidateReusablePage(page, "page being released", free, released,
             page >= _channel.PageCount ? page : _channel.PageCount - 1);
-        if (untilCommit) _heldUntilCommit.Add(page);
-        else _channel.ReleaseAtClose(page);
+        _channel.ReleaseAtClose(page, atLook);
+    }
+
+    /// <summary>Notes that <paramref name="page"/>, which nothing uses and whose bit in the global free map is clear,
+    /// is this session's to set there at its next look at the maps (<see cref="Look"/>).</summary>
+    internal void GiveBackAtLook(int page)
+    {
+        if (!_pending.Contains(page)) _pending.Add(page);
+        _lookDue = true;
+    }
+
+    /// <summary>Notes that pages have been given back that the session holds to close
+    /// (<see cref="PageChannel.ReleaseAtClose"/>): its next look at the maps is due.</summary>
+    internal void LookDue() => _lookDue = true;
+
+    /// <summary>Whether the session has given pages back since it last looked at the maps.</summary>
+    internal bool IsLookDue => _lookDue;
+
+    /// <summary>ACE's look at the global maps once pages have been given back (measured, locking.md §3): its probe of
+    /// the other users' bytes (<see cref="PageChannel.WhileAlone"/>); granted, the maps' holder page locked
+    /// (<see cref="ClaimToGiveBack"/>) and read, the pages waiting (<see cref="GiveBackAtLook"/>) and
+    /// <paramref name="own"/> — the chains the committing statement gave back — set in the free map, and the probe let
+    /// go. The page is written with the open transaction's batch. A look with nothing to set writes nothing. With
+    /// another user connected, or page 1 refused past the retries, nothing is given back and the look stays due: the
+    /// session asks again at each point it looks — as each statement on its own begins, as one that gave pages back
+    /// ends, at a <c>COMMIT</c> and at close.</summary>
+    /// <param name="own">Pages given back by the statement whose transaction is committing, not yet waiting.</param>
+    /// <returns>Whether the look was made; false leaves <paramref name="own"/> with the caller.</returns>
+    internal bool Look(IReadOnlyCollection<int>? own = null)
+    {
+        bool claimed = false;
+        _channel.WhileAlone(() =>
+        {
+            claimed = ClaimToGiveBack(refuseStale: false);
+            if (!claimed) return;
+            foreach (int page in _pending) Free(page);
+            foreach (int page in own ?? []) Free(page);
+        });
+        if (!claimed) return false;
+        _pending.Clear();
+        _lookDue = false;
+        return true;
     }
 
     /// <summary>
@@ -514,16 +553,29 @@ internal sealed class PageAllocator
     /// groups go back to the free map, and the released map is first sized to cover the pages it is to hold or merge
     /// (<see cref="SizeReleasedMap"/>), which can convert it to reference form. A close that holds nothing — an idle
     /// one included — still merges a released map another user's close left, when alone (measured); it writes nothing
-    /// when there is nothing to merge or hold. Page 1 held by another user past ACE's retries — three rounds of them
-    /// alone, one with another user connected — it gives up and writes nothing, the pages it held left in neither map,
-    /// as ACE's close leaves them (measured).
+    /// when there is nothing to merge or hold. Page 1 held by another user past ACE's retries, it gives up and writes
+    /// nothing, the pages it held left in neither map, as ACE's close leaves them (measured).
     /// </summary>
-    public void ReturnReleasedPages()
+    /// <remarks>The calls, as ACE's close makes them (measured, locking.md §3). A session whose look at the maps is
+    /// due (<see cref="Look"/>) looks first — the probe, page 1 under it — and refused looks once more, after
+    /// <paramref name="afterLook"/> has run; an idle one that finds pages in the released map looks once, and refused
+    /// has nothing to do. Any other close locks
+    /// page 1 without the probe, one round of retries. With page 1 held it probes once when it holds a run to give back
+    /// and once when it holds released pages — each of the two when its look was refused — and the last answer decides
+    /// between the free map and the released map. The run goes to the free map whoever is connected.</remarks>
+    /// <param name="afterLook">What the close does between its look and the rest: ACE locks MSysObjects' definition
+    /// page there (<see cref="CatalogRewrite.Close"/>).</param>
+    public void ReturnReleasedPages(Action? afterLook = null)
     {
         SortedSet<int> held = [.. _channel.PagesReleasedAtClose];
-        if (held.Count == 0 && _reservationBits == 0 && _groups.Count == 0
+        bool run = _reservationBits != 0 || _groups.Count != 0;
+        if (held.Count == 0 && _pending.Count == 0 && !_lookDue && !run
             && UsageMap.PagesInRecord(_channel, ReadGlobalMaps(claim: false).Released.Record, rejectBeyond: null,
-                "The global released-pages map").Count == 0) return;
+                "The global released-pages map").Count == 0)
+        {
+            afterLook?.Invoke();
+            return;
+        }
 
         // In the file's exclusive scope, as a writing statement runs: the global maps are read, rewritten and
         // committed with no other connection committing between. Outside it, a statement on another connection
@@ -534,37 +586,31 @@ internal sealed class PageAllocator
             if (ownTransaction) _channel.BeginTransaction();
             try
             {
-                // Page 1 locked before it is read, as ACE locks it at close (locking.md §3): nothing used here was read
-                // before, so a lock taken after another user committed only means reading it afresh. Alone, ACE's probe
-                // of the other users' bytes is held across that lock and read (measured). Refused past the retries, ACE
-                // alone tries again, a round of retries at a time — three rounds, the last without the probe, which it
-                // takes again once it has page 1 — and with another user connected one. Then it closes writing nothing:
-                // the pages it held are in neither map, unusable until a compact, as ACE leaves them (measured).
-                bool? claimedAlone = null;
-                for (int round = 0; round < CloseRounds && claimedAlone is null; round++)
-                {
-                    bool claimed = false;
-                    if (round == CloseRounds - 1)
-                    {
-                        if (ClaimToGiveBack(refuseStale: false)) claimedAlone = _channel.WhileAlone();
-                    }
-                    else if (_channel.WhileAlone(() => claimed = ClaimToGiveBack(refuseStale: false)))
-                        claimedAlone = claimed ? true : null;
-                    else
-                    {
-                        claimedAlone = ClaimToGiveBack(refuseStale: false) ? false : null;
-                        break;
-                    }
-                }
-                if (claimedAlone is not { } alone)
+                bool idle = held.Count == 0 && _pending.Count == 0 && !_lookDue && !run;
+                bool looked = (_lookDue || idle) && Look();
+                afterLook?.Invoke();
+                if (!looked && _lookDue) looked = Look();
+                bool alone = looked;
+                // An idle close that is not alone has nothing to do. Any other without its look locks page 1 now:
+                // refused past the retries, ACE closes writing nothing of it, and the pages it held are in neither
+                // map, unusable until a compact, as ACE leaves them (measured).
+                if (!looked && (idle || !ClaimToGiveBack(refuseStale: false)))
                 {
                     _reservationBits = 0;
                     _owners.Clear();
                     _bitmapSlot = 0;
+                    _pending.Clear();
+                    _lookDue = false;
                     _channel.ClearPagesReleasedAtClose();
                     if (ownTransaction) _channel.CommitTransaction(flush: false);   // writes nothing of page 1
                     return false;
                 }
+                bool unlooked = !looked && _lookDue;
+                if (run || unlooked) alone = _channel.WhileAlone();
+                if (held.Count != 0 || unlooked) alone = _channel.WhileAlone();
+                held.UnionWith(_pending);   // what a look refused left waiting goes with the pages held
+                _pending.Clear();
+                _lookDue = false;
                 (_, MapRecord released) = ReadGlobalMaps(refuseStale: false);
                 // Every bit kept, none bounded by the file: a page past its end is one taken unwritten, or never
                 // materialized (below).
@@ -653,7 +699,13 @@ internal sealed class PageAllocator
         int growth = format.UsageMapInlineGrowthSize;
         int longest = Math.Max(released.Slot.Length, headerSize + (room - headerSize) / growth * growth);
 
-        if (lowest >= start && Covering(start) <= longest)
+        // A record that marks no page, asked for pages wholly past its window, moves its window to them and keeps its
+        // length, as every inline map is re-based (measured: files of 716 to 1,495 pages, the released pages at their
+        // end — start 712, 912, 992, 1,056, 1,216, 1,488, 1,496, the record still 69 bytes); one that marks a page, or
+        // is asked for one inside its window too, keeps its start.
+        bool rebased = lowest >= start + (released.Slot.Length - headerSize) * 8
+            && released.Record[headerSize..].IndexOfAnyExcept((byte)0) < 0;
+        if (lowest >= start && !rebased && Covering(start) <= longest)
         {
             LayMapRecord(released, UsageMap.NewInlineRecord(format, start, Covering(start) - headerSize));
             return;
@@ -965,24 +1017,6 @@ internal sealed class PageAllocator
         return Claim(free.Page, released.Page, refuseStale, JetLockPurpose.GiveBack);
     }
 
-    /// <summary>Gives pages back at once through <paramref name="giveBack"/> — each <see cref="Free"/>d — as ACE does
-    /// from a statement with no other user connected: under ACE's probe of the other users' bytes
-    /// (<see cref="PageChannel.WhileAlone"/>), page 1 locked first (<see cref="ClaimToGiveBack"/>). False, with nothing
-    /// given back, when another user is connected or page 1 is refused past the retries: ACE then goes on and holds the
-    /// pages to close (measured), and so does the caller (<see cref="Release"/>).</summary>
-    /// <param name="giveBack">What gives the pages back.</param>
-    /// <param name="refuseStale">False for a rollback, which reads the maps only after this: page 1 newly locked after
-    /// another user committed then only drops the cache (<see cref="PageChannel.LockForUpdate"/>).</param>
-    internal bool FreeWhileAlone(Action giveBack, bool refuseStale = true)
-    {
-        bool claimed = false;
-        return _channel.WhileAlone(() =>
-        {
-            claimed = ClaimToGiveBack(refuseStale);
-            if (claimed) giveBack();
-        }) && claimed;
-    }
-
     /// <summary>The free-pages and released-pages map pointers, (row, page), as page 0 names them.</summary>
     private ((int Row, int Page) Free, (int Row, int Page) Released) ReadMapPointers(ReadOnlySpan<byte> page0)
     {
@@ -1093,10 +1127,10 @@ internal sealed class PageAllocator
 
     /// <summary>Grows the file to <paramref name="page"/>, materializing every page before it. A page past the end
     /// of the file is free (the growth region), released, or reserved — by this session or, with its free bit
-    /// clear, by another handle's shared reservation or owner group, which is taken from the map before it is
-    /// written (page-05 §9). So a gap is never a malformed map, and is written out as every other is. That a second
-    /// handle meets another's reservation this way is reasoned from the single-session measurements, not measured
-    /// against two ACE handles.</summary>
+    /// clear, by another user's shared reservation or owner group, which is taken from the map before it is
+    /// written (page-05 §9) — as a second ACE user's pages land past the first's reserved, unwritten run (measured).
+    /// So a gap is never a malformed map: its pages join the transaction as zero pages, which its batch never writes
+    /// (<see cref="PageChannel.PublishBatch"/>).</summary>
     private void EnsurePhysicalAllocation(int page)
     {
         // A page past the largest file is in no database: ACE refuses to allocate it and leaves the file as it was

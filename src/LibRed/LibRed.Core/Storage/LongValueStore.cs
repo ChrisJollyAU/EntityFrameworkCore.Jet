@@ -18,6 +18,11 @@ namespace LibRed.Storage;
 /// </remarks>
 public sealed class LongValueStore(PageChannel channel)
 {
+    /// <summary>The table whose rows' long values this store reads, when it reads for one: a chained value read outside
+    /// every statement is read for the row its table's read or result is on
+    /// (<see cref="ConnectionLocks.ReadLongValue{T}"/>).</summary>
+    internal Table? Table { get; init; }
+
     /// <summary>
     /// A pre-built long-value (memo/OLE) in-row descriptor, written verbatim by the row encoder instead of
     /// inlining. Produced by <see cref="LongValueStore"/> when a value is stored on an LVAL page.
@@ -55,7 +60,7 @@ public sealed class LongValueStore(PageChannel channel)
         }
 
         // A chain is read under the reader's lock on its first page, as ACE reads one (locking.md §4).
-        (byte[] chained, IReadOnlyList<int> chainPages) = _channel.ReadLongValue(page, () =>
+        (byte[] chained, IReadOnlyList<int> chainPages) = _channel.Locks.ReadLongValue(page, Table?.ReadingUnder, () =>
         {
             VerifyChainStamp(stamp, page);
             return (ReadChain(page, row, length, out IReadOnlyList<int> read), read);

@@ -189,11 +189,12 @@ test/
 
 tools/
   sortkey-table/        Generates the Windows NLS sort-weight table LibRed's index keys use
-  JetLockTrace/         Decodes ACE .laccdb/.ldb locking from a ProcMon capture; also `probe` (who is
-                        connected), `hold` (take one lock as another user) and `watch` (sample the
-                        commit slots)
-  JetLockScenario/      Drives real ACE over OLE DB one command at a time and marks each step in a
-                        ProcMon trace — for measuring ACE's locking            [Windows + ACE]
+  JetLockTrace/         Decodes ACE .laccdb/.ldb locking from a trace of its file calls — a ProcMon
+                        capture, or JetLockScenario's own; also `probe` (who is connected), `hold`
+                        (take one lock as another user) and `watch` (sample the commit slots)
+  JetLockScenario/      Drives real ACE over OLE DB one command at a time and marks each step in the
+                        trace: a ProcMon capture's, or with `--trace <file.csv>` its own record of
+                        ACE's file calls — for measuring ACE's locking         [Windows + ACE]
   Resources.tt          Resource generation template
 ```
 
@@ -367,7 +368,10 @@ parser: the lexer/parser are pre-generated and committed under `LibRed.Sql/Gramm
 > specification): it registers as a Jet user in the `.laccdb`/`.ldb` beside the database, and is refused the open
 > while another user bars new connections (connection control), and bars them itself through
 > `JetDatabase.BarsNewConnections`; writes its commit slot on
-> page 0 around every batch of page writes; reads the slot table at the start of each statement and drops its
+> page 0 around every batch of page writes; leaves a statement on its own waiting to be written, its page locks
+> held, and writes it about 500 ms after the statement returns — or sooner at the connection's next statement,
+> `COMMIT`, `ROLLBACK` or close — as ACE does (a `COMMIT` and a design change are written inside the call); reads
+> the slot table at the start of each statement and drops its
 > cached pages when another user's slot has moved; takes ACE's exclusive page lock when a statement first changes
 > a page (the table's TDEF page first for an INSERT into a table with an AutoNumber, the global maps' page before
 > reserving pages); and takes
@@ -378,15 +382,17 @@ parser: the lexer/parser are pre-generated and committed under `LibRed.Sql/Gramm
 > - **Where it lives:** `LibRed.Core/IO/JetLockLayout.cs` (the one copy of the lock offsets), `JetLockFile.cs`
 >   (the OS range-lock primitive), `JetUserRegistration.cs` (a connection's user, and the table of the locks it
 >   holds), and the lock and publish paths in `PageChannel` / `PageCache` (`PublishBatch` is the one place a batch
->   and its slot writes go through). One Jet user per connection — per `PageChannel`, each with its own lock-file
+>   and its slot writes go through); beside them `StatementScope.cs` (a statement's stale read and its run-again),
+>   `ConnectionLocks.cs` (the locks a connection holds, and a result's), `TdefCounters.cs`, `CatalogRewrite.cs` and
+>   `JetEngineSettings.cs` (ACE's settings by ACE's names). Locking is Core's alone: the Engine, ADO and EF layers
+>   hold none of it. One Jet user per connection — per `PageChannel`, each with its own lock-file
 >   handle — as each ACE connection is one, two in one process included (measured); the per-file `PageCache` and
 >   its publish gate are still the process's. `ILockManager` / `MonitorLockManager` are only the in-process seam.
 > - **What takes no part:** an exclusive open (no lock file, no range locks — the OS share mode does it, as
->   ACE's does); every non-Windows platform; and a channel whose lock file could not be opened. There LibRed is
->   still a **single-writer** engine, and two processes writing one file corrupt it. Two of those lock files are
->   met as ACE meets them (measured): a read-only `.laccdb` makes a writable shared open read-only, and one another
->   process holds open sharing nothing makes it exclusive; for any other reason the channel stays unregistered and
->   writable.
+>   ACE's does) and every non-Windows platform. There LibRed is still a **single-writer** engine, and two
+>   processes writing one file corrupt it. On Windows no shared open is writable without being a registered user:
+>   a read-only `.laccdb` makes a writable shared open read-only, one another process holds open sharing nothing
+>   makes it exclusive (both measured, as ACE meets them), and any other failure of the lock file refuses the open.
 > - **Inside one process, connections are users of their own:** on a shared open on Windows a page or table one
 >   connection holds in a transaction refuses another connection's *statement* — ACE's retries, then 3218, 3211 or
 >   3008 — exactly as between two ACE connections in one process (measured), and no longer its COMMIT. A
@@ -394,20 +400,24 @@ parser: the lexer/parser are pre-generated and committed under `LibRed.Sql/Gramm
 >   written the table) is refused at once with 3211, on every platform and open mode, as ACE refuses it.
 >   Transactions use a **deferred-write overlay** per `PageChannel`, not an undo log: writes buffer until commit
 >   and publish under a lock, so a reader cannot see another handle's uncommitted pages. Where there is no Jet user
->   (off Windows, no lock file) connections stay optimistic among themselves, and a stale writer fails commit with
+>   (off Windows) connections stay optimistic among themselves, and a stale writer fails commit with
 >   a write-conflict error.
-> - **Still unlike ACE, or unsafe, even on Windows:** inside a transaction LibRed writes the AutoNumbers drawn and
->   page 1 and lets them go as each statement returns, where ACE does about 500 ms after (and holds page 1 when
->   the statement freed, grew or converted a map, and the TDEF page after a design change to it); the
->   connections of one process share a page cache, so one reads another's commit on its next statement where
->   ACE's waits for its 5-second refresh; a refused long-value read fails the whole row, where ACE's fails the long-value column. Read
+> - **Still unlike ACE, or unsafe, even on Windows:** LibRed looks for another user's commit as every statement
+>   begins and runs a statement again when a page it locked late had changed, where ACE reads the commit slots
+>   every 5 s; the connections of one process share a page cache, so one reads another's commit on its next
+>   statement where ACE's waits for its 5-second refresh; a refused long-value read fails the whole row, where
+>   ACE's fails the long-value column; and LibRed's timer always writes a waiting batch, where ACE's leaves about
+>   half of the statements begun within a second of its last deferred write to its next statement or close
+>   (measured; what decides it is not known). Read
 >   `locking.md` and `docs/verification-backlog.md` before relying on any of it — they also list every behaviour
 >   chosen without a measurement.
-> - **Measuring and testing it:** ACE's behaviour is measured from a ProcMon capture decoded by
->   `tools/JetLockTrace`, with `tools/JetLockScenario` driving ACE (the user runs ProcMon). A plain test plays
+> - **Measuring and testing it:** ACE's behaviour is measured from its file calls, decoded by
+>   `tools/JetLockTrace`: `tools/JetLockScenario --trace <file.csv>` drives ACE and records them in-process, and a
+>   ProcMon capture (the user runs ProcMon) does the same from outside. A plain test plays
 >   another user with a second `JetLockFile` handle, guarded to Windows; a test against real ACE goes in the
->   `*.AccessTests` projects. ACE's autocommit statements keep their locks for about half a second after they
->   return, and sometimes until ACE's next statement — a test that waits on an idle ACE will time out.
+>   `*.AccessTests` projects. ACE's deferred write comes about 510 ms after a statement only when that statement
+>   begins a second or more after ACE's previous deferred write; begun sooner, ACE may hold it, locks and all,
+>   until its next statement — a test that waits on ACE's write keeps ACE's statements 1.5 s apart.
 >
 > See `src/LibRed/README.md` for the full statement of what is and isn't safe before designing anything concurrent.
 

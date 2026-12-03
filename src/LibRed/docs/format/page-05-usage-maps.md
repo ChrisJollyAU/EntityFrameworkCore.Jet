@@ -283,35 +283,52 @@ of a dropped table (verified). A free
 made in a transaction that rolls back frees nothing; one that commits stays released even if a later transaction
 on the connection rolls back.
 
-Two kinds of page are freed sooner (verified):
+Three kinds of page are freed sooner (verified): they are set in the free map the next time the session **looks
+at the global maps** with no other user connected ([locking.md §3](locking.md#3-user-registration-region-1)) —
+page 1 locked under the presence probe, the bits set, page 1 written with the batch the look belongs to — and are
+in neither map until then:
 
-- A **chained long value's** pages, when an `UPDATE` replaces the value or a `DELETE … WHERE` removes its row,
-  are set in the free map at once, and later statements on the same connection reuse them; the `UPDATE` that frees
-  them does not. An `UPDATE` replacing a chained value with one that does not chain — null, inline or single-page —
-  first takes the long-value page the next request would get, opening a shared reservation if there is none, and
-  frees it with the old chain without writing it: a page past the end of the file stays unwritten. This is so only
-  for a statement on its own with no other user connected (below). Inside a transaction the chain is held like the
-  rest: its `COMMIT` writes no page 1, and the close frees it; a `ROLLBACK` leaves the row, the chain and both maps
-  as they were.
-- A rewritten definition's **old continuation pages** are set in the free map when the rewriting statement ends,
-  so the statement itself does not reuse them and the next one may.
+- A **chained long value's** pages, when an `UPDATE` replaces the value or a `DELETE … WHERE` removes its row.
+  A statement on its own looks as it ends, so the pages are in the free map with its batch, and later statements
+  on the same connection reuse them; the `UPDATE` that frees them does not. An `UPDATE` replacing a chained value
+  with one that does not chain — null, inline or single-page — first takes the long-value page the next request
+  would get, opening a shared reservation if there is none, and frees it with the old chain without writing it: a
+  page past the end of the file stays unwritten. Inside a transaction no statement looks, and the `COMMIT` writes
+  no page 1 for the chains its statements gave back: they are set in the free map as the session's next statement
+  on its own begins, in a batch of that look's own (page 1, the slot), or at close; a `ROLLBACK` leaves the row,
+  the chain and both maps as they were.
+- A rewritten definition's **old continuation pages**: each rewrite takes new continuation pages, and the old
+  ones are set in the free map as the session's next statement begins — the rewriting statement writes no page 1.
+- The pages **the undone writes of a rollback took** from the session's run — a `ROLLBACK`'s, a nested
+  transaction's, a failed statement's. The rollback locks and writes nothing and the run is not given them back:
+  they are set in the free map at the next look — as the next statement on its own begins, with the next
+  `COMMIT`'s batch, or, for a statement that failed on its own, as it fails.
+
+A look that is refused — another user connected, or page 1 held by another lock holder — leaves them waiting for
+the next, and the close puts what still waits where it puts the pages it holds (below). A page the free map gives
+out again lies inside the file; the session that takes it writes it with no page lock.
 
 **With another user connected, nothing a statement frees reaches the free map** (verified, ACE 16, beside a second
-idle user). Before it gives a chain back, the user tries to lock every other user's group-0 byte
+idle user). Before it gives a page back, the user tries to lock every other user's group-0 byte
 ([locking.md §3](locking.md#3-user-registration-region-1)); refused, it does not lock or write page 1, and the
-chain's pages — and the page an `UPDATE` took unwritten — are held like every other freed page: in neither global
-map, out of the column's maps, their bytes untouched. At that user's close — another user still connected — every
-page it holds is set in the **released-pages map**, the free map is not given them, and the pages already in the
-released map stay there; the shared reservation's unused pages still go to the free map. The last user's close
-merges the released map into the free map and clears it, as below, an idle close included.
+chain's pages — and the page an `UPDATE` took unwritten, a definition's old continuation pages, a rollback's —
+wait: in neither global map, out of the column's maps, their bytes untouched. Once the other user has gone, the
+session's next look sets them in the free map. At that user's close — another user still connected — every
+page it holds or has waiting is set in the **released-pages map**, the free map is not given them, and the pages
+already in the released map stay there; the shared reservation's unused pages still go to the free map. The last
+user's close merges the released map into the free map and clears it, as below, an idle close included — when it
+knows of the pages: an idle user that closes before its 5-second read has seen the other user's close leaves them
+in the released map.
 
 **Page 1 held by another lock holder** (verified, ACE 16, page 1's exclusive write lock held from a handle that is no
 user). Alone, a `DELETE` freeing a chain is granted the probe and refused page 1 for the retries of
-[locking.md §7](locking.md#7-conflicts-and-errors); it goes on without page 1, and the chain is held as with another
-user connected. Its close, alone, tries page 1 in rounds of retries; given page 1, it sets the held pages in the free
-map. Beside another user, a close refused page 1 for one round of retries writes nothing: the pages it held are in
-**neither map**, and the last user's close does not find them — they stay unusable, in no map and out of the column's
-maps, until the file is compacted. A close alone refused page 1 for three rounds of retries gives up the same way.
+[locking.md §7](locking.md#7-conflicts-and-errors); it goes on without page 1, and the chain waits as with another
+user connected: the first look made with page 1 free sets it in the free map. Its close, alone, tries page 1 in
+rounds of retries; given page 1, it sets the pages in the free map. Beside another user, a close refused page 1 for
+one round of retries writes nothing: the pages it held are in **neither map**, and the last user's close does not
+find them — they stay unusable, in no map and out of the column's maps, until the file is compacted. A close alone
+refused page 1 for three rounds of retries — one, when it has only a run to give back — gives up the same way, what
+was left of its run in neither map too.
 
 Measured for each route:
 
@@ -323,24 +340,31 @@ Measured for each route:
 | `DELETE … WHERE` of rows with single-page memos, emptying their pages | neither map | free map | neither map | released map | free map |
 | `DROP TABLE` | neither map | free map | neither map | released map | free map |
 | `DROP INDEX` | neither map | free map | neither map | released map | free map |
-| `DELETE` in a transaction, committed (data pages, or a chain) | neither map, at the `COMMIT` too | free map | neither map | released map | free map |
-| A transaction's `DELETE` that took a page from the run it reserved, rolled back | page 1 written with the run taken; nothing at `ROLLBACK` | the page taken and the rest of the run: free map | as alone | the page taken: released map; the rest of the run: free map | free map |
+| `DELETE` in a transaction, committed (data pages, or a chain) | neither map, at the `COMMIT` too; the chain: free map as the next statement on its own begins | free map | neither map | released map | free map |
+| A transaction's statement that took pages from the run it reserved, rolled back | page 1 written with the run taken; nothing at `ROLLBACK`; the pages taken: free map as the next statement on its own begins, or with the next `COMMIT` | the pages taken (when no statement followed) and the rest of the run: free map | as alone, but nothing at a later statement | the pages taken: released map; the rest of the run: free map | free map |
+| A definition rewritten onto new continuation pages (the old ones) | neither map; free map as the next statement begins | free map | neither map | released map | free map |
 | `DELETE` in a transaction, rolled back (the freed pages) | nothing | nothing | nothing | nothing | nothing |
 
 Any page set in the released-pages map is likewise **never allocated**, and at the last user's close its pages are
 merged into the free map and the map is left empty — by a close that did nothing else, too: one open and close of a
 file whose released map holds a page sets it free and clears the map (verified). Before that merge, the close sizes
-the map to cover every page released. *Unverified:* that a close beside another user sizes it the same way for the
-pages it is to hold — every page measured there already lay inside the record; LibRed sizes it so. An inline record
-that already covers them stays as it is. Otherwise, in order of preference:
+the map to cover every page released; a close beside another user sizes it the same way for the pages it sets in
+it (verified: pages 1,489–1,494 set by a close beside two users in a 69-byte record starting at page 0 — start
+page 1,488, 69 bytes). An inline record that already covers them stays as it is. Otherwise:
 
-- **Lengthen it.** Keeping its start page, the record grows, never shrinks, to the shortest that covers the
-  highest page released: 5 header bytes plus `roundUp(⌈(highest + 1 − start) / 8⌉, 4)` bitmap bytes — page 569
-  gives a 77-byte record, page 728 a 97-byte one. The record grows only while its holder keeps **4 bytes free**,
-  the same limit as the free map's growth below.
-- **Move its window.** When that is too long, the start page becomes the lowest page released rounded down to a
-  multiple of 8, and the record is sized the same way from there — pages 32,819–33,825 released into a 69-byte
-  record starting at page 0 give start page 32,816 and a 133-byte record.
+- **Move its window.** A record that marks no page, asked for pages that all lie past its window, takes the
+  lowest of them rounded down to a multiple of 8 as its start page and keeps its length, as every inline map is
+  re-based (§9): a table's two pages at the end of files of 718, 918, 998, 1,058 and 1,218 pages give start pages
+  712, 912, 992, 1,056 and 1,216 in a record still 69 bytes long. It is then lengthened from there when the pages
+  run on past the moved window — pages 716–717 and 1,320–1,321 give start page 712 and an 85-byte record.
+- **Lengthen it.** A record that marks a page, or is asked for a page inside its window too, keeps its start page
+  and grows, never shrinks, to the shortest that covers the highest page released: 5 header bytes plus
+  `roundUp(⌈(highest + 1 − start) / 8⌉, 4)` bitmap bytes — a table on pages 414–615 gives an 85-byte record from
+  page 0; page 569 a 77-byte record, page 728 a 97-byte one. The record grows only while its holder keeps
+  **4 bytes free**, the same limit as the free map's growth below.
+- **Move its window instead**, when that is too long: the start page becomes the lowest page released rounded
+  down to a multiple of 8, and the record is sized the same way from there — pages 32,819–33,825 released into a
+  69-byte record starting at page 0 give start page 32,816 and a 133-byte record.
 - **Convert it to reference form.** When even the moved window is too long:
   1. the inline record grows at its old start just far enough to cover the highest released page it can reach
      — at most 4,005 bytes beside a 69-byte free map, covering 32,000 pages — and the released pages it covers
@@ -422,17 +446,19 @@ This is allocation policy, not an on-disk requirement; see `docs/design/page-all
 > savepoint rollback; the shared reservation is kept as above, its bits cleared again over the restored map —
 > unless it lies in pages that map has no bit for, having come with map growth the rollback undid, when it goes
 > too (*unverified* against ACE). A shared user writes the reservation's bits ahead of `COMMIT` too, as the
-> statement that took it returns, when all the statement changed of the map is pages taken; a rollback then frees
-> the pages its undone writes took in a write of its own, keeping the rest of the run. Free bits at the current file end are the pre-allocated growth region; LibRed materializes
+> statement that took it returns, when all the statement changed of the map is pages taken; a rollback then writes
+> nothing, the pages its undone writes took waiting for the session's next look (§9.1) and the rest of the run kept. Free bits at the current file end are the pre-allocated growth region; LibRed materializes
 > intervening pages contiguously before returning the selected page — free, released, or reserved, its own
 > session's or, with the free bit clear, another handle's. A session's reservation and an owner's group take
 > pages from the map before they are written (measured: a reservation opened at the end of the file clears its
 > whole window past it, and another owner passes over a group's unwritten held pages). Two users inserting at once
 > each append into a run of their own, with unwritten pages between the runs; reserving a run is a
 > read-modify-write of the global map's holder page under its write lock, re-read once locked
-> ([locking.md §4](locking.md)). An intervening page another user has reserved, and since written, is not written
-> over: LibRed writes such a zero page only while it lies past the file's end. *Unverified:* where one user's run
-> is placed relative to another's.
+> ([locking.md §4](locking.md)). An intervening page — another user's, reserved and perhaps written since — is never
+> written: the file is grown over it by the one-byte write at the end of the highest new page, as ACE grows it
+> ([locking.md §6](locking.md#6-commit-slots-and-page-writes)). A second user's run begins past the window the
+> first reserved, written or not (measured: one user's pages 384–392 appended past another's reserved, unwritten
+> 366–383).
 > Repeated allocations can therefore consume an ACE-authored run
 > of future bits without creating a sparse file. For the same reason a covered page past the end of the file
 > whose bit is clear is never handed out as unused: when nothing eligible is free, the map is grown past every
@@ -458,28 +484,28 @@ This is allocation policy, not an on-disk requirement; see `docs/design/page-all
 >
 > **Release at close.** The frees ACE holds go through `Release`, which keeps the page in a list on the handle
 > — staged with the open transaction, kept on commit, dropped on rollback or on a rollback to a savepoint
-> taken before it. A chained long value's pages, and the page an `UPDATE` took unwritten, go through `Free` at once
-> — after the new value is written, so, as in ACE, the `UPDATE` that frees those pages does not reuse them — only
-> from a statement on its own (not one under a user transaction's savepoint) whose probe of the other users' bytes
-> is granted, held while page 1 is locked and read, and that gets page 1 within the retries
-> (`PageAllocator.FreeWhileAlone`); otherwise they go through `Release`.
-> A rollback beside another user holds the pages its undone writes took, rather than freeing them. Closing a
-> writable `JetDatabase` locks page 1 and, alone, returns the held pages and any already set in the released-pages
-> map to the free map and clears the released map; beside another user it sets the held pages in the released map
+> taken before it. A chained long value's pages, the page an `UPDATE` took unwritten and a rewritten definition's
+> old continuation pages are staged the same way, marked for the free map (`Release(page, atLook: true)`), and the
+> pages a rollback's undone writes took wait in the allocator: each is set in the free map by the session's next
+> look at the maps that is granted (`PageAllocator.Look`), made where ACE makes it — as a statement on its own
+> begins, as an `INSERT`, `UPDATE` or `DELETE` on its own that gave pages back ends, as a statement on its own
+> fails, and at a `COMMIT` for what waited before it. Closing a
+> writable `JetDatabase` makes ACE's calls ([locking.md §3](locking.md#3-user-registration-region-1)) and, alone,
+> returns the held and waiting pages and any already set in the released-pages map to the free map and clears the
+> released map; beside another user it sets them in the released map
 > and leaves the rest of it as it is; either way it first sizes the map as above, gives the reservation back to the
-> free map, and runs in one transaction. A close with nothing held, no reservation and an empty released map writes
-> nothing. Refused page 1 — three rounds of retries alone, the third without the probe, as ACE's, one beside
-> another user — the close writes nothing of the maps and the pages it held, and its reservation's, are left in
-> neither map, as ACE leaves them. A connection that is no Jet user — exclusive, off Windows, no lock file — is alone by definition; two
-> connections of one process are two users and find each other through the probe.
+> free map, and runs in one transaction. A close with nothing held or waiting, no reservation and an empty released
+> map writes nothing. Refused page 1 past the retries, the close writes nothing of the maps and the pages it held,
+> and its reservation's, are left in neither map, as ACE leaves them. A connection that is no Jet user — exclusive,
+> off Windows, no lock file — is alone by definition; two connections of one process are two users and find each
+> other through the probe.
 >
 > **Where LibRed differs from ACE.** A held page lives in the handle, not on disk, until the close — as ACE's
-> does. A rollback alone writes the pages its undone writes took back into the free map at once, where ACE leaves
-> them taken until close; the file ends the same. *Chosen, not measured:* a rewritten definition's old continuation
-> pages beside another user go to the free map at the statement's commit, as alone; a statement that fails beside
-> another user holds the pages its undone writes took, as a rollback does. Page 1's lock refused at close past the
-> retries makes the close throw ACE's 3218 text, its transaction rolled back: the held pages are then in neither map,
-> unreusable until a compact.
+> does. While a look stays refused LibRed asks again as each statement begins, ends or fails, not at the further
+> points inside a statement at which ACE asks; an idle LibRed user's close merges a released map as soon as another
+> user's close has written it, where ACE's merges it only once its 5-second read has seen that close; and a write
+> made through the Core API in a transaction with no savepoint looks as that transaction commits, a caller ACE does
+> not have.
 >
 > **Global-map growth.** The inline growth rule in §9 applies, but ACE leaves **4 bytes free in the
 > holder page** before promoting the global map to reference form. With a 69-byte companion row,

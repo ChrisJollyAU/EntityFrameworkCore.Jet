@@ -139,10 +139,27 @@ public class JetLockFileTests
     [InlineData(@"dir/db.ACCDE", @"dir/db.laccdb")]
     [InlineData(@"dir/db.mdb", @"dir/db.ldb")]
     [InlineData(@"dir/System.mdw", @"dir/System.ldb")]
-    [InlineData(@"dir/db.txt", null)]
+    [InlineData(@"dir/db.accdr", @"dir/db.laccdb")]
+    [InlineData(@"dir/db.accdt", @"dir/db.laccdb")]
+    [InlineData(@"dir/db.txt", @"dir/db.ldb")]   // ACE locks a file of any name: by this name where it has not read it (measured)
+    [InlineData(@"dir/db", @"dir/db.ldb")]
+    [InlineData(@"dir/db.accdb.bak", @"dir/db.accdb.ldb")]
     public void The_lock_file_sits_beside_the_database(string database, string? expected)
     {
         Assert.Equal(expected, JetLockFile.PathFor(database));
+    }
+
+    // Once ACE has read the file, the format names the lock file, whatever the database's extension (measured: an
+    // ACE-format c.dat registers in c.laccdb, a Jet 4 k.txt in k.ldb, h.accdb.bak in h.accdb.laccdb).
+    [Theory]
+    [InlineData(@"dir/c.dat", true, @"dir/c.laccdb")]
+    [InlineData(@"dir/k.txt", false, @"dir/k.ldb")]
+    [InlineData(@"dir/h.accdb.bak", true, @"dir/h.accdb.laccdb")]
+    [InlineData(@"dir/d", true, @"dir/d.laccdb")]
+    [InlineData(@"dir/e.mde", false, @"dir/e.ldb")]
+    public void The_lock_file_of_an_open_database_is_named_by_its_format(string database, bool ace, string expected)
+    {
+        Assert.Equal(expected, JetLockFile.PathFor(database, ace));
     }
 
     [Fact]

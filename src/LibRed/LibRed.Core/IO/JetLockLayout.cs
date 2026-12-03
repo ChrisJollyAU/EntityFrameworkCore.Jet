@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace LibRed.IO;
@@ -31,8 +32,8 @@ internal enum JetLockRegion
 
 /// <summary>
 /// Where Jet/ACE places its byte-range locks on the lock file (<c>.laccdb</c>/<c>.ldb</c>), and the lock file's
-/// per-user records. The one copy of this layout: the lock manager that will share a live file with Access encodes
-/// through it, and <c>tools/JetLockTrace</c> decodes traces through it.
+/// per-user records. The one copy of this layout: <see cref="JetUserRegistration"/>, which shares a live file with
+/// Access, encodes through it, and <c>tools/JetLockTrace</c> decodes traces through it.
 /// </summary>
 /// <remarks>
 /// <para>An offset packs three fields:</para>
@@ -49,14 +50,16 @@ internal enum JetLockRegion
 /// bytes are locked, not by the lock mode.</para>
 /// <para>Region <see cref="JetLockRegion.User"/> is not page-based: it is laid out in groups of
 /// <see cref="UserGroupSize"/> bytes. A connected user holds its byte in group 0 (<see cref="UserByte"/>, the user
-/// array the white paper documents) and its byte in group 1 (<see cref="SessionByte"/>) for the whole session. Group
+/// array the white paper documents) for the whole session, and with it its byte in group 1
+/// (<see cref="SessionByte"/>) while the database is in row-level locking mode — the mode its first user asked for:
+/// an OLE DB connection opened for writing asks for it by default, and a read-only connection, one opened with
+/// <c>Jet OLEDB:Database Locking Mode=0</c> and DAO do not (<c>docs/format/locking.md</c> §3). Group
 /// 5 is connection control (<see cref="ConnectionControlGroup"/>): a user that bars new connections holds its byte
 /// there, and every user connecting tries the whole group. Group 6 (<see cref="ConnectionControlFollowUpGroup"/>) is
 /// tried only by a user that group 5 refused.</para>
 /// <para>The locks lie far past the end of the lock file; nothing in it is really locked, the ranges are pure
-/// semaphores. Measured against ACE 16 over OLE DB with users 1 and 2 only (see <c>tools/JetLockTrace/README.md</c>).
-/// The upper bound of 255 users, and how row-level locking mode places its locks, are from the white paper and
-/// unmeasured.</para>
+/// semaphores. Measured against ACE 16 over OLE DB (see <c>tools/JetLockTrace/README.md</c>), with user numbers 1 to
+/// 5 and 255.</para>
 /// </remarks>
 internal static class JetLockLayout
 {
@@ -81,25 +84,26 @@ internal static class JetLockLayout
     public const int UserGroup = 0;
 
     /// <summary>The group of the <see cref="JetLockRegion.User"/> region in which user <c>n</c> holds byte
-    /// <c>n - 1</c>.</summary>
+    /// <c>n - 1</c> while the database is in row-level locking mode: a connecting user that finds the whole group free
+    /// beside other users holds no byte in it either (measured).</summary>
     public const int SessionGroup = 1;
 
     /// <summary>The group of the <see cref="JetLockRegion.User"/> region that is connection control: user <c>n</c>
     /// barring new connections (ACE's <c>Jet OLEDB:Connection Control</c> set to 1, "no new users") locks the whole
-    /// group, releases it, and holds byte <c>n</c> until it allows them again or closes (measured for user 1, which
-    /// holds <c>0x10000501</c>). Every user connecting tries
-    /// the whole group once it has its user number, and a refusal is what keeps it out
-    /// (<c>docs/format/locking.md</c> §3).</summary>
+    /// group, releases it, and holds byte <c>n</c> until it allows them again or closes (measured for users 1 to 4;
+    /// user 1 holds <c>0x10000501</c>). Every user connecting tries the whole group once it has its user number, and
+    /// a refusal is what keeps it out (<c>docs/format/locking.md</c> §3).</summary>
     public const int ConnectionControlGroup = 5;
 
-    /// <summary>The group of the <see cref="JetLockRegion.User"/> region that a connecting user tries only when
-    /// <see cref="ConnectionControlGroup"/> has refused it: byte 0, and when that is refused too, the byte of each
-    /// user number that has a record in the lock file, from the highest down to 1, <c>n</c> for user <c>n</c>. What
-    /// the group is for, and what holds it in ACE, is not known.</summary>
+    /// <summary>The group of the <see cref="JetLockRegion.User"/> region that a user connecting, or setting
+    /// connection control, tries only when <see cref="ConnectionControlGroup"/> has refused it: byte 0, and when that
+    /// is refused too, the byte of each user number that has a record in the lock file, from the highest down to 1,
+    /// <c>n</c> for user <c>n</c>. What the group is for, and what holds it, is not known: nothing ACE does through
+    /// OLE DB or DAO has been seen to.</summary>
     public const int ConnectionControlFollowUpGroup = 6;
 
-    /// <summary>The highest user number (the white paper's bound; only users 1 and 2 are measured). User numbers run
-    /// from 1.</summary>
+    /// <summary>The highest user number: ACE connects as user 255 when every lower number is taken, and with that
+    /// taken too is refused with 3239, "Too many active users." (measured). User numbers run from 1.</summary>
     public const int MaxUserNumber = 255;
 
     /// <summary>The highest page a window can address: the page field is the 19 bits between the region and the
@@ -140,17 +144,21 @@ internal static class JetLockLayout
         return (PageWindow(region, page) + 1, ExclusiveLengthBase + user);
     }
 
+    /// <summary>What an upgrade's range above the holder's own byte is long, whatever the holder's number.</summary>
+    public const int UpgradeLengthAbove = 255;
+
     /// <summary>The ranges <paramref name="user"/> locks to make the shared byte it holds on <paramref name="page"/>
-    /// exclusive — an upgrade: every other user's byte of the window, bytes 1 to <see cref="ExclusiveLengthBase"/> but
-    /// its own, as the range below its byte (none for user 1) and the range above it. Measured for user 1 only, as
-    /// <c>window + 2</c>, length 255 (<c>docs/format/locking.md</c> §2); the shape for a higher number is that rule
-    /// carried on, not measured.</summary>
-    public static ((long Offset, long Length)? Below, (long Offset, long Length) Above) UpgradeRanges(
+    /// exclusive — an upgrade (<c>docs/format/locking.md</c> §2): first the range above its byte, from
+    /// <c>window + user + 1</c> and always <see cref="UpgradeLengthAbove"/> bytes long, then the range below it, bytes
+    /// 1 to <c>user - 1</c> (none for user 1), and it lets them go in that order (measured for users 1, 2, 3 and 5:
+    /// <c>window + 2</c>, 255 for user 1; <c>window + 6</c>, 255 and then <c>window + 1</c>, 4 for user 5). With the
+    /// user's own byte they cover bytes 1 to <c>user + 255</c>.</summary>
+    public static ((long Offset, long Length) Above, (long Offset, long Length)? Below) UpgradeRanges(
         JetLockRegion region, int page, int user)
     {
         ThrowIfNotUser(user);
         long window = PageWindow(region, page);
-        return (user > 1 ? (window + 1, user - 1) : null, (window + user + 1, ExclusiveLengthBase - user));
+        return ((window + user + 1, UpgradeLengthAbove), user > 1 ? (window + 1, user - 1) : null);
     }
 
     /// <summary>The one byte in group <see cref="UserGroup"/> of the <see cref="JetLockRegion.User"/> region that
@@ -178,7 +186,8 @@ internal static class JetLockLayout
     }
 
     /// <summary>The one byte in group <see cref="SessionGroup"/> of the <see cref="JetLockRegion.User"/> region that
-    /// <paramref name="user"/> holds for its whole session: <c>user - 1</c> into the group.</summary>
+    /// <paramref name="user"/> holds for its whole session in row-level locking mode: <c>user - 1</c> into the
+    /// group.</summary>
     public static long SessionByte(int user)
     {
         ThrowIfNotUser(user);
@@ -194,11 +203,13 @@ internal static class JetLockLayout
     }
 
     /// <summary>The <see cref="UserRecordSize"/> bytes of a user's record: each name in its own
-    /// <see cref="RecordNameSize"/>-byte field, as single-byte characters, ended by a NUL and padded with spaces —
-    /// the shape ACE 16 writes (<c>docs/format/locking.md</c> §1). A name too long for its field is cut to leave room
-    /// for the NUL, and a character outside ASCII is written as <c>?</c>; ACE's handling of either is not
-    /// measured.</summary>
-    public static byte[] UserRecord(string computerName, string securityName)
+    /// <see cref="RecordNameSize"/>-byte field, its bytes as they are — the names in the machine's ANSI code page, as
+    /// ACE has them — ended by a NUL and padded with spaces: the shape ACE 16 writes (<c>docs/format/locking.md</c>
+    /// §1).</summary>
+    /// <exception cref="ArgumentException">A name does not leave room for its NUL: ACE's computer name is what
+    /// <c>GetComputerNameA</c> puts in a 32-byte buffer, and its security names are 20 characters at most
+    /// (measured).</exception>
+    public static byte[] UserRecord(ReadOnlySpan<byte> computerName, ReadOnlySpan<byte> securityName)
     {
         byte[] record = new byte[UserRecordSize];
         WriteRecordName(record.AsSpan(0, RecordNameSize), computerName);
@@ -206,19 +217,20 @@ internal static class JetLockLayout
         return record;
     }
 
-    private static void WriteRecordName(Span<byte> field, string name)
+    private static void WriteRecordName(Span<byte> field, ReadOnlySpan<byte> name)
     {
+        if (name.Length >= RecordNameSize)
+            throw new ArgumentException($"A name in a lock-file record is {RecordNameSize - 1} bytes at most.", nameof(name));
         field.Fill((byte)' ');
-        int length = Math.Min(name.Length, RecordNameSize - 1);
-        for (int i = 0; i < length; i++)
-            field[i] = name[i] is > '\0' and < (char)0x80 ? (byte)name[i] : (byte)'?';
-        field[length] = 0;
+        name.CopyTo(field);
+        field[name.Length] = 0;
     }
 
     /// <summary>The computer name and the security name in a user's record as <see cref="UserRecord"/> lays it out,
     /// <paramref name="record"/> being its <see cref="UserRecordSize"/> bytes, or fewer where the lock file ends: each
-    /// field up to its NUL (the whole field when it has none), byte for character, and empty where the file does not
-    /// reach the field. What ACE writes for a character outside ASCII is not measured.</summary>
+    /// field up to its NUL (the whole field when it has none), read in the machine's ANSI code page as ACE reads it
+    /// for its messages (measured: <c>80</c> reads as <c>€</c> on a Windows-1252 machine), and empty where the file
+    /// does not reach the field.</summary>
     public static (string ComputerName, string SecurityName) RecordNames(ReadOnlySpan<byte> record)
         => (RecordName(record[..Math.Min(record.Length, RecordNameSize)]),
             RecordName(record.Length > RecordNameSize ? record[RecordNameSize..Math.Min(record.Length, UserRecordSize)] : []));
@@ -226,7 +238,18 @@ internal static class JetLockLayout
     private static string RecordName(ReadOnlySpan<byte> field)
     {
         int end = field.IndexOf((byte)0);
-        return Encoding.Latin1.GetString(end < 0 ? field : field[..end]);
+        if (end >= 0) field = field[..end];
+        if (field.IsEmpty) return "";
+        // The ANSI code page is Windows' to say; elsewhere, where no Jet user registers, a trace's record reads byte
+        // for character.
+        if (!OperatingSystem.IsWindows()) return Encoding.Latin1.GetString(field);
+        nint copy = Marshal.AllocHGlobal(field.Length);
+        try
+        {
+            Marshal.Copy(field.ToArray(), 0, copy, field.Length);
+            return Marshal.PtrToStringAnsi(copy, field.Length);
+        }
+        finally { Marshal.FreeHGlobal(copy); }
     }
 
     /// <summary>The user whose record starts at <paramref name="offset"/> of the lock file, or null when the offset is

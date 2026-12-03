@@ -11,11 +11,12 @@ namespace LibRed.IO;
 /// exactly as the old straight-to-disk committed reads were, only now served from memory instead of a
 /// <c>Seek()+Read()</c> per page.
 ///
-/// <para>The pool owns its own copies: reads copy <i>out</i> to the caller and writes copy <i>in</i> from the
-/// caller, so a caller mutating its buffer can never corrupt a cached page. Eviction is LRU, capped at
-/// <see cref="CapacityPages"/>. All operations are guarded by a per-cache lock — same-file access from multiple
-/// threads is serialised at the page level (concurrent unsynchronised writes to the same page were never
-/// defined behaviour anyway).</para>
+/// <para>A cached image is an array nothing writes into: a write replaces the array rather than changing it
+/// (copy-on-write). <see cref="TryRead"/> copies it out and <see cref="Store"/> copies the caller's bytes in;
+/// <see cref="TryGetArray"/> hands the array itself to a reader that will not change it, and <see cref="Adopt"/>
+/// takes over an array its caller will not write into again. Eviction is LRU, capped at
+/// <see cref="CapacityPages"/>. The page map is guarded by a per-cache lock; the file's length and the two
+/// generations are read without it.</para>
 /// </summary>
 internal sealed class PageCache : IDisposable
 {
@@ -68,43 +69,35 @@ internal sealed class PageCache : IDisposable
     // this process last saw, and that none of its own channels wrote, means pages here may be stale. Each channel on
     // the file is a Jet user of its own (JetUserRegistration), with a slot of its own, but they publish through this
     // one pool, so a slot one of them writes is noted here as seen (OwnSlotWritten) and is nothing to refresh for.
-    // `_database` is a read handle of our own on the file — the channels' streams buffer, and a positional read needs
-    // none of that — and `_seenCommitTable` the table as it stood at the last check. Both null until a registered
-    // channel joins (Watch): an exclusive holder is alone, and an unregistered process is not a user anyone's slot
-    // speaks to. `_database` is set last, and is what says the others are.
-    private volatile SafeFileHandle? _database;
-    private byte[]? _seenCommitTable;
+    // `_seenCommitTable` is the table as it stood at the last check, read each time through the handle of the channel
+    // that looks — positionally, which needs none of its stream's buffering — so the pool opens no handle of its own.
+    // Null until a registered channel joins (Watch): an exclusive holder is alone, and an unregistered process is not
+    // a user anyone's slot speaks to. Set last, and what says the others are.
+    private volatile byte[]? _seenCommitTable;
     private long _commitTableOffset;
 
-    /// <summary>Starts watching the other users' commit slots, for the first registered channel on the file; does
-    /// nothing after that. Called under the registry's lock.</summary>
-    private void Watch(string path, JetFormatBase format)
+    /// <summary>Starts watching the other users' commit slots, for the first registered channel on the file, through
+    /// whose handle <paramref name="file"/> the table is first read; does nothing after that. Called under the
+    /// registry's lock.</summary>
+    private void Watch(SafeFileHandle file, JetFormatBase format)
     {
-        if (_database is not null) return;
-        SafeFileHandle? database = null;
+        if (_seenCommitTable is not null) return;
         try
         {
-            database = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             var table = new byte[format.CommitByteTableUsers * format.CommitByteSlotSize];
-            RandomAccess.Read(database, table, format.CommitByteTableOffset);
+            RandomAccess.Read(file, table, format.CommitByteTableOffset);
             _commitTableOffset = format.CommitByteTableOffset;
             _seenCommitTable = table;
-            _database = database;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // Without the read there is nothing to compare with; the process's users do not look.
-            database?.Dispose();
         }
     }
 
-    /// <summary>Releases the publication lock and the handle the slots are watched through. Called when the last
-    /// channel on the file lets the cache go, so an open/close cycle leaves neither behind.</summary>
-    public void Dispose()
-    {
-        _database?.Dispose();
-        _publishGate.Dispose();
-    }
+    /// <summary>Releases the publication lock. Called when the last channel on the file lets the cache go, so an
+    /// open/close cycle leaves nothing behind.</summary>
+    public void Dispose() => _publishGate.Dispose();
 
     // --- shared registry: one cache per canonical file path, refcounted by the channels using it ---
 
@@ -119,11 +112,11 @@ internal sealed class PageCache : IDisposable
 
     /// <summary><see cref="Acquire"/> by a key <see cref="FileIdentity"/> has already given — a channel works its
     /// file's key out once and uses it for every registry it joins and leaves. With <paramref name="registered"/>,
-    /// the database path and format of a channel that has registered as a Jet user of the file
+    /// the database handle and format of a channel that has registered as a Jet user of the file
     /// (<see cref="JetUserRegistration"/>), the cache watches the other users' commit slots from then on.</summary>
     /// <remarks>An exclusive open passes null: it holds the file with <c>FileShare.None</c>, so no other channel can
     /// be on the file before it or join it after.</remarks>
-    internal static PageCache AcquireKey(string key, (string Path, JetFormatBase Format)? registered)
+    internal static PageCache AcquireKey(string key, (SafeFileHandle File, JetFormatBase Format)? registered)
     {
         lock (RegistryGate)
         {
@@ -134,7 +127,7 @@ internal sealed class PageCache : IDisposable
                 Registry[key] = (cache, slot.RefCount + 1);
             }
             else Registry[key] = (cache = new PageCache(), 1);
-            if (registered is { } user) cache.Watch(user.Path, user.Format);
+            if (registered is { } user) cache.Watch(user.File, user.Format);
             return cache;
         }
     }
@@ -244,16 +237,99 @@ internal sealed class PageCache : IDisposable
         }
     }
 
+    // The channels on this file that have a batch waiting to be written (PageChannel.PublishLater), for a statement of
+    // another channel that holds the exclusive gate while it waits for a lock to write those whose wait is over
+    // (WriteDue). Under _gate.
+    private readonly List<PageChannel> _waitingChannels = [];
+    // Counts the batches written to the file through this cache (Published).
+    private long _publications;
+    // Whether an image could not be set aside for the writing scope (SetAside): a comparison with what the scope read
+    // cannot then be trusted (RefreshAtLock). Under _gate; reset with _setAside.
+    private bool _setAsideIncomplete;
+
+    /// <summary>Notes that <paramref name="channel"/> has a batch waiting to be written.</summary>
+    public void Waits(PageChannel channel)
+    {
+        lock (_gate)
+            if (!_waitingChannels.Contains(channel)) _waitingChannels.Add(channel);
+    }
+
+    /// <summary>Notes that <paramref name="channel"/> has nothing waiting to be written any more.</summary>
+    public void WaitsNoLonger(PageChannel channel)
+    {
+        lock (_gate) _waitingChannels.Remove(channel);
+    }
+
+    /// <summary>Writes the waiting batch of every channel but <paramref name="except"/> whose wait is over
+    /// (<see cref="PageChannel.WriteWaitingIfDue"/>). The caller holds the exclusive publish gate.</summary>
+    public void WriteDue(PageChannel except)
+    {
+        PageChannel[] waiting;
+        lock (_gate)
+        {
+            if (_waitingChannels.Count == 0) return;
+            waiting = [.. _waitingChannels];
+        }
+        foreach (PageChannel channel in waiting)
+            if (!ReferenceEquals(channel, except)) channel.WriteWaitingIfDue();
+    }
+
+    /// <summary>Notes a batch written to the file through this cache.</summary>
+    public void Published() => Interlocked.Increment(ref _publications);
+
+    /// <summary>Whether the calling thread holds the exclusive publish gate.</summary>
+    public bool IsPublishing => _publishGate.IsWriteLockHeld;
+
+    /// <summary>Sleeps <paramref name="delay"/> with the shared publish gate let go, when the calling thread holds it
+    /// and no more — a reading statement waiting for a lock, which a batch waiting to be written may hold — and takes
+    /// it again. Returns whether a batch was published meanwhile: what the caller read before is then older than what
+    /// it reads now.</summary>
+    public bool Yield(TimeSpan delay)
+    {
+        int held = _publishGate.IsWriteLockHeld ? 0 : _publishGate.RecursiveReadCount;
+        if (held == 0)
+        {
+            Thread.Sleep(delay);
+            return false;
+        }
+
+        long before = Interlocked.Read(ref _publications);
+        for (int i = 0; i < held; i++) _publishGate.ExitReadLock();
+        try { Thread.Sleep(delay); }
+        finally
+        {
+            for (int i = 0; i < held; i++) _publishGate.EnterReadLock();
+        }
+        return Interlocked.Read(ref _publications) != before;
+    }
+
+    /// <summary>Sets the image the cache holds of <paramref name="page"/> aside for the rest of the writing scope, ahead
+    /// of a write of the page the scope's own statement does not make — another channel's waiting batch, written
+    /// while the statement waits for a lock: what the statement may have read of the page, for the comparison made
+    /// when it locks it (<see cref="RefreshAtLock"/>). Under the exclusive publish gate.</summary>
+    public void SetAside(int page)
+    {
+        lock (_gate)
+        {
+            if (_evictions != _scopeEvictions) _setAsideIncomplete = true;
+            else if (_map.TryGetValue(page, out var node)) (_setAside ??= []).TryAdd(page, node.Value.Bytes);
+        }
+    }
+
     /// <summary>Serializes committed-page validation and publication for every channel on this file, and
     /// excludes readers for the duration. A transaction validates all pages it derived from and publishes its
     /// overlay while holding this gate; ordinary write-through operations use the same gate, preventing a write
     /// between validation and publish. Writing statements hold it for their whole duration, so a reader never
     /// sees one statement's pages half-written. The gate is recursive: a statement-scoped acquisition nests the
     /// per-page publications inside it.</summary>
-    public void PublishLocked(Action action) => PublishLocked<object?>(() => { action(); return null; });
+    /// <param name="look">The calling channel's handle on the file, through which the outermost scope first looks at
+    /// the other users' slots (<see cref="RefreshIfOthersCommitted"/>); null for a scope that only writes out what its
+    /// channel has already committed, which reads nothing a look could find stale.</param>
+    /// <param name="action">What runs under the gate.</param>
+    public void PublishLocked(SafeFileHandle? look, Action action) => PublishLocked<object?>(look, () => { action(); return null; });
 
-    /// <inheritdoc cref="PublishLocked(Action)"/>
-    public T PublishLocked<T>(Func<T> action)
+    /// <inheritdoc cref="PublishLocked(SafeFileHandle?, Action)"/>
+    public T PublishLocked<T>(SafeFileHandle? look, Func<T> action)
     {
         // A reader that turns out to write is a statement-classification bug (see QueryEngine): the shared
         // gate cannot be upgraded, so say so rather than surfacing a bare LockRecursionException.
@@ -272,9 +348,10 @@ internal sealed class PageCache : IDisposable
                 lock (_gate)
                 {
                     _setAside = null;
+                    _setAsideIncomplete = false;
                     _scopeEvictions = _evictions;
                 }
-                RefreshIfOthersCommitted();
+                if (look is not null) RefreshIfOthersCommitted(look);
             }
             return action();
         }
@@ -283,17 +360,19 @@ internal sealed class PageCache : IDisposable
 
     /// <summary>Runs one logical read while excluding a multi-page commit publication, so the caller sees
     /// either the complete pre-commit or complete post-commit page set. Shared: concurrent readers on this file
-    /// run together, and only a publication (see <see cref="PublishLocked(Action)"/>) excludes them.</summary>
-    /// <remarks>The outermost scope of a registered user first looks for another user's commit. Nothing found — the
+    /// run together, and only a publication (see <see cref="PublishLocked(SafeFileHandle?, Action)"/>) excludes
+    /// them.</summary>
+    /// <remarks>The outermost scope of a registered user first looks for another user's commit, through
+    /// <paramref name="file"/>, the calling channel's handle on the file. Nothing found — the
     /// ordinary case — it carries on under the shared lock it looked under; found, it lets that go and drops the
     /// cache under the exclusive one, since readers may be holding images from it, then reads.</remarks>
-    public T ReadConsistent<T>(Func<T> action)
+    public T ReadConsistent<T>(SafeFileHandle file, Func<T> action)
     {
-        if (_database is not null && !_publishGate.IsReadLockHeld && !_publishGate.IsWriteLockHeld)
+        if (_seenCommitTable is { } seen && !_publishGate.IsReadLockHeld && !_publishGate.IsWriteLockHeld)
         {
             _publishGate.EnterReadLock();
             bool changed;
-            try { changed = OthersCommitted(stackalloc byte[_seenCommitTable!.Length]); }
+            try { changed = OthersCommitted(file, stackalloc byte[seen.Length]); }
             catch
             {
                 _publishGate.ExitReadLock();
@@ -307,7 +386,7 @@ internal sealed class PageCache : IDisposable
             }
 
             _publishGate.ExitReadLock();
-            RefreshIfOthersCommitted();
+            RefreshIfOthersCommitted(file);
         }
 
         _publishGate.EnterReadLock();
@@ -315,14 +394,14 @@ internal sealed class PageCache : IDisposable
         finally { _publishGate.ExitReadLock(); }
     }
 
-    /// <summary>Reads the commit table from the file into <paramref name="table"/> and says whether a slot differs
-    /// from the table last seen. A slot one of this process's channels wrote is already in it
-    /// (<see cref="OwnSlotWritten"/>): they publish through this cache, so a change there is nothing to refresh for.
-    /// Callers hold the publish gate, shared or exclusive, so the table last seen cannot change under the
+    /// <summary>Reads the commit table from the file, through <paramref name="file"/>, into <paramref name="table"/>
+    /// and says whether a slot differs from the table last seen. A slot one of this process's channels wrote is
+    /// already in it (<see cref="OwnSlotWritten"/>): they publish through this cache, so a change there is nothing to
+    /// refresh for. Callers hold the publish gate, shared or exclusive, so the table last seen cannot change under the
     /// comparison.</summary>
-    private bool OthersCommitted(Span<byte> table)
+    private bool OthersCommitted(SafeFileHandle file, Span<byte> table)
     {
-        RandomAccess.Read(_database!, table, _commitTableOffset);
+        RandomAccess.Read(file, table, _commitTableOffset);
         return !table.SequenceEqual(_seenCommitTable);
     }
 
@@ -331,7 +410,7 @@ internal sealed class PageCache : IDisposable
     /// every batch is published.</summary>
     public void OwnSlotWritten(long offset, ReadOnlySpan<byte> slot)
     {
-        if (_database is not null) slot.CopyTo(_seenCommitTable.AsSpan((int)(offset - _commitTableOffset)));
+        if (_seenCommitTable is { } seen) slot.CopyTo(seen.AsSpan((int)(offset - _commitTableOffset)));
     }
 
     /// <summary>Under the exclusive publish gate — taken here, recursively, so a writing statement already holding it
@@ -343,8 +422,9 @@ internal sealed class PageCache : IDisposable
     /// <remarks>Inside a shared scope it only looks: the shared gate cannot be upgraded, and the other readers hold
     /// images the drop would pull from under them. The caller then gives up the scope, and the next one's look drops
     /// the cache (<see cref="ReadConsistent{T}"/>).</remarks>
+    /// <param name="file">The calling channel's handle on the file, which the table is read through.</param>
     /// <returns>Whether another user had committed — and, outside a shared scope, the cache was dropped.</returns>
-    public bool RefreshIfOthersCommitted() => Refresh(setAside: false) is not Freshness.Unchanged;
+    public bool RefreshIfOthersCommitted(SafeFileHandle file) => Refresh(file, setAside: false) is not Freshness.Unchanged;
 
     /// <summary>At a lock this process has just taken on <paramref name="page"/>, which no other user can now change
     /// until it is let go: refreshes as <see cref="RefreshIfOthersCommitted"/> does, but sets the dropped images aside
@@ -355,13 +435,14 @@ internal sealed class PageCache : IDisposable
     /// <returns>False when the comparison cannot be trusted and the caller must take what it read as stale: inside a
     /// shared scope after another user committed (nothing can be dropped there), or when a page has been evicted since
     /// the scope began, so may have been read and is in neither set.</returns>
-    public bool RefreshAtLock(int page, out byte[]? before)
+    public bool RefreshAtLock(SafeFileHandle file, int page, out byte[]? before)
     {
         before = null;
-        Freshness freshness = Refresh(setAside: true);
+        Freshness freshness = Refresh(file, setAside: true);
         if (freshness is Freshness.Unknown) return false;
         lock (_gate)
         {
+            if (_setAsideIncomplete) return false;
             if (_setAside is not null && _setAside.Remove(page, out byte[]? image)) before = image;
         }
         return true;
@@ -369,16 +450,16 @@ internal sealed class PageCache : IDisposable
 
     private enum Freshness { Unchanged, SetAside, Unknown }
 
-    private Freshness Refresh(bool setAside)
+    private Freshness Refresh(SafeFileHandle file, bool setAside)
     {
-        if (_database is null) return Freshness.Unchanged;
+        if (_seenCommitTable is not { } seen) return Freshness.Unchanged;
         if (_publishGate.IsReadLockHeld && !_publishGate.IsWriteLockHeld)
-            return OthersCommitted(stackalloc byte[_seenCommitTable!.Length]) ? Freshness.Unknown : Freshness.Unchanged;
+            return OthersCommitted(file, stackalloc byte[seen.Length]) ? Freshness.Unknown : Freshness.Unchanged;
         _publishGate.EnterWriteLock();
         try
         {
-            Span<byte> table = stackalloc byte[_seenCommitTable!.Length];
-            if (!OthersCommitted(table)) return Freshness.Unchanged;
+            Span<byte> table = stackalloc byte[seen.Length];
+            if (!OthersCommitted(file, table)) return Freshness.Unchanged;
 
             bool trusted;
             lock (_gate)
@@ -394,9 +475,9 @@ internal sealed class PageCache : IDisposable
                 _map.Clear();
                 _lru.Clear();
             }
-            SetFileLength(RandomAccess.GetLength(_database));
+            SetFileLength(RandomAccess.GetLength(file));
             MarkSchemaChanged();
-            table.CopyTo(_seenCommitTable);
+            table.CopyTo(seen);
             return trusted ? Freshness.SetAside : Freshness.Unknown;
         }
         finally { _publishGate.ExitWriteLock(); }
