@@ -36,21 +36,19 @@ the current page.
   each entry against its catalog-row and TDEF page images; the accepted direction is the simpler rule of dropping
   the DDL cache wholesale on any schema change.
 - **Another process's writes** are seen through page 0's commit slots (`0xE00`): every user ends each batch of
-  page writes by moving its own slot. A registered LibRed user (Windows) reads the slot table at the start of each
-  statement and each commit, and when a slot other than its own has moved it drops every cached page image and
-  marks the schema changed — coarse, since a slot says that a user wrote, not what — so the DDL cache revalidates
-  against fresh pages ([locking.md §6](../format/locking.md)). A change made without moving a slot is not seen
-  until the page cache is discarded at the last close; an exclusive or unregistered handle does not look, having
-  nobody to look for.
+  page writes by moving its own slot. A registered LibRed user (Windows) has a page cache of its own, reads
+  MSysObjects whole as it connects, and reads the slot table every 5 seconds from its open, as ACE's does; when a
+  slot other than its own has moved it drops every cached page image and marks the schema changed — coarse, since
+  a slot says that a user wrote, not what — so the DDL cache revalidates against fresh pages
+  ([locking.md §6](../format/locking.md)). Until then it has the catalog as it read it: a table another connection
+  creates is not found, and one it drops is still named, its definition page — read from the file under each newly
+  taken table lock — no longer a table's (ACE's 3011). An exclusive handle does not look, having nobody to look
+  for; handles that are no Jet user (off Windows) share one cache and see each other's changes at once.
 
 ## Locking (future)
 
 LibRed writes its commit slot, watches the others', and takes ACE's page write lock on each page it writes — the
 definition page included, from its first write of it until the batch that writes it ends. It takes ACE's table
-locks — a statement that got one only after another user committed is planned again on the re-read catalog — but
-does not yet lock the definition page *before* its read for an insert: the counters an insert reads are checked
-only through another user's slot having moved by the time the write lock is taken. Once it does, an insert locks
-the table's definition page before its single read and holds the lock until the transaction's commit has written
-that page. Releasing it earlier would let the next user read the
-old counters, because the deferred-write overlay keeps the new ones in memory until commit. See
-[transactions.md](transactions.md).
+locks — the table a statement opens is the one its definition page, read from the file under the lock, says it is —
+and an insert into a table with an AutoNumber locks the definition page *before* it reads the counters, and reads
+them from the file under the lock ([locking.md §4](../format/locking.md)). See [transactions.md](transactions.md).

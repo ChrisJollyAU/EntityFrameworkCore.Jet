@@ -60,7 +60,9 @@ public class CommitSlotAccessTests
                         Assert.True(Poll(AceWrites, () => Slot(path, 2) != aceSlot),
                             $"ACE's slot did not move within {AceWrites.TotalSeconds} s of its insert.");
 
-                        // The very next statement, no retry.
+                        // At LibRed's poll, as ACE reads LibRed's row at its own above: before it, the page as cached.
+                        Assert.Null(database.ReadConsistent(() => WhoOf(database, aceId)));
+                        TestDatabases.Poll(database);
                         Assert.Equal("ace", database.ReadConsistent(() => WhoOf(database, aceId)));
                     }
                 }

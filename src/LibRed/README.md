@@ -354,24 +354,27 @@ Format-level detail on each on-disk gap lives in `docs/format/`.
   Access connections do**: a page or table one holds in a transaction refuses the other's statement, after the
   retries, with 3218 or 3211 — not its `COMMIT` — and a connection's own design change of a table it has in use
   (its own open reader, or its transaction having written it) is refused at once with 3211, on every platform. A writer writes its
-  own page-0 commit slot around every batch of page writes as ACE does, and a registered user notices another
-  user's commit by its slot moving and re-reads its cached pages on its next statement. It also takes **ACE's
-  page write lock** on every existing page it writes and honours Access's: a page the other holds is retried for
-  about 2 s and then refused with ACE's *"Could not update; currently locked."*, and a statement that got its
-  page only after the other committed is run again on the fresh pages — so LibRed and Access **updating rows
-  at the same time** each wait for the other and neither loses the other's change (measured against ACE 16).
+  own page-0 commit slot around every batch of page writes as ACE does. **Each registered connection has a page
+  cache of its own and reads the commit slots every 5 seconds from its open, as an Access connection does**: when
+  another user's slot has moved it drops its cache, and until then it runs on what it has read — so it reads
+  another connection's commit, one of its own process included, up to 5 s late, exactly as Access does, and meets
+  what Access meets meanwhile (a table created meanwhile is not found, one dropped fails with 3011, one given an
+  index fails with 3159). It also takes **ACE's page write lock** on every existing page it writes and honours
+  Access's: a page the other holds is retried for about 2 s and then refused with ACE's *"Could not update;
+  currently locked."*, and a page is read from the file as its lock is taken and the statement goes on from the
+  row as read — so LibRed and Access **updating rows at the same time** each wait for the other and neither
+  loses the other's change (measured against ACE 16).
   And it takes **ACE's table locks**: a statement holds its shared byte on every table it reads or writes (for
   itself, or for the transaction it runs in), and `ALTER TABLE`, `CREATE`/`DROP INDEX`, `CREATE`/`DROP TABLE`
   lock the table exclusively — so a design change waits for, and after about 2 s is refused with ACE's 3211
   *"…could not lock table 'T' because it is already in use…"* by, Access having the table in a transaction,
-  and the reverse; and a statement that waited for a table another user was redesigning is planned again
-  against the new design (measured against ACE 16). Its counters and allocation are **ACE's locked
+  and the reverse; and a statement that waited for a table another user was redesigning opens it as its
+  definition page, read under the lock, has it (measured against ACE 16). Its counters and allocation are **ACE's locked
   read-modify-writes**: an `INSERT` locks the table's definition page before anything else and draws its
   AutoNumber under the lock, and every change to the global page maps locks page 1 before reading them — so
   LibRed and Access **inserting into one table at the same time**, long values included, draw distinct
   AutoNumbers, lose no row and never take the same page (measured against ACE 16, as is either inserting while
-  the other creates and drops tables). A lock got after another user's commit re-runs the statement only when
-  that page itself changed. A statement on its own leaves its pages **waiting to be written**, their locks held,
+  the other creates and drops tables). A statement on its own leaves its pages **waiting to be written**, their locks held,
   and they are written about 500 ms after it returns — or sooner by the connection's next statement, `COMMIT`,
   `ROLLBACK` or close — as Access's are; a `COMMIT` and a design change are written inside the call. Inside an
   explicit transaction it writes the pages a statement reserved and the AutoNumbers it drew, and lets page 1 and
@@ -392,8 +395,9 @@ Format-level detail on each on-disk gap lives in `docs/format/`.
   released-pages map for the last user's close to free, as Access does (`page-05-usage-maps.md` §9.1). A
   query's **table locks are held by its result** until the reader is closed, as an open Access reader holds
   them, so Access cannot redesign or drop a table LibRed is still reading, and a table read through the Core API
-  is locked while it is read (`docs/format/locking.md` §4, §5). After any user's `CREATE INDEX`, Access refuses reads of that table with 3159
-  for up to 5 s — Access's own behaviour between two Access users. On Windows a writable shared open that is
+  is locked while it is read (`docs/format/locking.md` §4, §5). After any user's `CREATE INDEX`, Access — and
+  LibRed — refuses reads, updates and deletes of a table it had opened with 3159 for up to 5 s: Access's own
+  behaviour between two Access users. On Windows a writable shared open that is
   denied its lock file (a read-only `.laccdb`, permissions, a directory of its name) opens the database read-only,
   and one whose lock file another process holds open without sharing it for writing opens it exclusively, as Access
   does (measured); a read-only open refused either way fails with ACE's 3050, an open with all 255 user numbers
@@ -405,10 +409,7 @@ Format-level detail on each on-disk gap lives in `docs/format/`.
   design change against readers or writers of the same table, LibRed and Access included (the concurrent cases
   measured). Unmeasured against Access: an `UPDATE` that moves a row and an index page split that
   reserve a run of pages beside another user's writes (each follows the same page-1 rule). Unlike Access still:
-  LibRed looks for another user's commit as every statement begins and runs a statement again when a page it locked
-  late had changed, where Access reads the commit slots every 5 s and goes on from the page as read; the
-  connections of one process share a page cache; and a row's long values are read with the row, not at the
-  column's fetch (`docs/format/locking.md`, `docs/verification-backlog.md`). Unsafe: anything off Windows with a
+  a row's long values are read with the row, not at the column's fetch (`docs/format/locking.md`, `docs/verification-backlog.md`). Unsafe: anything off Windows with a
   second process. What the deferred-write overlay already rules out — a
   reader seeing another handle's uncommitted pages, a rollback discarding another channel's committed work,
   and a stale writer corrupting silently rather than failing its commit — is described in

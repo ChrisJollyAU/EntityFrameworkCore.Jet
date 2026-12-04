@@ -70,6 +70,10 @@ public class TransactionIsolationTests : TempDatabaseTest
             writer.ExecuteNonQuery("UPDATE Customers SET ContactName = 'Committed' WHERE CustomerID = 'ALFKI'");
             Assert.NotEqual("Committed", Contact(reader, "ALFKI")); // not yet
             writer.ExecuteNonQuery("COMMIT");
+            // The reader has the row's page cached, and reads the commit once it has read the commit slots, as at its
+            // poll — an ACE connection, two of one process included, reads another's commit of a cached page then
+            // (measured, locking.md §6).
+            LibRed.Core.Tests.TestDatabases.Poll(readerDb);
             Assert.Equal("Committed", Contact(reader, "ALFKI")); // now visible
         }
         finally { writerDb.Dispose(); readerDb.Dispose(); TemporaryDatabase.Delete(path); }
@@ -171,6 +175,7 @@ public class TransactionIsolationTests : TempDatabaseTest
             // two connections in one process, this statement on this table, measured: the page written 506 ms after
             // the UPDATE, the other connection reading 'second' only after that). locking.md §5.
             Assert.InRange(LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(secondDb).TotalMilliseconds, 0, 2000);
+            LibRed.Core.Tests.TestDatabases.Poll(firstDb);   // the first has the page cached, and reads the slots
             Assert.Equal("second", Scalar(first, "SELECT A FROM SamePageWriters WHERE Id = 2"));
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -258,6 +263,7 @@ public class TransactionIsolationTests : TempDatabaseTest
 
             outer.ExecuteNonQuery("COMMIT");
             Assert.Equal("outer-page", WideValue(outer, 1, "A"));
+            LibRed.Core.Tests.TestDatabases.Poll(outerDb);   // the outer has row 12's page cached, and reads the slots
             Assert.Equal("other-page", WideValue(outer, 12, "A"));
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -290,6 +296,7 @@ public class TransactionIsolationTests : TempDatabaseTest
             other.ExecuteNonQuery("COMMIT");
 
             outer.ExecuteNonQuery("COMMIT");
+            LibRed.Core.Tests.TestDatabases.Poll(otherDb);   // the other has the row's page cached, and reads the slots
             Assert.NotEqual("other-wins", WideValue(other, 1, "C"));
             Assert.Equal("outer-value", WideValue(other, 1, "A"));
             Assert.NotEqual("discarded-inner", WideValue(other, 1, "B"));
@@ -325,6 +332,9 @@ public class TransactionIsolationTests : TempDatabaseTest
                 second.ExecuteNonQuery("COMMIT");
 
                 first.ExecuteNonQuery("INSERT INTO FirstSchema (Id) VALUES (1)");
+                // The first finds the table the second made once it has read the commit slots, as at its poll (ACE:
+                // 3078 until then, measured).
+                LibRed.Core.Tests.TestDatabases.Poll(firstDb);
                 Assert.Null(firstDb.Catalog.FindTable("StaleSchema"));
                 Assert.NotNull(firstDb.Catalog.FindTable("FirstSchema"));
                 Assert.NotNull(firstDb.Catalog.FindTable("SecondSchema"));
@@ -374,11 +384,14 @@ public class TransactionIsolationTests : TempDatabaseTest
 
                 first.ExecuteNonQuery("COMMIT");
                 second.ExecuteNonQuery("ROLLBACK");
+                // Each has the row's page cached, and reads the other's commit once it has read the commit slots.
+                LibRed.Core.Tests.TestDatabases.Poll(secondDb);
                 Assert.Equal(winner, Contact(second, "ALFKI"));
 
                 second.ExecuteNonQuery("BEGIN TRANSACTION");
                 second.ExecuteNonQuery($"UPDATE Customers SET ContactName = '{retry}' WHERE CustomerID = 'ALFKI'");
                 second.ExecuteNonQuery("COMMIT");
+                LibRed.Core.Tests.TestDatabases.Poll(firstDb);
                 Assert.Equal(retry, Contact(first, "ALFKI"));
             }
         }

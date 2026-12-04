@@ -8,6 +8,16 @@ namespace LibRed.Core.Tests;
 
 public class CatalogDdlCacheTests
 {
+    // The reading handle, having read the other handle's commits. Handles that are no Jet user share one page cache;
+    // a Jet user has its own, as each ACE connection has, and reads another's commit once it has read the commit slots
+    // — at its poll, made here at once as DAO's DBEngine.Idle dbRefreshCache has an ACE connection make it
+    // (TestDatabases.Poll). What these tests hold the catalog's cache to is what it does with the pages it then reads.
+    private static JetDatabase Polled(JetDatabase reader)
+    {
+        TestDatabases.Poll(reader);
+        return reader;
+    }
+
     [Fact]
     public void An_empty_relationship_catalog_detects_its_first_row_and_rollback()
     {
@@ -19,23 +29,23 @@ public class CatalogDdlCacheTests
             writer.CreateTable("P", [new ColumnSpec("Id", JetDataType.Int32, 4, IsFixedLength: true)], primaryKey: ["Id"]);
             writer.CreateTable("C", [new ColumnSpec("Id", JetDataType.Int32, 4, IsFixedLength: true)]);
             using var reader = JetDatabase.Open(path);
-            Assert.Empty(new UsageMap(reader.Channel, reader.Catalog.RequireTable("MSysRelationships")).DataPages());
-            Assert.Empty(reader.Catalog.ForeignKeysOf("C"));
-            Assert.Empty(reader.Catalog.ReferencesTo("P"));
+            Assert.Empty(new UsageMap(reader.Channel, Polled(reader).Catalog.RequireTable("MSysRelationships")).DataPages());
+            Assert.Empty(Polled(reader).Catalog.ForeignKeysOf("C"));
+            Assert.Empty(Polled(reader).Catalog.ReferencesTo("P"));
 
             var relationship = new RelationshipSpec("FK_PC", "P", [("Id", "Id")], true,
                 CascadeUpdate: false, CascadeDelete: false);
             writer.BeginTransaction();
             writer.AddForeignKey("C", relationship);
             Assert.Single(writer.Catalog.ForeignKeysOf("C"));
-            Assert.Empty(reader.Catalog.ForeignKeysOf("C"));
+            Assert.Empty(Polled(reader).Catalog.ForeignKeysOf("C"));
             writer.Rollback();
             Assert.Empty(writer.Catalog.ForeignKeysOf("C"));
-            Assert.Empty(reader.Catalog.ForeignKeysOf("C"));
+            Assert.Empty(Polled(reader).Catalog.ForeignKeysOf("C"));
 
             writer.AddForeignKey("C", relationship);
-            Assert.Single(reader.Catalog.ForeignKeysOf("C"));
-            Assert.Single(reader.Catalog.ReferencesTo("P"));
+            Assert.Single(Polled(reader).Catalog.ForeignKeysOf("C"));
+            Assert.Single(Polled(reader).Catalog.ReferencesTo("P"));
         }
         finally { TemporaryDatabase.Delete(path); }
     }
@@ -59,11 +69,11 @@ public class CatalogDdlCacheTests
                     columns.Add(new ColumnSpec($"Column_{i:D3}_" + new string('x', 45), JetDataType.Text, 20, IsFixedLength: false));
             writer.CreateTable("T", columns, primaryKey: ["Id"]);
             using var reader = JetDatabase.Open(path);
-            TableDefinition before = reader.Catalog.RequireTable("T");
+            TableDefinition before = Polled(reader).Catalog.RequireTable("T");
             Assert.Equal(wide, before.NextDefinitionPage != 0);
             var ddl = before.Metadata;
             Assert.NotNull(ddl);
-            Assert.Contains("T", reader.Catalog.Tables.Select(t => t.Name));
+            Assert.Contains("T", Polled(reader).Catalog.Tables.Select(t => t.Name));
 
             object?[] values = new object?[columns.Count];
             values[1] = 7;
@@ -75,7 +85,7 @@ public class CatalogDdlCacheTests
             // batch after; OpenRecordset wrote the waiting batch before its own first lock). locking.md §5.
             Assert.Single(writer.OpenTable("T").Rows());
             TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
-            TableDefinition after = reader.Catalog.RequireTable("T");
+            TableDefinition after = Polled(reader).Catalog.RequireTable("T");
             Assert.Same(ddl, after.Metadata);
             Assert.Equal(1, after.RowCount);
             Assert.Equal(2, after.RequireColumn("Id").Seed);
@@ -91,39 +101,39 @@ public class CatalogDdlCacheTests
             table.Update(row.Id, row.Values, new HashSet<int> { 1 });
             Assert.Single(table.Rows());
             TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
-            Assert.Same(ddl, reader.Catalog.RequireTable("T").Metadata);
-            Assert.Equal(9, reader.OpenTable("T").Rows().Single()[1]);
+            Assert.Same(ddl, Polled(reader).Catalog.RequireTable("T").Metadata);
+            Assert.Equal(9, Polled(reader).OpenTable("T").Rows().Single()[1]);
             table.Delete(row.Id);
             Assert.Empty(table.Rows());
             TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
-            Assert.Same(ddl, reader.Catalog.RequireTable("T").Metadata);
-            Assert.Equal(0, reader.Catalog.RequireTable("T").RowCount);
-            Assert.Same(ddl, reader.Catalog.Tables.Single(t => t.Name == "T").Metadata);
+            Assert.Same(ddl, Polled(reader).Catalog.RequireTable("T").Metadata);
+            Assert.Equal(0, Polled(reader).Catalog.RequireTable("T").RowCount);
+            Assert.Same(ddl, Polled(reader).Catalog.Tables.Single(t => t.Name == "T").Metadata);
 
             var writerDdl = writer.Catalog.RequireTable("T").Metadata;
             writer.BeginTransaction();
             writer.OpenTable("T").Insert(new object?[columns.Count]);
             Assert.Same(writerDdl, writer.Catalog.RequireTable("T").Metadata);
             Assert.Equal(1, writer.Catalog.RequireTable("T").RowCount);
-            Assert.Equal(0, reader.Catalog.RequireTable("T").RowCount);
+            Assert.Equal(0, Polled(reader).Catalog.RequireTable("T").RowCount);
             writer.Rollback();
             Assert.Same(writerDdl, writer.Catalog.RequireTable("T").Metadata);
-            Assert.Same(ddl, reader.Catalog.RequireTable("T").Metadata);
-            Assert.Equal(0, reader.Catalog.RequireTable("T").RowCount);
-            Assert.Equal(3, reader.Catalog.RequireTable("T").RequireColumn("Id").Seed);
+            Assert.Same(ddl, Polled(reader).Catalog.RequireTable("T").Metadata);
+            Assert.Equal(0, Polled(reader).Catalog.RequireTable("T").RowCount);
+            Assert.Equal(3, Polled(reader).Catalog.RequireTable("T").RequireColumn("Id").Seed);
 
             writer.SetColumnDefault("T", "V", "42");
-            TableDefinition withDefault = reader.Catalog.RequireTable("T");
+            TableDefinition withDefault = Polled(reader).Catalog.RequireTable("T");
             Assert.NotSame(ddl, withDefault.Metadata);
             Assert.Equal("42", withDefault.RequireColumn("V").DefaultValue);
             ddl = withDefault.Metadata;
 
             writer.CreateTable("Unrelated", [new ColumnSpec("K", JetDataType.Int32, 4, IsFixedLength: true)]);
-            Assert.Same(ddl, reader.Catalog.RequireTable("T").Metadata);
-            Assert.Contains("Unrelated", reader.Catalog.Tables.Select(t => t.Name));
+            Assert.Same(ddl, Polled(reader).Catalog.RequireTable("T").Metadata);
+            Assert.Contains("Unrelated", Polled(reader).Catalog.Tables.Select(t => t.Name));
             writer.AddColumn("T", new ColumnSpec("Added", JetDataType.Int32, 4, IsFixedLength: true));
-            Assert.NotSame(ddl, reader.Catalog.RequireTable("T").Metadata);
-            Assert.NotNull(reader.Catalog.RequireTable("T").FindColumn("Added"));
+            Assert.NotSame(ddl, Polled(reader).Catalog.RequireTable("T").Metadata);
+            Assert.NotNull(Polled(reader).Catalog.RequireTable("T").FindColumn("Added"));
             Assert.Null(before.FindColumn("Added"));
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -139,13 +149,13 @@ public class CatalogDdlCacheTests
             writer.CreateTable("P", [new ColumnSpec("Id", JetDataType.Int32, 4, IsFixedLength: true)], primaryKey: ["Id"]);
             writer.CreateTable("C", [new ColumnSpec("Id", JetDataType.Int32, 4, IsFixedLength: true)], primaryKey: ["Id"]);
             using var reader = JetDatabase.Open(path);
-            Assert.Empty(reader.Catalog.ForeignKeysOf("C"));
-            Assert.Empty(reader.Catalog.ReferencesTo("P"));
+            Assert.Empty(Polled(reader).Catalog.ForeignKeysOf("C"));
+            Assert.Empty(Polled(reader).Catalog.ReferencesTo("P"));
             var spec = new RelationshipSpec("FK_PC", "P", [("Id", "Id")], true, CascadeUpdate: true, CascadeDelete: true);
             writer.AddForeignKey("C", spec);
-            ForeignKey fk = reader.Catalog.ForeignKeysOf("C").Single();
+            ForeignKey fk = Polled(reader).Catalog.ForeignKeysOf("C").Single();
             Assert.True(fk.CascadeDelete);
-            Assert.Equal("C", reader.Catalog.ReferencesTo("P").Single().Table);
+            Assert.Equal("C", Polled(reader).Catalog.ReferencesTo("P").Single().Table);
 
             // Re-reading identical raw catalog pages is not a DDL change, whether they were evicted or
             // refreshed after an external writer. Preserve the decoded relationship object across it.
@@ -157,7 +167,7 @@ public class CatalogDdlCacheTests
                 foreach (int page in images.Keys) cache.Remove(page);
             }
             finally { PageCache.Release(path); }
-            Assert.Same(fk, reader.Catalog.ForeignKeysOf("C").Single());
+            Assert.Same(fk, Polled(reader).Catalog.ForeignKeysOf("C").Single());
 
             // The owned and free maps share a holder. Changing free-space bookkeeping must not discard
             // relationship rows when neither the owned-page set nor those rows changed.
@@ -168,39 +178,39 @@ public class CatalogDdlCacheTests
             var freeMap = writer.Channel.ReadPageShared(relationships.DefinitionPage)
                 .ReadRecordPointer(writer.Channel.Format.TdefFreePagesOffset);
             maps.SetBit(freeMap.Row, freeMap.Page, dataPage, !wasFree);
-            Assert.Same(fk, reader.Catalog.ForeignKeysOf("C").Single());
+            Assert.Same(fk, Polled(reader).Catalog.ForeignKeysOf("C").Single());
             maps.SetBit(freeMap.Row, freeMap.Page, dataPage, wasFree);
-            Assert.Same(fk, reader.Catalog.ForeignKeysOf("C").Single());
+            Assert.Same(fk, Polled(reader).Catalog.ForeignKeysOf("C").Single());
 
             writer.OpenTable("P").Insert([1]);
             writer.OpenTable("C").Insert([1]);
-            Assert.Same(fk, reader.Catalog.ForeignKeysOf("C").Single());
+            Assert.Same(fk, Polled(reader).Catalog.ForeignKeysOf("C").Single());
             writer.OpenTable("C").Delete(writer.OpenTable("C").Rows().WithIds().Single().Id);
-            Assert.Same(fk, reader.Catalog.ForeignKeysOf("C").Single());
+            Assert.Same(fk, Polled(reader).Catalog.ForeignKeysOf("C").Single());
 
             // Updating an existing entry at capacity must not flush unrelated relationship sets.
             IEnumerable<ForeignKey>? unused = null;
             for (int i = 0; i < 62; i++)
             {
-                IEnumerable<ForeignKey> empty = reader.Catalog.ForeignKeysOf($"Unused{i}");
+                IEnumerable<ForeignKey> empty = Polled(reader).Catalog.ForeignKeysOf($"Unused{i}");
                 if (i == 0) unused = empty;
             }
             writer.SetColumnDefault("C", "Id", "0");
-            fk = reader.Catalog.ForeignKeysOf("C").Single();
-            Assert.Same(unused, reader.Catalog.ForeignKeysOf("Unused0"));
+            fk = Polled(reader).Catalog.ForeignKeysOf("C").Single();
+            Assert.Same(unused, Polled(reader).Catalog.ForeignKeysOf("Unused0"));
             writer.CreateTable("Unrelated", [new ColumnSpec("K", JetDataType.Int32, 4, IsFixedLength: true)]);
-            Assert.Same(fk, reader.Catalog.ForeignKeysOf("C").Single());
+            Assert.Same(fk, Polled(reader).Catalog.ForeignKeysOf("C").Single());
 
             Assert.True(writer.DropConstraint("C", "FK_PC"));
-            Assert.Empty(reader.Catalog.ForeignKeysOf("C"));
-            Assert.Empty(reader.Catalog.ReferencesTo("P"));
+            Assert.Empty(Polled(reader).Catalog.ForeignKeysOf("C"));
+            Assert.Empty(Polled(reader).Catalog.ReferencesTo("P"));
             writer.BeginTransaction();
             writer.AddForeignKey("C", spec);
             Assert.Single(writer.Catalog.ForeignKeysOf("C"));
-            Assert.Empty(reader.Catalog.ForeignKeysOf("C"));
+            Assert.Empty(Polled(reader).Catalog.ForeignKeysOf("C"));
             writer.Rollback();
             Assert.Empty(writer.Catalog.ForeignKeysOf("C"));
-            Assert.Empty(reader.Catalog.ForeignKeysOf("C"));
+            Assert.Empty(Polled(reader).Catalog.ForeignKeysOf("C"));
 
             // A new key at capacity evicts one entry, rather than flushing every decoded result.
             using var bounded = JetDatabase.Open(path);
@@ -219,14 +229,14 @@ public class CatalogDdlCacheTests
         try
         {
             using var reader = JetDatabase.Open(path);
-            TableDefinition before = reader.Catalog.RequireTable("Orders");
+            TableDefinition before = Polled(reader).Catalog.RequireTable("Orders");
             Assert.True(before.RequireColumn("OrderID").IsUpdatable);
             using var channel = PageChannel.Open(path, readOnly: false);
             byte[] page = channel.ReadPage(before.DefinitionPage).Span.ToArray();
             int descriptors = TableDefinition.Regions.Of(page, channel.Format).ColumnDescriptors;
             page[descriptors + channel.Format.ColumnFlagsOffset] &= unchecked((byte)~(byte)ColumnFlags.Updatable);
             channel.WritePage(before.DefinitionPage, page);
-            TableDefinition after = reader.Catalog.RequireTable("Orders");
+            TableDefinition after = Polled(reader).Catalog.RequireTable("Orders");
             Assert.NotSame(before.Metadata, after.Metadata);
             Assert.False(after.RequireColumn("OrderID").IsUpdatable);
             Assert.True(before.RequireColumn("OrderID").IsUpdatable);
@@ -244,7 +254,7 @@ public class CatalogDdlCacheTests
             writer.CreateTable("Wide", Enumerable.Range(0, 200)
                 .Select(i => new ColumnSpec($"C{i}", JetDataType.Text, 2, IsFixedLength: false)).ToArray());
             using var reader = JetDatabase.Open(path);
-            TableDefinition before = reader.Catalog.RequireTable("Wide");
+            TableDefinition before = Polled(reader).Catalog.RequireTable("Wide");
             Assert.True(before.RequireColumn("C199").IsUpdatable);
             using var channel = PageChannel.Open(path, readOnly: false);
             var chain = TableDefinition.ReadChain(channel, before.DefinitionPage);
@@ -260,7 +270,7 @@ public class CatalogDdlCacheTests
             ReadOnlyMemory<byte> root = channel.ReadPageShared(before.DefinitionPage).Data;
             channel.WritePage(pageNumber, page);
             Assert.True(root.Equals(channel.ReadPageShared(before.DefinitionPage).Data));
-            TableDefinition after = reader.Catalog.RequireTable("Wide");
+            TableDefinition after = Polled(reader).Catalog.RequireTable("Wide");
             Assert.NotSame(before.Metadata, after.Metadata);
             Assert.False(after.RequireColumn("C199").IsUpdatable);
         }
@@ -275,7 +285,7 @@ public class CatalogDdlCacheTests
         {
             using var writer = JetDatabase.Open(path, readOnly: false);
             using var reader = JetDatabase.Open(path);
-            TableDefinition before = reader.Catalog.RequireTable("Orders");
+            TableDefinition before = Polled(reader).Catalog.RequireTable("Orders");
             var objects = writer.OpenTable("MSysObjects");
             int name = objects.Definition.RequireColumn("Name").Index;
             int id = objects.Definition.RequireColumn("Id").Index;
@@ -296,7 +306,7 @@ public class CatalogDdlCacheTests
             objects.Insert(original.Values);
             var moved = objects.Rows().WithIds().Single(r => Equals(r.Values[name], "Orders"));
             Assert.NotEqual(original.Id.Page, moved.Id.Page);
-            Assert.Same(before.Metadata, reader.Catalog.RequireTable("Orders").Metadata);
+            Assert.Same(before.Metadata, Polled(reader).Catalog.RequireTable("Orders").Metadata);
 
             moved.Values[flags] = (int)moved.Values[flags]! | (int)ObjectAttributes.Hidden;
             objects.Update(moved.Id, moved.Values, new HashSet<int> { flags });
@@ -305,7 +315,7 @@ public class CatalogDdlCacheTests
             // DAO: a recordset's Update 512–530 ms after; OpenRecordset wrote the waiting batch first). locking.md §5.
             Assert.Single(objects.Rows(), r => Equals(r[name], "Orders"));
             TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
-            Assert.True(reader.Catalog.RequireTable("Orders").IsSystem);
+            Assert.True(Polled(reader).Catalog.RequireTable("Orders").IsSystem);
             Assert.False(before.IsSystem);
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -322,20 +332,20 @@ public class CatalogDdlCacheTests
                 writer.CreateTable($"Cache{i}", [new ColumnSpec("Id", JetDataType.Int32, 4, IsFixedLength: true)]);
             using var reader = JetDatabase.Open(path);
             // These 63 entries plus the bootstrap MSysObjects definition fill the existing 64-entry bound.
-            TableDefinition[] before = Enumerable.Range(0, 63).Select(i => reader.Catalog.RequireTable($"Cache{i}")).ToArray();
+            TableDefinition[] before = Enumerable.Range(0, 63).Select(i => Polled(reader).Catalog.RequireTable($"Cache{i}")).ToArray();
             writer.OpenTable("Cache0").Insert([1]);
             // The Insert waits to be written, and the other connection reads it once it is in the file: about 500 ms
             // after it, or sooner when its connection next opens a table to read, as here (ACE 16, measured through
             // DAO: AddNew/Update on this table 509 ms after; OpenRecordset wrote the waiting batch first). locking.md §5.
             Assert.Single(writer.OpenTable("Cache0").Rows());
             TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
-            Assert.Equal(1, reader.Catalog.RequireTable("Cache0").RowCount);
+            Assert.Equal(1, Polled(reader).Catalog.RequireTable("Cache0").RowCount);
             for (int i = 0; i < before.Length; i++)
-                Assert.Same(before[i].Metadata, reader.Catalog.RequireTable($"Cache{i}").Metadata);
+                Assert.Same(before[i].Metadata, Polled(reader).Catalog.RequireTable($"Cache{i}").Metadata);
 
             writer.CreateTable("Cache63", [new ColumnSpec("Id", JetDataType.Int32, 4, IsFixedLength: true)]);
-            Assert.NotNull(reader.Catalog.FindTable("Cache63"));
-            Assert.Same(before[62].Metadata, reader.Catalog.RequireTable("Cache62").Metadata);
+            Assert.NotNull(Polled(reader).Catalog.FindTable("Cache63"));
+            Assert.Same(before[62].Metadata, Polled(reader).Catalog.RequireTable("Cache62").Metadata);
         }
         finally { TemporaryDatabase.Delete(path); }
     }

@@ -54,8 +54,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         // nothing between here and UpdateTdefCounters writes that page. In a table with an AutoNumber it is locked
         // before it is read, and before any other page of the row is touched, as ACE's INSERT into such a table takes
         // the definition page first and reads it again under the lock, retried and refused with 3218 whether the id is
-        // drawn or named (locking.md §4): two users never draw from one counter, and a statement that gets the page
-        // only after another user committed is run again before it has done anything else. A table with none has only
+        // drawn or named (locking.md §4): two users never draw from one counter, and the id is drawn from the page
+        // as read under the lock, whatever another user has drawn since this connection last read it. A table with none has only
         // its counts to write, and ACE's INSERT then tries the page once and, refused, writes the row without them
         // (measured), as a DELETE does: locked at the counting, and read again then.
         bool counter = _table.Columns.Any(c => c.IsAutoNumber);
@@ -174,7 +174,6 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         RejectExplicitCalculatedValues(values, changedColumns);
         WrapBytes(values);
         EnforceNonNullKeys(values, changedColumns);
-        EnforceUniqueIndexes(values, id.Packed, changedColumns);
 
         // Two arrays, as on the insert path: `values` stays the logical row the caller gave, and `storage` is
         // where the long values become descriptors. The caller keeps the values it passed — an index entry
@@ -941,6 +940,9 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         if (pageNumber <= 0 || pageNumber >= _channel.PageCount)
             throw new InvalidDataException($"Long-value page pointer {pageNumber} is outside the file.");
 
+        // Locked before it is read: the page is changed from what it holds, which another user's value packed onto
+        // it, or freed from it, may have changed.
+        _channel.LockForUpdate(pageNumber);
         byte[] page = _channel.ReadPage(pageNumber).Span.ToArray();
         var holder = new DataPage();
         holder.Read(new PageBuffer(page, pageNumber), format);
@@ -997,24 +999,17 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         }
     }
 
-    /// <summary>Rejects an update if a UNIQUE or PRIMARY index on a column in <paramref name="changedColumns"/> would
-    /// gain a duplicate key (<see cref="EnforceUnique"/>).</summary>
-    private void EnforceUniqueIndexes(object?[] values, int excludePointer, IReadOnlySet<int> changedColumns)
-    {
-        IndexTree? writer = null;
-        foreach (IndexDef index in _table.RealIndexes.Where(i => i.IsUnique))
-            if (index.Columns.Any(c => changedColumns.Contains(c.Column.Index)))
-                EnforceUnique(writer ??= new IndexTree(_channel, _table), index, values, excludePointer, gained: null);
-    }
-
     /// <summary>Rejects the row if <paramref name="index"/>, a UNIQUE or PRIMARY index, holds its key under another
     /// row — one other than <paramref name="excludePointer"/>, an updated row's own. A row with a null in any of the
     /// index's columns is let through — Jet treats nulls as distinct, so a unique index allows multiple nulls
     /// (verified vs ACE). An inserted row's refusal counts the keys it had <paramref name="gained"/> the indexes ahead
     /// (<see cref="CountKeysGained"/>).</summary>
-    private void EnforceUnique(IndexTree writer, IndexDef index, object?[] values, int? excludePointer, HashSet<int>? gained)
+    /// <remarks>Asked as the row's entry is about to go into the index, of the index as the file has it under the
+    /// write's locks (<see cref="IndexTree.KeyExists"/>): an inserted row's, and an updated row's before its entry
+    /// moves (<see cref="Table.Update(RowId, object?[], IReadOnlySet{int}, Func{object?[], LogicalIndexDef, string?}?)"/>).</remarks>
+    internal void EnforceUnique(IndexTree writer, IndexDef index, object?[] values, int? excludePointer, HashSet<int>? gained)
     {
-        if (HasNullKey(index, values) || !writer.KeyExists(index, values, excludePointer)) return;
+        if (!index.IsUnique || HasNullKey(index, values) || !writer.KeyExists(index, values, excludePointer, toWrite: true)) return;
         if (gained is not null) CountKeysGained(gained);
         throw new ConstraintViolationException(
             $"Cannot {(excludePointer is null ? "insert into" : "update")} '{_table.Name}': a row with the same {(index.IsPrimaryKey ? "primary key" : "unique key")} " +
@@ -1064,11 +1059,11 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             bool nullKey = HasNullKey(index, values);
             // WITH IGNORE NULL: a row with a null in any indexed column is not added to this index.
             if (index.IgnoreNulls && nullKey) continue;
-            // Asked before the row's own entry goes in, so an index "already has" a key only through another row. A
-            // unique key without a Null is new once it is not refused.
-            if (index.IsUnique && !nullKey) EnforceUnique(writer, index, values, excludePointer: null, gained);
-            if (index.IsUnique && !nullKey || !writer.KeyExists(index, values)) gained.Add(index.RootPage);
+            EnforceUnique(writer, index, values, excludePointer: null, gained);
             writer.AddEntry(index, values, rowId);
+            // A unique key without a Null is new once it is not refused. Any other is looked for once the entry is in,
+            // on the pages the write locked and read: an index "already has" a key only through another row.
+            if (index.IsUnique && !nullKey || !writer.KeyExists(index, values, rowId.Packed)) gained.Add(index.RootPage);
         }
         return gained;
     }
@@ -1111,7 +1106,11 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             if (freeSpace >= needed && rowCount < format.MaxRowsPerPage)
             {
                 if (!_channel.LockForUpdate(pageNumber, purpose: JetLockPurpose.RowPlacement)) continue;
-                return (pageNumber, page);
+                // The row goes onto the page as read under the lock: another user may have put rows on it since this
+                // connection read it, and may have filled it.
+                page = _channel.ReadPageShared(pageNumber).Span.ToArray();
+                if (DataPage.ReadFreeSpace(page, format) >= needed && DataPage.ReadRowCount(page, format) < format.MaxRowsPerPage)
+                    return (pageNumber, page);
             }
             // Access clears a page from the free-pages map when an insert finds it too full and moves on, so only
             // the page being appended to stays marked free (page-05).

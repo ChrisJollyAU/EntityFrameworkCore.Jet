@@ -14,8 +14,8 @@ internal readonly record struct HeldLock(JetLockRegion Region, int Page, bool Ex
 /// its transaction and its results have in use.</summary>
 /// <remarks>What it asks its channel is the channel's state the owners follow: how many scopes are open
 /// (<see cref="PageChannel.ScopeDepth"/>), whether a transaction is (<see cref="PageChannel.InTransaction"/>) and how
-/// many of its locks its earlier statements took (<see cref="PageChannel.StatementFrameTableLocks"/>), and the stale read
-/// a lock taken after another user's commit raises (<see cref="PageChannel.StaleRead"/>).</remarks>
+/// many of its locks its earlier statements took (<see cref="PageChannel.StatementFrameTableLocks"/>); and it has the
+/// channel read from the file the page a lock is newly taken on (<see cref="PageChannel.ReadUnderLock"/>).</remarks>
 internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? user, bool readOnly)
 {
     // The locks this connection holds for its transaction and its statement, in the order taken. Those in
@@ -77,10 +77,9 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     /// <c>UPDATE</c>'s with 3073 and a <c>DELETE</c>'s with 3086 — the texts of <see cref="PageChannel.RefuseIfReadOnly"/>
     /// — an <c>INSERT</c>'s with 3211 for the deny-write lock and 3008 for the table-write byte, a write through the
     /// Core API's (a recordset's) with 3009 and 3008, and a parent row's child table's with those two and an empty
-    /// name; a design lock with 3211. One newly taken after another user's slot has moved since the statement's scope
-    /// looked throws <see cref="StaleReadException"/>, with what this call took let go: the other user may have changed
-    /// the table's design, and what the statement planned against is older than the file. A caller-owned one, with no
-    /// statement to run again, drops the cache instead, so the rows are read as the file has them.</para>
+    /// name; a design lock with 3211. Under a read byte newly taken the table's definition page is read from the
+    /// file (<see cref="PageChannel.ReadUnderLock"/>), as ACE reads it under that byte at every statement (measured):
+    /// the caller opens the table as that page has it, whatever the connection's cache held.</para>
     /// <para>For <see cref="TableUse.Reference"/> — a child row's lookup of its parent — the read byte alone is taken,
     /// for the lookup: owned by nothing here, and let go by the caller as soon as it has looked
     /// (<see cref="UnlockReferencedTable"/>), as ACE takes the parent's read byte before the lookup and lets it go
@@ -97,12 +96,8 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
             // The one holder more of the table's read byte for the lookup: no lock call when the connection holds the
             // byte already — its statement's, its transaction's or a result's — as ACE makes none (measured).
             if (user is null) return false;
-            if (user.Lock(JetLockRegion.TableRead, tdefPage, exclusive: false, JetLockPurpose.TableReference, table: "") == true
-                && channel.OthersCommitted())
-            {
-                user.Unlock(JetLockRegion.TableRead, tdefPage, exclusive: false);
-                throw channel.StaleRead(JetUserRegistration.TableInUseMessage(name));
-            }
+            if (user.Lock(JetLockRegion.TableRead, tdefPage, exclusive: false, JetLockPurpose.TableReference, table: "") == true)
+                channel.ReadUnderLock(tdefPage);
             return true;
         }
 
@@ -169,11 +164,9 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
             throw;
         }
 
-        if (took && channel.OthersCommitted() && !callers)
-        {
-            UnlockHeld(owner, from);
-            throw channel.StaleRead(JetUserRegistration.TableInUseMessage(name));
-        }
+        // The table's definition page is read from the file under its lock, as ACE reads it for every statement,
+        // whatever the commit slots say (measured, locking.md §6).
+        if (took) channel.ReadUnderLock(tdefPage);
 
         if (callers) result = Hold(owner, started: true, channel.TransactionDepth, OpenResult.RecordsetClosedMessage);
         return true;
@@ -469,12 +462,11 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     /// <remarks>
     /// <para>Held for the statement — the outermost <see cref="PageChannel.ReadConsistent{T}"/> or
     /// <see cref="PageChannel.WriteExclusive{T}"/> scope — inside an explicit transaction too, since ACE lets it go after
-    /// the statement there as outside one; one newly taken after another user's slot has moved since the scope looked
-    /// throws <see cref="StaleReadException"/>, with the lock let go, as <see cref="LockTable"/> does: what the statement
-    /// read may be older than the file. A read outside every scope — a query's rows read after the statement returned, a
+    /// the statement there as outside one. A read outside every scope — a query's rows read after the statement returned, a
     /// Core API read or enumeration — holds it while its <paramref name="cover"/> stays on the row
-    /// (<see cref="KeepForRow"/>), and with nothing covering it for the read alone; a lock newly taken there drops the
-    /// cache if another user has committed, so the chain is read as the file has it.</para>
+    /// (<see cref="KeepForRow"/>), and with nothing covering it for the read alone. The first page is read from the
+    /// file under a lock newly taken; the chain's later pages are read as the connection has them (measured: ACE
+    /// returns a value another user replaced with its later pages as cached, until its 5-second read).</para>
     /// <para>Only a registered user, read-only included, as ACE's read-only user takes it too; a page this connection
     /// holds already, a write lock included, is joined (<see cref="JetUserRegistration.Lock"/>).</para>
     /// </remarks>
@@ -538,10 +530,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     /// transaction, whether the key is then found or not; the rollback of a nested transaction, and of a statement that
     /// failed after its check — or at it, the parent missing — does not let it go, as ACE's does not (measured: the
     /// pages such a statement wrote are let go, the bytes kept to the outer transaction's end).</para>
-    /// <para>One newly taken after another user's slot has moved since the scope looked throws
-    /// <see cref="StaleReadException"/>, with the lock let go, as <see cref="LockTable"/> does: what the statement, or
-    /// the Core API's writer, read may be older than the file. A read lock newly taken outside every scope drops the
-    /// cache if another user has committed, so the chain is read as the file has it.</para>
+    /// <para>The page is read from the file under a lock newly taken (<see cref="PageChannel.LockThenRead"/>).</para>
     /// <para>Only a registered user; a read-only one takes the read lock, as ACE's read-only user takes it too.</para>
     /// </remarks>
     internal bool LockPage(int page, JetLockPurpose purpose, out bool alone)
@@ -559,9 +548,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
             return true;   // a write or a referenced key outside every transaction, or a key's page held already
 
         bool Take(bool exclusively, JetLockPurpose terms) =>
-            channel.LockPageThenLook(registered, page, exclusively, terms, comparePage: false,
-                refuseStale: statement || exclusive || referenced,
-                exclusively ? JetUserRegistration.CouldNotSaveMessage : JetUserRegistration.CouldNotReadMessage) is not null;
+            channel.LockThenRead(registered, page, exclusively, terms) is not null;
 
         if (!exclusive)
         {

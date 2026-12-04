@@ -236,6 +236,8 @@ public sealed class LongValueStore(PageChannel channel)
             throw new ArgumentOutOfRangeException(nameof(row),
                 $"An LVAL row cannot exceed {format.LongValueMaxRowSize} bytes.");
 
+        // Locked before it is read: the row goes into the room the page has as the file has it.
+        _channel.LockForUpdate(pageNumber);
         PageBuffer buffer = _channel.ReadPage(pageNumber);
         var parsed = new DataPage();
         parsed.Read(buffer, format);

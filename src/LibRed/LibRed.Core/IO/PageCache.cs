@@ -4,12 +4,14 @@ using Microsoft.Win32.SafeHandles;
 namespace LibRed.IO;
 
 /// <summary>
-/// A bounded, write-through buffer pool of raw page bytes for one physical database file, <b>shared by every
-/// <see cref="PageChannel"/> open on that file</b> (see <see cref="Acquire"/>). A single cache per file is what
-/// keeps coexisting handles coherent: because they all read and write through the same pool, one connection's
-/// committed writes are immediately visible to the others, while transaction-local overlay pages remain private,
-/// exactly as the old straight-to-disk committed reads were, only now served from memory instead of a
-/// <c>Seek()+Read()</c> per page.
+/// A bounded, write-through buffer pool of raw page bytes for one physical database file. A channel registered as a
+/// Jet user of the file has a pool of its own, as each ACE connection has a page cache of its own, two in one process
+/// included (measured, docs/format/locking.md §3): it reads another connection's commit when its own look at the
+/// commit slots finds that connection's slot moved, and not before. The channels that are no Jet user — off Windows,
+/// or with no lock file — <b>share one pool per file</b> (see <see cref="Acquire"/>), which is what keeps them
+/// coherent: one's committed writes are immediately visible to the others, while transaction-local overlay pages
+/// remain private. What every channel on the file shares, registered or not, is the publish gate and the batches
+/// waiting to be written (<see cref="Shared"/>).
 ///
 /// <para>A cached image is an array nothing writes into: a write replaces the array rather than changing it
 /// (copy-on-write). <see cref="TryRead"/> copies it out and <see cref="Store"/> copies the caller's bytes in;
@@ -35,11 +37,26 @@ internal sealed class PageCache : IDisposable
         public object? Parsed;
     }
 
+    // What every channel on one file shares, whichever pool it reads through.
+    private sealed class Shared : IDisposable
+    {
+        public void Dispose() => PublishGate.Dispose();
+
+        // Shared for readers, exclusive for publication. Recursive so a writing statement can hold the exclusive
+        // scope while each page write re-enters it; an attempted read→write upgrade is rejected explicitly below.
+        public readonly ReaderWriterLockSlim PublishGate = new(LockRecursionPolicy.SupportsRecursion);
+        // The channels on the file that have a batch waiting to be written (PageChannel.PublishLater), for a statement
+        // of another channel that holds the exclusive gate while it waits for a lock to write those whose wait is over
+        // (WriteDue). Under its own lock.
+        public readonly List<PageChannel> WaitingChannels = [];
+    }
+
     private readonly object _gate = new();
-    // Shared for readers, exclusive for publication. Recursive so a writing statement can hold the exclusive
-    // scope while each page write re-enters it; an attempted read→write upgrade is rejected explicitly below.
-    private readonly ReaderWriterLockSlim _publishGate = new(LockRecursionPolicy.SupportsRecursion);
+    private readonly Shared _shared;
     private long _schemaGeneration;
+
+    private PageCache(Shared shared) => _shared = shared;
+
     private long _imageGeneration;
 
     // A decode whose dependencies were checked at this generation needs no repeated page lookups until
@@ -55,26 +72,16 @@ internal sealed class PageCache : IDisposable
     private readonly Dictionary<int, LinkedListNode<Entry>> _map = [];
     private readonly LinkedList<Entry> _lru = new(); // first = most-recently-used
 
-    // The images a refresh at a newly taken lock dropped, set aside for the rest of the writing scope: what this process
-    // may have read of each page before another user's commit, which the page is compared with when it is locked (see
-    // ImageBeforeOthersCommitted). `_evictions` counts pages evicted, and `_scopeEvictions` the count when the scope
-    // began: a page evicted since may have been read and is in neither set, so the comparison cannot be trusted then.
-    // All under _gate, but for the reset at a scope's start, made under the exclusive publish gate.
-    private Dictionary<int, byte[]>? _setAside;
-    private long _evictions;
-    private long _scopeEvictions;
-
-    // How the registered users of this process notice another process's commits (docs/format/locking.md §6): every
-    // user ends each batch of page writes by changing its own commit slot on page 0, so a slot that differs from what
-    // this process last saw, and that none of its own channels wrote, means pages here may be stale. Each channel on
-    // the file is a Jet user of its own (JetUserRegistration), with a slot of its own, but they publish through this
-    // one pool, so a slot one of them writes is noted here as seen (OwnSlotWritten) and is nothing to refresh for.
-    // `_seenCommitTable` is the table as it stood at the last check, read each time through the handle of the channel
-    // that looks — positionally, which needs none of its stream's buffering — so the pool opens no handle of its own.
-    // Null until a registered channel joins (Watch): an exclusive holder is alone, and an unregistered process is not
-    // a user anyone's slot speaks to. Set last, and what says the others are.
+    // How a registered user notices another user's commits (docs/format/locking.md §6): every user ends each batch of
+    // page writes by changing its own commit slot on page 0, so a slot other than this pool's user's own that differs
+    // from what the user last saw means pages here may be behind the file (Poll). `_seenCommitTable`
+    // is the table as it stood at the last poll, read each time through the channel's own handle — positionally, which
+    // needs none of its stream's buffering — so the pool opens no handle of its own. Null until a registered channel
+    // joins (Watch): an exclusive holder is alone, and an unregistered process is not a user anyone's slot speaks
+    // to. Set last, and what says the others are.
     private volatile byte[]? _seenCommitTable;
     private long _commitTableOffset;
+    private int _commitSlotSize;
 
     /// <summary>Starts watching the other users' commit slots, for the first registered channel on the file, through
     /// whose handle <paramref name="file"/> the table is first read; does nothing after that. Called under the
@@ -87,6 +94,7 @@ internal sealed class PageCache : IDisposable
             var table = new byte[format.CommitByteTableUsers * format.CommitByteSlotSize];
             RandomAccess.Read(file, table, format.CommitByteTableOffset);
             _commitTableOffset = format.CommitByteTableOffset;
+            _commitSlotSize = format.CommitByteSlotSize;
             _seenCommitTable = table;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -97,7 +105,7 @@ internal sealed class PageCache : IDisposable
 
     /// <summary>Releases the publication lock. Called when the last channel on the file lets the cache go, so an
     /// open/close cycle leaves nothing behind.</summary>
-    public void Dispose() => _publishGate.Dispose();
+    public void Dispose() => _shared.Dispose();
 
     // --- shared registry: one cache per canonical file path, refcounted by the channels using it ---
 
@@ -113,7 +121,9 @@ internal sealed class PageCache : IDisposable
     /// <summary><see cref="Acquire"/> by a key <see cref="FileIdentity"/> has already given — a channel works its
     /// file's key out once and uses it for every registry it joins and leaves. With <paramref name="registered"/>,
     /// the database handle and format of a channel that has registered as a Jet user of the file
-    /// (<see cref="JetUserRegistration"/>), the cache watches the other users' commit slots from then on.</summary>
+    /// (<see cref="JetUserRegistration"/>), the channel is given a pool of its own, which watches the other users'
+    /// commit slots — the process's other channels' among them — and the file's shared pool watches them from then on
+    /// for the channels that are no user.</summary>
     /// <remarks>An exclusive open passes null: it holds the file with <c>FileShare.None</c>, so no other channel can
     /// be on the file before it or join it after.</remarks>
     internal static PageCache AcquireKey(string key, (SafeFileHandle File, JetFormatBase Format)? registered)
@@ -126,9 +136,12 @@ internal sealed class PageCache : IDisposable
                 cache = slot.Cache;
                 Registry[key] = (cache, slot.RefCount + 1);
             }
-            else Registry[key] = (cache = new PageCache(), 1);
-            if (registered is { } user) cache.Watch(user.File, user.Format);
-            return cache;
+            else Registry[key] = (cache = new PageCache(new Shared()), 1);
+            if (registered is not { } user) return cache;
+            cache.Watch(user.File, user.Format);
+            var own = new PageCache(cache._shared);
+            own.Watch(user.File, user.Format);
+            return own;
         }
     }
 
@@ -221,7 +234,6 @@ internal sealed class PageCache : IDisposable
                 LinkedListNode<Entry> lruNode = _lru.Last!;
                 _lru.RemoveLast();
                 _map.Remove(lruNode.Value.Page);
-                _evictions++;
             }
         }
     }
@@ -237,27 +249,17 @@ internal sealed class PageCache : IDisposable
         }
     }
 
-    // The channels on this file that have a batch waiting to be written (PageChannel.PublishLater), for a statement of
-    // another channel that holds the exclusive gate while it waits for a lock to write those whose wait is over
-    // (WriteDue). Under _gate.
-    private readonly List<PageChannel> _waitingChannels = [];
-    // Counts the batches written to the file through this cache (Published).
-    private long _publications;
-    // Whether an image could not be set aside for the writing scope (SetAside): a comparison with what the scope read
-    // cannot then be trusted (RefreshAtLock). Under _gate; reset with _setAside.
-    private bool _setAsideIncomplete;
-
     /// <summary>Notes that <paramref name="channel"/> has a batch waiting to be written.</summary>
     public void Waits(PageChannel channel)
     {
-        lock (_gate)
-            if (!_waitingChannels.Contains(channel)) _waitingChannels.Add(channel);
+        lock (_shared.WaitingChannels)
+            if (!_shared.WaitingChannels.Contains(channel)) _shared.WaitingChannels.Add(channel);
     }
 
     /// <summary>Notes that <paramref name="channel"/> has nothing waiting to be written any more.</summary>
     public void WaitsNoLonger(PageChannel channel)
     {
-        lock (_gate) _waitingChannels.Remove(channel);
+        lock (_shared.WaitingChannels) _shared.WaitingChannels.Remove(channel);
     }
 
     /// <summary>Writes the waiting batch of every channel but <paramref name="except"/> whose wait is over
@@ -265,54 +267,29 @@ internal sealed class PageCache : IDisposable
     public void WriteDue(PageChannel except)
     {
         PageChannel[] waiting;
-        lock (_gate)
+        lock (_shared.WaitingChannels)
         {
-            if (_waitingChannels.Count == 0) return;
-            waiting = [.. _waitingChannels];
+            if (_shared.WaitingChannels.Count == 0) return;
+            waiting = [.. _shared.WaitingChannels];
         }
         foreach (PageChannel channel in waiting)
             if (!ReferenceEquals(channel, except)) channel.WriteWaitingIfDue();
     }
 
-    /// <summary>Notes a batch written to the file through this cache.</summary>
-    public void Published() => Interlocked.Increment(ref _publications);
-
     /// <summary>Whether the calling thread holds the exclusive publish gate.</summary>
-    public bool IsPublishing => _publishGate.IsWriteLockHeld;
+    public bool IsPublishing => _shared.PublishGate.IsWriteLockHeld;
 
     /// <summary>Sleeps <paramref name="delay"/> with the shared publish gate let go, when the calling thread holds it
     /// and no more — a reading statement waiting for a lock, which a batch waiting to be written may hold — and takes
-    /// it again. Returns whether a batch was published meanwhile: what the caller read before is then older than what
-    /// it reads now.</summary>
-    public bool Yield(TimeSpan delay)
+    /// it again.</summary>
+    public void Yield(TimeSpan delay)
     {
-        int held = _publishGate.IsWriteLockHeld ? 0 : _publishGate.RecursiveReadCount;
-        if (held == 0)
-        {
-            Thread.Sleep(delay);
-            return false;
-        }
-
-        long before = Interlocked.Read(ref _publications);
-        for (int i = 0; i < held; i++) _publishGate.ExitReadLock();
+        int held = _shared.PublishGate.IsWriteLockHeld ? 0 : _shared.PublishGate.RecursiveReadCount;
+        for (int i = 0; i < held; i++) _shared.PublishGate.ExitReadLock();
         try { Thread.Sleep(delay); }
         finally
         {
-            for (int i = 0; i < held; i++) _publishGate.EnterReadLock();
-        }
-        return Interlocked.Read(ref _publications) != before;
-    }
-
-    /// <summary>Sets the image the cache holds of <paramref name="page"/> aside for the rest of the writing scope, ahead
-    /// of a write of the page the scope's own statement does not make — another channel's waiting batch, written
-    /// while the statement waits for a lock: what the statement may have read of the page, for the comparison made
-    /// when it locks it (<see cref="RefreshAtLock"/>). Under the exclusive publish gate.</summary>
-    public void SetAside(int page)
-    {
-        lock (_gate)
-        {
-            if (_evictions != _scopeEvictions) _setAsideIncomplete = true;
-            else if (_map.TryGetValue(page, out var node)) (_setAside ??= []).TryAdd(page, node.Value.Bytes);
+            for (int i = 0; i < held; i++) _shared.PublishGate.EnterReadLock();
         }
     }
 
@@ -321,167 +298,70 @@ internal sealed class PageCache : IDisposable
     /// overlay while holding this gate; ordinary write-through operations use the same gate, preventing a write
     /// between validation and publish. Writing statements hold it for their whole duration, so a reader never
     /// sees one statement's pages half-written. The gate is recursive: a statement-scoped acquisition nests the
-    /// per-page publications inside it.</summary>
-    /// <param name="look">The calling channel's handle on the file, through which the outermost scope first looks at
-    /// the other users' slots (<see cref="RefreshIfOthersCommitted"/>); null for a scope that only writes out what its
-    /// channel has already committed, which reads nothing a look could find stale.</param>
+    /// per-page publications inside it. No scope looks at the commit slots: a registered user reads them on its
+    /// poll alone, as ACE's does (<see cref="Poll"/>).</summary>
     /// <param name="action">What runs under the gate.</param>
-    public void PublishLocked(SafeFileHandle? look, Action action) => PublishLocked<object?>(look, () => { action(); return null; });
+    public void PublishLocked(Action action) => PublishLocked<object?>(() => { action(); return null; });
 
-    /// <inheritdoc cref="PublishLocked(SafeFileHandle?, Action)"/>
-    public T PublishLocked<T>(SafeFileHandle? look, Func<T> action)
+    /// <inheritdoc cref="PublishLocked(Action)"/>
+    public T PublishLocked<T>(Func<T> action)
     {
         // A reader that turns out to write is a statement-classification bug (see QueryEngine): the shared
         // gate cannot be upgraded, so say so rather than surfacing a bare LockRecursionException.
-        if (_publishGate.IsReadLockHeld)
+        if (_shared.PublishGate.IsReadLockHeld)
             throw new InvalidOperationException(
                 "A page write was attempted inside a shared (read-consistent) scope; the statement should have taken the exclusive scope.");
 
-        _publishGate.EnterWriteLock();
+        _shared.PublishGate.EnterWriteLock();
         try
         {
-            // The outermost scope looks at the other users' slots first, so a commit validates and a statement
-            // reads against what they have written since (see RefreshIfOthersCommitted). What an earlier scope set
-            // aside is nothing this one has read.
-            if (_publishGate.RecursiveWriteCount == 1)
-            {
-                lock (_gate)
-                {
-                    _setAside = null;
-                    _setAsideIncomplete = false;
-                    _scopeEvictions = _evictions;
-                }
-                if (look is not null) RefreshIfOthersCommitted(look);
-            }
             return action();
         }
-        finally { _publishGate.ExitWriteLock(); }
+        finally { _shared.PublishGate.ExitWriteLock(); }
     }
 
     /// <summary>Runs one logical read while excluding a multi-page commit publication, so the caller sees
     /// either the complete pre-commit or complete post-commit page set. Shared: concurrent readers on this file
-    /// run together, and only a publication (see <see cref="PublishLocked(SafeFileHandle?, Action)"/>) excludes
-    /// them.</summary>
-    /// <remarks>The outermost scope of a registered user first looks for another user's commit, through
-    /// <paramref name="file"/>, the calling channel's handle on the file. Nothing found — the
-    /// ordinary case — it carries on under the shared lock it looked under; found, it lets that go and drops the
-    /// cache under the exclusive one, since readers may be holding images from it, then reads.</remarks>
-    public T ReadConsistent<T>(SafeFileHandle file, Func<T> action)
+    /// run together, and only a publication (see <see cref="PublishLocked(Action)"/>) excludes
+    /// them. It looks at no slot, as none of ACE's statements does (<see cref="Poll"/>).</summary>
+    public T ReadConsistent<T>(Func<T> action)
     {
-        if (_seenCommitTable is { } seen && !_publishGate.IsReadLockHeld && !_publishGate.IsWriteLockHeld)
-        {
-            _publishGate.EnterReadLock();
-            bool changed;
-            try { changed = OthersCommitted(file, stackalloc byte[seen.Length]); }
-            catch
-            {
-                _publishGate.ExitReadLock();
-                throw;
-            }
-
-            if (!changed)
-            {
-                try { return action(); }
-                finally { _publishGate.ExitReadLock(); }
-            }
-
-            _publishGate.ExitReadLock();
-            RefreshIfOthersCommitted(file);
-        }
-
-        _publishGate.EnterReadLock();
+        _shared.PublishGate.EnterReadLock();
         try { return action(); }
-        finally { _publishGate.ExitReadLock(); }
+        finally { _shared.PublishGate.ExitReadLock(); }
     }
 
-    /// <summary>Reads the commit table from the file, through <paramref name="file"/>, into <paramref name="table"/>
-    /// and says whether a slot differs from the table last seen. A slot one of this process's channels wrote is
-    /// already in it (<see cref="OwnSlotWritten"/>): they publish through this cache, so a change there is nothing to
-    /// refresh for. Callers hold the publish gate, shared or exclusive, so the table last seen cannot change under the
-    /// comparison.</summary>
-    private bool OthersCommitted(SafeFileHandle file, Span<byte> table)
+    /// <summary>A registered user's read of the commit slots, which ACE's user makes every <c>PageTimeout</c> from its
+    /// connect on a thread of its own, inside a running statement as between two (measured, docs/format/locking.md
+    /// §6): the 512-byte table is read through <paramref name="file"/>, the channel's handle, and a slot other than its
+    /// own that moved drops the whole pool at once — every page image and parse — measures the file again, since
+    /// another user may have grown it, and marks the schema changed, so the catalog and the format are read again. One
+    /// that finds no slot moved changes nothing. Nothing else looks at the slots, and nothing else drops the pool.
+    /// The slot of <paramref name="user"/>, the pool's own user, does not count, whoever wrote it: its own batches
+    /// drop nothing, and neither does its slot overwritten from outside (measured).</summary>
+    public void Poll(SafeFileHandle file, int user)
     {
+        if (_seenCommitTable is not { } seen) return;
+        Span<byte> table = stackalloc byte[seen.Length];
         RandomAccess.Read(file, table, _commitTableOffset);
-        return !table.SequenceEqual(_seenCommitTable);
-    }
-
-    /// <summary>Notes the <paramref name="slot"/> bytes a channel of this process has just written at
-    /// <paramref name="offset"/> of the file — its own commit slot — as seen. Under the exclusive publish gate, as
-    /// every batch is published.</summary>
-    public void OwnSlotWritten(long offset, ReadOnlySpan<byte> slot)
-    {
-        if (_seenCommitTable is { } seen) slot.CopyTo(seen.AsSpan((int)(offset - _commitTableOffset)));
-    }
-
-    /// <summary>Under the exclusive publish gate — taken here, recursively, so a writing statement already holding it
-    /// can look again part-way — when another user's slot has changed since the last look: drops every committed
-    /// page image and its parse, measures the file again — another user may have grown it — and marks the schema
-    /// changed so the catalog and the format are re-read. Coarse on purpose: the slot says that user wrote, not what.
-    /// A transaction's own overlay is untouched; its commit then finds the other user's pages through the baseline
-    /// check, as it finds another connection's in this process. A registered user only; does nothing otherwise.</summary>
-    /// <remarks>Inside a shared scope it only looks: the shared gate cannot be upgraded, and the other readers hold
-    /// images the drop would pull from under them. The caller then gives up the scope, and the next one's look drops
-    /// the cache (<see cref="ReadConsistent{T}"/>).</remarks>
-    /// <param name="file">The calling channel's handle on the file, which the table is read through.</param>
-    /// <returns>Whether another user had committed — and, outside a shared scope, the cache was dropped.</returns>
-    public bool RefreshIfOthersCommitted(SafeFileHandle file) => Refresh(file, setAside: false) is not Freshness.Unchanged;
-
-    /// <summary>At a lock this process has just taken on <paramref name="page"/>, which no other user can now change
-    /// until it is let go: refreshes as <see cref="RefreshIfOthersCommitted"/> does, but sets the dropped images aside
-    /// for the rest of the writing scope rather than discarding them, and hands back in <paramref name="before"/> the
-    /// image of the page this process held before any such drop in the scope — what the caller may have read of it,
-    /// to compare with the page as the file now has it (null: it held none, so nothing it read of the page can be
-    /// stale). That is ACE's discipline (locking.md §4): lock the page, read it again, then change it.</summary>
-    /// <returns>False when the comparison cannot be trusted and the caller must take what it read as stale: inside a
-    /// shared scope after another user committed (nothing can be dropped there), or when a page has been evicted since
-    /// the scope began, so may have been read and is in neither set.</returns>
-    public bool RefreshAtLock(SafeFileHandle file, int page, out byte[]? before)
-    {
-        before = null;
-        Freshness freshness = Refresh(file, setAside: true);
-        if (freshness is Freshness.Unknown) return false;
         lock (_gate)
         {
-            if (_setAsideIncomplete) return false;
-            if (_setAside is not null && _setAside.Remove(page, out byte[]? image)) before = image;
-        }
-        return true;
-    }
-
-    private enum Freshness { Unchanged, SetAside, Unknown }
-
-    private Freshness Refresh(SafeFileHandle file, bool setAside)
-    {
-        if (_seenCommitTable is not { } seen) return Freshness.Unchanged;
-        if (_publishGate.IsReadLockHeld && !_publishGate.IsWriteLockHeld)
-            return OthersCommitted(file, stackalloc byte[seen.Length]) ? Freshness.Unknown : Freshness.Unchanged;
-        _publishGate.EnterWriteLock();
-        try
-        {
-            Span<byte> table = stackalloc byte[seen.Length];
-            if (!OthersCommitted(file, table)) return Freshness.Unchanged;
-
-            bool trusted;
-            lock (_gate)
-            {
-                trusted = setAside && _evictions == _scopeEvictions;
-                if (trusted)
-                {
-                    // The oldest image of a page wins: it is the one the scope may have read before the first drop.
-                    _setAside ??= [];
-                    foreach (Entry entry in _lru) _setAside.TryAdd(entry.Page, entry.Bytes);
-                }
-                else _setAside = null;
-                _map.Clear();
-                _lru.Clear();
-            }
-            SetFileLength(RandomAccess.GetLength(file));
-            MarkSchemaChanged();
+            table.Slice(user * _commitSlotSize, _commitSlotSize).CopyTo(seen.AsSpan(user * _commitSlotSize));
+            if (table.SequenceEqual(seen)) return;
             table.CopyTo(seen);
-            return trusted ? Freshness.SetAside : Freshness.Unknown;
+            _map.Clear();
+            _lru.Clear();
         }
-        finally { _publishGate.ExitWriteLock(); }
+        Interlocked.Increment(ref _drops);
+        SetFileLength(RandomAccess.GetLength(file));
+        MarkSchemaChanged();
     }
+
+    private long _drops;
+
+    /// <summary>How many times <see cref="Poll"/> has dropped the pool: what a connection kept of the file besides its
+    /// pages since the last of them is as old as the pages it dropped.</summary>
+    public long Drops => Interlocked.Read(ref _drops);
 
     // Format checks read this on hot row/page paths. The generation is one independently published value;
     // an atomic acquire read is sufficient, without taking the buffer-pool lock for every format access.

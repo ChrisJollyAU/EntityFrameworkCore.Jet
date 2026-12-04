@@ -85,6 +85,8 @@ public class TransactionFailureRecoveryTests
             WriteMarker(second, retryPage, 0x22);
             second.CommitTransaction();
 
+            // The first reads what the second appended once it has read the commit slots, as at its poll.
+            first.Poll();
             Assert.Equal(originalCount + 2, first.PageCount);
             Assert.Equal(0x11, first.ReadPage(firstPage).Span[100]);
             Assert.Equal(0x22, first.ReadPage(retryPage).Span[100]);

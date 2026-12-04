@@ -302,7 +302,13 @@ internal sealed class UsageMap(PageChannel channel, TableDefinition? table = nul
     /// cannot, the map is converted to a reference map — exactly Access's own threshold. A free-pages map is no
     /// different from an owned one here (measured).
     /// </remarks>
-    public void SetBit(int mapRow, int mapPage, int targetPage, bool set)
+    /// <param name="mapRow">The map's record.</param>
+    /// <param name="mapPage">The page holding it.</param>
+    /// <param name="targetPage">The page whose bit it is.</param>
+    /// <param name="set">Whether the bit is set or cleared.</param>
+    /// <param name="locked">The map's page is locked and the record is read under the lock: true only for the call
+    /// this method makes of itself once it has found the bit is to change.</param>
+    public void SetBit(int mapRow, int mapPage, int targetPage, bool set, bool locked = false)
     {
         JetFormatBase format = _channel.Format;
         // The pointer comes out of the file, so the record is located as every reader locates it: a live, non-empty
@@ -328,6 +334,16 @@ internal sealed class UsageMap(PageChannel channel, TableDefinition? table = nul
         // table's map page — a catalog table's row among them — and one that sets the bit does).
         if (bitIndex >= 0 && bitIndex < bitmapBits && BitmapBits.Get(InlineBits(page.AsSpan(mapOffset, slot.Length), format), bitIndex) == set)
             return;
+
+        // The bit is to change: the page is locked and the record read again under the lock, as ACE locks a page,
+        // reads it from the file and then changes it (locking.md §6) — another user may have changed the map since
+        // this connection last read it.
+        if (!locked)
+        {
+            _channel.LockForUpdate(mapPage);
+            SetBit(mapRow, mapPage, targetPage, set, locked: true);
+            return;
+        }
 
         // The inline bitmap covers pages [startPage, startPage + bitmapBits). Clearing a bit outside that
         // window is a no-op — it is already 0.
@@ -406,12 +422,23 @@ internal sealed class UsageMap(PageChannel channel, TableDefinition? table = nul
         if (bitmapPage == 0)
         {
             if (!set) return; // the bit is already clear — no need to materialize the bitmap page
+            // The record is to change: its page is locked and read again under the lock, as ACE's is — another user
+            // may have given the slot its bitmap page meanwhile.
+            _channel.LockForUpdate(mapPage);
+            page = _channel.ReadPage(mapPage).Span.ToArray();
+            record = page.AsSpan(mapOffset);
+            bitmapPage = ReferencePointer(record, slot, format);
+        }
+        if (bitmapPage == 0)
+        {
             bitmapPage = AllocateBitmapPage(slot);
             WriteReferencePointer(record, slot, format, bitmapPage);
             _channel.WritePage(mapPage, page);
         }
 
-        // The pointer comes out of the file, so the page is proven to be a bitmap page before a bit goes into it.
+        // The pointer comes out of the file, so the page is proven to be a bitmap page before a bit goes into it. It is
+        // locked before it is read.
+        _channel.LockForUpdate(bitmapPage);
         byte[] bitmap = ReadBitmapPage(_channel, bitmapPage).Span.ToArray();
         BitmapBits.Set(BitmapPageBits(bitmap, format), targetPage % pagesPerBitmap, set);
         _channel.WritePage(bitmapPage, bitmap);

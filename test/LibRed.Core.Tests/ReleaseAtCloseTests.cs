@@ -504,6 +504,10 @@ public class ReleaseAtCloseTests
                     table.Delete(table.Rows().WithIds().Single().Id);
                     Assert.All(chain, page => Assert.False(FreeMapBit(table.Channel, page)));
                 }
+                // The first knows of the second's close once its read of the commit slots has seen the second's slot
+                // move, as ACE's session does (measured, locking.md §3: an idle close after that read merges the
+                // released map; one sooner leaves it for a later last user).
+                TestDatabases.Poll(first);
                 Assert.All(chain, page => Assert.False(FreeMapBit(first.Channel, page)));
                 Assert.Superset(chain.ToHashSet(), MapPages(first.Channel, Format.ReleasedPagesMapPointerOffset));
             }

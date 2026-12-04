@@ -152,7 +152,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // A table's name is free only if no table, query or linked table has it (case-insensitively) — ACE's
         // rule, reported as ACE reports it, rather than as the MSysObjects index violation writing the row hits.
         if (ObjectNameExists(name, exceptObjectId: 0))
-            throw new SchemaObjectExistsException($"Table '{name}' already exists.", name);
+            throw JetCatalog.NameTaken(name, ObjectType.Table, JetCatalog.ObjectContainerParentId);
 
         // Fail early with a clear message rather than write a table Access would refuse to open.
         if (columns.Count > _channel.Format.MaxColumnsPerTable)
@@ -657,6 +657,10 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     {
         TableDefinition table = _catalog.FindTable(name) ?? throw new InvalidOperationException("Cannot find table or constraint.");
         _channel.LockTable(table.DefinitionPage, table.Name, TableUse.Design, out _);
+        // The design changed is the one the definition page has as read under the lock (PageChannel.ReadUnderLock),
+        // not the one this connection had: another user may have changed it since.
+        table = _catalog.FindTable(name) ?? throw new InvalidOperationException("Cannot find table or constraint.");
+        _catalog.Redesigning(table.DefinitionPage);
         // Read for its locks alone, which only a Jet user takes.
         if (!parent && _channel.UserNumber is not null
             && table.Columns.Any(c => c.Type is JetDataType.Memo or JetDataType.Ole || c.HasLongValueMap))
@@ -1036,7 +1040,9 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     private int AppendEmptyUsageMapRow(JetFormatBase format, int pageNumber)
     {
         // Read as every other append reads its page first: the header and the slot directory checked, so a page
-        // whose row count runs past it is refused rather than walked.
+        // whose row count runs past it is refused rather than walked. Locked before it is read: other tables' map
+        // records share the page, and another user may have added one.
+        _channel.LockForUpdate(pageNumber);
         PageBuffer buffer = _channel.ReadPage(pageNumber);
         new DataPage().Read(buffer, format);
         byte[] page = buffer.Span.ToArray();

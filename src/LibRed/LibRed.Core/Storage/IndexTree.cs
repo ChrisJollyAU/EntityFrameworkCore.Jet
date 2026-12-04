@@ -45,10 +45,17 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// so we land at/just-before any equal-key entry) and scans forward while keys could still match. The
     /// caller skips null keys (Jet allows multiple nulls in a unique index — verified vs ACE).
     /// </summary>
-    public bool KeyExists(IndexDef index, object?[] values, int? excludePointer = null)
+    /// <param name="index">The index.</param>
+    /// <param name="values">The row whose key is looked for.</param>
+    /// <param name="excludePointer">A row whose own entry does not count: an updated row's.</param>
+    /// <param name="toWrite">The look of a write that is to put the key in: the pages on the way down are locked as
+    /// the write locks them, each read from the file under its lock (<see cref="Descend(int, byte[])"/>), so the answer
+    /// is the file's and not this connection's cache's — ACE's <c>INSERT</c> and <c>UPDATE</c> refuse a key another
+    /// user added since they last read the index, and take one another user deleted (measured, locking.md §6).</param>
+    public bool KeyExists(IndexDef index, object?[] values, int? excludePointer = null, bool toWrite = false)
     {
         byte[] key = IndexKeyCodec.Encode(index.Columns, values);
-        int leaf = Descend(index.RootPage, WithTrailer(key, 0), path: null);
+        int leaf = Descend(index.RootPage, WithTrailer(key, 0), path: toWrite ? [] : null);
         int steps = 0;
         while (leaf != 0)
         {
@@ -300,6 +307,7 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
                 if (page != index.RootPage) ReleaseIndexPage(index, page);
 
         JetFormatBase format = _channel.Format;
+        _channel.LockForUpdate(index.RootPage);   // before it is read
         byte[] root = _channel.ReadPage(index.RootPage).Span.ToArray();
         EmptyLeaf(format, _table.DefinitionPage).AsSpan(0, format.IndexEntryDataOffset).CopyTo(root);
         _channel.WritePage(index.RootPage, root);
@@ -845,6 +853,8 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// it pushed right, leaf or node; unlinking an emptied leaf repairs both of its neighbours.</summary>
     private void SetSiblingLink(int pageNumber, int offset, int target, PageType type)
     {
+        // A neighbour is not on the path the descent locked: it is locked before it is read.
+        _channel.LockForUpdate(pageNumber);
         CheckedPage checkedPage = Read(_channel, pageNumber, _table.DefinitionPage);
         if (checkedPage.Type != type)
             throw new InvalidDataException(

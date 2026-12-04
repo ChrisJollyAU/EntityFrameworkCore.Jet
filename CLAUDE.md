@@ -370,24 +370,27 @@ parser: the lexer/parser are pre-generated and committed under `LibRed.Sql/Gramm
 > `JetDatabase.BarsNewConnections`; writes its commit slot on
 > page 0 around every batch of page writes; leaves a statement on its own waiting to be written, its page locks
 > held, and writes it about 500 ms after the statement returns — or sooner at the connection's next statement,
-> `COMMIT`, `ROLLBACK` or close — as ACE does (a `COMMIT` and a design change are written inside the call); reads
-> the slot table at the start of each statement and drops its
-> cached pages when another user's slot has moved; takes ACE's exclusive page lock when a statement first changes
+> `COMMIT`, `ROLLBACK` or close — as ACE does (a `COMMIT` and a design change are written inside the call); keeps
+> a page cache for each connection, reads the slot table every 5 seconds from the connection's open — at no
+> statement, lock or commit — and drops that cache when another user's slot has moved, running meanwhile on what
+> it has read, as ACE does; takes ACE's exclusive page lock when a statement first changes
 > a page (the table's TDEF page first for an INSERT into a table with an AutoNumber, the global maps' page before
-> reserving pages); and takes
-> table locks — shared for reads and writes, exclusive for a design change. A refused lock is retried as ACE
-> retries it and then fails with ACE's own message, and a statement that got a lock on a page another user has
-> since changed is rolled back and run again. So LibRed and Access can write one file at the same time.
+> reserving pages), reads the page from the file as the lock is taken, and goes on from it; and takes
+> table locks — shared for reads and writes, exclusive for a design change — reading the table's definition page
+> from the file under each. A refused lock is retried as ACE
+> retries it and then fails with ACE's own message. No statement is run again. So LibRed and Access can write one
+> file at the same time.
 >
 > - **Where it lives:** `LibRed.Core/IO/JetLockLayout.cs` (the one copy of the lock offsets), `JetLockFile.cs`
 >   (the OS range-lock primitive), `JetUserRegistration.cs` (a connection's user, and the table of the locks it
 >   holds), and the lock and publish paths in `PageChannel` / `PageCache` (`PublishBatch` is the one place a batch
->   and its slot writes go through); beside them `StatementScope.cs` (a statement's stale read and its run-again),
+>   and its slot writes go through, `PageCache.Poll` the one place the slots are read, `PageChannel.ReadUnderLock`
+>   the read of a page as its lock is taken); beside them
 >   `ConnectionLocks.cs` (the locks a connection holds, and a result's), `TdefCounters.cs`, `CatalogRewrite.cs` and
 >   `JetEngineSettings.cs` (ACE's settings by ACE's names). Locking is Core's alone: the Engine, ADO and EF layers
 >   hold none of it. One Jet user per connection — per `PageChannel`, each with its own lock-file
->   handle — as each ACE connection is one, two in one process included (measured); the per-file `PageCache` and
->   its publish gate are still the process's. `ILockManager` / `MonitorLockManager` are only the in-process seam.
+>   handle — as each ACE connection is one, two in one process included (measured), each with a `PageCache` of its own;
+>   the publish gate is still the process's, and channels that are no Jet user share one cache for each file. `ILockManager` / `MonitorLockManager` are only the in-process seam.
 > - **What takes no part:** an exclusive open (no lock file, no range locks — the OS share mode does it, as
 >   ACE's does) and every non-Windows platform. There LibRed is still a **single-writer** engine, and two
 >   processes writing one file corrupt it. On Windows no shared open is writable without being a registered user:
@@ -402,10 +405,11 @@ parser: the lexer/parser are pre-generated and committed under `LibRed.Sql/Gramm
 >   and publish under a lock, so a reader cannot see another handle's uncommitted pages. Where there is no Jet user
 >   (off Windows) connections stay optimistic among themselves, and a stale writer fails commit with
 >   a write-conflict error.
-> - **Still unlike ACE, or unsafe, even on Windows:** LibRed looks for another user's commit as every statement
->   begins and runs a statement again when a page it locked late had changed, where ACE reads the commit slots
->   every 5 s; the connections of one process share a page cache, so one reads another's commit on its next
->   statement where ACE's waits for its 5-second refresh; a refused long-value read fails the whole row, where
+> - **A connection reads another's commit up to 5 s late, as ACE's does** — one of its own process included.
+>   Until its poll a table another connection created is not found, one it dropped fails with 3011, one it gave an
+>   index fails with 3159; a test that reads one connection's write through another waits for the poll
+>   (`TestDatabases.Poll` / `AwaitPoll`) or opens the second connection afterwards.
+> - **Still unlike ACE, or unsafe, even on Windows:** a refused long-value read fails the whole row, where
 >   ACE's fails the long-value column; and LibRed's timer always writes a waiting batch, where ACE's leaves about
 >   half of the statements begun within a second of its last deferred write to its next statement or close
 >   (measured; what decides it is not known). Read

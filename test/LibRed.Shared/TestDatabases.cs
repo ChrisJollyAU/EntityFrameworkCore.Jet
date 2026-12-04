@@ -158,6 +158,26 @@ internal static class TestDatabases
         }
     }
 
+    /// <summary>Has <paramref name="database"/>'s connection read the commit slots now, as its poll does every
+    /// <c>PageTimeout</c> and as DAO's <c>DBEngine.Idle dbRefreshCache</c> has an ACE connection do at once (measured,
+    /// locking.md §6): a Jet user reads another connection's commits from then. Nothing for a connection that is no
+    /// Jet user, which shares its page cache with the others.</summary>
+    public static void Poll(JetDatabase database) => database.Channel.Poll();
+
+    /// <summary>Waits until <paramref name="seen"/> says a connection has read another user's commit, which it does
+    /// once its poll has found that user's slot moved — every <c>PageTimeout</c> from its open, as ACE's is
+    /// (measured, locking.md §6) — and asserts that it comes within one period.</summary>
+    public static void AwaitPoll(Func<bool> seen)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (!seen())
+        {
+            Assert.True(clock.Elapsed < IO.JetEngineSettings.PageTimeout + TimeSpan.FromSeconds(1),
+                "The connection did not read another user's commit within one poll.");
+            Thread.Sleep(50);
+        }
+    }
+
     /// <inheritdoc cref="AwaitDeferredWrite(string, int[])"/>
     /// <remarks>An exclusive holder's deferred write nobody else can see: the file is open to no one, and it has no
     /// lock file. A test of it watches the holder's own page writes (<c>ILockManager</c>).</remarks>

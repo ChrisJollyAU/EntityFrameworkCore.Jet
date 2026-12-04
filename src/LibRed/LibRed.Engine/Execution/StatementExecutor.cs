@@ -688,19 +688,9 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
                     $"Index or primary key cannot contain a Null value: column '{nullColumn.Name}' of "
                     + $"'{table.Name}' is Null, and index '{index.Name}' does not allow it.");
 
-        // A changed UNIQUE/PRIMARY key must not collide with another row (null keys are distinct — a
-        // unique index permits multiple nulls, so they're skipped, matching the insert rule).
-        foreach (IndexDef index in table.Definition.RealIndexes
-            .Where(i => i.IsUnique && i.Columns.Any(c => changed.Contains(c.Column.Index))))
-            if (!index.Columns.Any(c => values[c.Column.Index] is null) && table.HasDuplicateKey(index, values, id))
-                throw new ConstraintViolationException(
-                    $"Cannot update '{table.Name}': a row with the same " +
-                    $"{(index.IsPrimaryKey ? "primary key" : "unique key")} already exists (index '{index.Name}').",
-                    index.Name,
-                    index.IsPrimaryKey);
-
-        // Child side: a foreign key with a column set must still reference an existing parent (like an insert), which
-        // is looked up as the row is written.
+        // A unique key set must not collide with another row's, which the table asks its index as the row's entry
+        // moves (Table.Update). Child side: a foreign key with a column set must still reference an existing parent
+        // (like an insert), which is looked up as the row is written.
         table.Update(id, values, changed, ForeignKeysOf(table.Name).Length == 0 ? null
             : (row, relationship) => EnforceReferentialIntegrity(table.Name, row, relationship.Name, changed));
         stillToWrite?.Remove((table.Definition.DefinitionPage, id));
@@ -1294,18 +1284,19 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         // from this one (verified vs ACE).
         JetDatabase into = ExternalDatabases.Open(_database, statement.TableDatabase, writable: true);
         // The target is the one table ACE names differently when it is missing (verified), in another file too.
-        if (into.Catalog.FindTable(statement.Table) is not { } definition)
+        if (into.Catalog.FindTable(statement.Table) is null)
             throw new InvalidOperationException($"Could not find output table '{statement.Table}'.");
         // The target is opened when its rows are written, after the source (AppendRows): a read-only database refuses
         // the INSERT there, before a row's column or value is looked at, and after a source that cannot be found.
 
         // Target columns: the explicit list; DEFAULT VALUES provides none (every column takes its default);
-        // otherwise a bare VALUES (…) targets all columns in order.
-        IReadOnlyList<string> targets = statement.Columns.Count > 0
+        // otherwise a bare VALUES (…) targets all columns in order — the columns of the table as it is opened for the
+        // rows (AppendRows), so none here.
+        IReadOnlyList<string>? targets = statement.Columns.Count > 0
             ? statement.Columns
             : statement.DefaultValues
                 ? []
-                : definition.Columns.Select(c => c.Name).ToList();
+                : null;
 
         var evaluator = new ExpressionEvaluator(
             new EvalScope([], [], null), _scalarRunner, parameters: _parameters);
@@ -1359,12 +1350,15 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
 
     /// <summary>Appends an INSERT's rows to a table of this database, each given its values in the order of
     /// <paramref name="targets"/>: how many it wrote, the last AutoNumber it generated, and whether the table has
-    /// one.</summary>
+    /// one. With no <paramref name="targets"/>, every column of the table as it is opened here, in order: a column
+    /// another user added since this connection last read the table counts, as it does for ACE (measured: three
+    /// values for a table another connection had just given a fourth column are refused with 3346).</summary>
     private (int Affected, object? LastIdentity, bool Generates) AppendRows(
-        string tableName, IReadOnlyList<string> targets, IEnumerable<object?[]> rows)
+        string tableName, IReadOnlyList<string>? targets, IEnumerable<object?[]> rows)
     {
         Table table = _database.BeginInsert(tableName);
         var columns = table.Definition.Columns;
+        targets ??= [.. columns.Select(c => c.Name)];
         RowDefaults defaults = DefaultsOf(table.Definition);
 
         int affected = 0;
@@ -1375,8 +1369,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         void InsertRow(ReadOnlySpan<object?> supplied)
         {
             if (supplied.Length != targets.Count)
-                throw new InvalidOperationException(
-                    $"INSERT has {supplied.Length} values but {targets.Count} target columns.");
+                throw new InvalidOperationException("Number of query values and destination fields are not the same.");
 
             var values = new object?[columns.Count];
             var provided = new List<int>();
@@ -2133,6 +2126,8 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         var dirty = new Dictionary<(string, RowId), (Table Table, RowId Id, object?[] Original, object?[] Values)>();
         // A null-extended side's value array is the joined row's own, so it keys the new row it becomes.
         var newRows = new Dictionary<object?[], (Table Table, List<int> Provided)>(ReferenceEqualityComparer.Instance);
+        // The joined rows each row to write came from, and which table of them it is.
+        var joinedTo = new Dictionary<(string, RowId), (int TableIndex, List<(RowId Id, object?[] Values)[]> Combos)>();
         foreach (var combo in joinRows)
         {
             // Every SET of this joined row reads the row as it was before any of them.
@@ -2154,9 +2149,49 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
                 {
                     var key = (tables[ti].CacheKey, combo[ti].Id);
                     if (!dirty.ContainsKey(key)) dirty[key] = (TargetTable(tables, ti), combo[ti].Id, (object?[])shared.Clone(), shared);
+                    if (!joinedTo.TryGetValue(key, out var joined)) joinedTo[key] = joined = (ti, []);
+                    if (joined.Combos.Count == 0 || !ReferenceEquals(joined.Combos[^1], combo)) joined.Combos.Add(combo);
                 }
                 shared[col.Index] = results[i];
             }
+        }
+
+        // Each row's page is locked before the row is written, and read from the file under the lock. A row whose page
+        // so read is not the one this connection read it of is taken as read, as ACE takes it (measured, locking.md
+        // §6): its WHERE and its SET are evaluated again on it; one that no longer matches is passed over, its page
+        // let go and nothing counted; one that is gone is refused.
+        int passedOver = 0;
+        foreach (var key in dirty.Keys.ToList())
+        {
+            var (table, id, _, _) = dirty[key];
+            if (!table.LockRow(id, out object?[]? asRead)) continue;
+            if (asRead is null)
+            {
+                table.PassOver(id);
+                throw new InvalidOperationException(ChangedByAnotherUser);
+            }
+            (int ti, var combos) = joinedTo[key];
+            object?[]? revised = null;
+            foreach (var combo in combos)
+            {
+                var again = ((RowId Id, object?[] Values)[])combo.Clone();
+                again[ti] = (id, asRead);
+                var eval = new ExpressionEvaluator(new EvalScope(columns, Flatten(again, again.Length), null), _scalarRunner, _parameters, _session);
+                if (statement.Where is not null && !eval.IsTrue(statement.Where))
+                {
+                    passedOver++;
+                    continue;
+                }
+                revised ??= (object?[])asRead.Clone();
+                foreach (var target in targets.Where(t => t.TableIndex == ti))
+                    revised[target.Column.Index] = eval.Evaluate(target.Value);
+            }
+            if (revised is null)
+            {
+                dirty.Remove(key);
+                table.PassOver(id);
+            }
+            else dirty[key] = (table, id, asRead, revised);
         }
 
         // The rows this statement is still going to write, by table and row id. A cascade that reaches one of
@@ -2182,10 +2217,15 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             InsertNewRow(table.Name, table, defaults, values, provided);
         }
 
-        int affected = joinRows.Count;
+        int affected = joinRows.Count - passedOver;
         if (_session is not null) _session.RowCount = affected;
         return affected;
     }
+
+    // ACE's 3197, for a row an UPDATE read that another user has deleted by the time it locks the row's page.
+    private const string ChangedByAnotherUser =
+        "The Microsoft Access database engine stopped the process because you and another user are attempting to "
+        + "change the same data at the same time.";
 
     /// <summary>Whether a joined row's entry for a table is the null row an outer join supplies where the table has
     /// no match. Row id 0/0 is never a data row: page 0 is the database header.</summary>
@@ -2247,15 +2287,35 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         foreach (var combo in joinRows)
         {
             if (IsNullExtended(combo[ti]))
+            {
                 withoutRow++;
-            else
-                deleted.TryAdd(combo[ti].Id, combo[ti].Values); // one delete per distinct target row
+                continue;
+            }
+            deleted.TryAdd(combo[ti].Id, combo[ti].Values); // one delete per distinct target row
+        }
+
+        // Each row's page is locked before the row is deleted, and read from the file under the lock. A row whose page
+        // so read is not the one this connection read it of is taken as read, as ACE takes it (measured, locking.md
+        // §6): one another user changed is deleted as it now is, whether or not it still matches the WHERE — a DELETE
+        // does not ask again, where an UPDATE does — and one another user deleted is counted, nothing written for it.
+        int gone = 0;
+        foreach (RowId id in deleted.Keys.ToList())
+        {
+            if (!target.LockRow(id, out object?[]? asRead)) continue;
+            if (asRead is not null)
+            {
+                deleted[id] = asRead;
+                continue;
+            }
+            deleted.Remove(id);
+            target.PassOver(id);
+            gone++;
         }
 
         // Delete the distinct target rows and everything ON DELETE CASCADE reaches, children before parents.
         CascadeDelete(target, deleted.Select(kv => (kv.Key, kv.Value)));
 
-        int affected = deleted.Count + withoutRow;
+        int affected = deleted.Count + withoutRow + gone;
         if (_session is not null) _session.RowCount = affected;
         return affected;
     }

@@ -149,7 +149,9 @@ public class VersionByteDetectTests
                 raiser.CreateTable("Big", [new Catalog.ColumnSpec("N", Catalog.JetDataType.Int64, 8, IsFixedLength: true)]);
             }
 
-            // The other handle sees the new table, and the version that came with it.
+            // The other handle sees the new table, and the version that came with it — a Jet user once it has read the
+            // commit slots, as at its poll (TestDatabases.Poll).
+            TestDatabases.Poll(watcher);
             Assert.NotNull(watcher.Catalog.FindTable("Big"));
             Assert.Equal(JetVersion.Version16_2016, watcher.Format.Version);
         }

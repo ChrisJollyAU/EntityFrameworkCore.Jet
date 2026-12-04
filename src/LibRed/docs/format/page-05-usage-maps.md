@@ -502,8 +502,7 @@ This is allocation policy, not an on-disk requirement; see `docs/design/page-all
 >
 > **Where LibRed differs from ACE.** A held page lives in the handle, not on disk, until the close — as ACE's
 > does. While a look stays refused LibRed asks again as each statement begins, ends or fails, not at the further
-> points inside a statement at which ACE asks; an idle LibRed user's close merges a released map as soon as another
-> user's close has written it, where ACE's merges it only once its 5-second read has seen that close; and a write
+> points inside a statement at which ACE asks; and a write
 > made through the Core API in a transaction with no savepoint looks as that transaction commits, a caller ACE does
 > not have.
 >

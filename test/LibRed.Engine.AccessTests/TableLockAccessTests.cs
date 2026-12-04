@@ -138,7 +138,8 @@ public class TableLockAccessTests
                 transaction.Commit();
             }
             engine.ExecuteNonQuery("ALTER TABLE CN ADD COLUMN Y INTEGER");
-            Assert.Equal(1, LibRedCount(engine, "PN"));
+            // LibRed has PN's pages cached, and reads ACE's DELETE once its poll has seen ACE's slot move.
+            Assert.True(Poll(AceSees, () => LibRedCount(engine, "PN") == 1), "LibRed does not read ACE's DELETE.");
         }
         finally { TemporaryDatabase.Delete(path); }
     }
@@ -386,11 +387,13 @@ public class TableLockAccessTests
     private static string[] Values(QueryEngine engine, int count) =>
         [.. engine.ExecuteQuery($"SELECT A FROM T WHERE Id <= {count} ORDER BY Id").Rows.Select(r => (string)r[0]!)];
 
-    // The table's row count as LibRed reads it, or null when it has no such table.
+    // The table's row count as LibRed reads it, or null when it has no such table: ACE's 3078, or its 3011 for a table
+    // dropped since LibRed's catalog last read it, as AceCount takes ACE's.
     private static int? LibRedCount(QueryEngine engine, string table)
     {
         try { return Convert.ToInt32(engine.ExecuteQuery($"SELECT COUNT(*) FROM {table}").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture); }
         catch (LibRed.Sql.Binding.SqlBindException) { return null; }
+        catch (InvalidOperationException e) when (e.Message.StartsWith("The Microsoft Access database engine could not find the object", StringComparison.Ordinal)) { return null; }
     }
 
     private static string? Value(OleDbConnection ace, int id)

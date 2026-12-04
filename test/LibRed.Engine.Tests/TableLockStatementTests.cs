@@ -645,10 +645,12 @@ public class TableLockStatementTests
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
         using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-tablelock-");
         using JetDatabase first = JetDatabase.Open(copy.Path, readOnly: false);
-        using JetDatabase second = JetDatabase.Open(copy.Path, readOnly: false);
         var a = new QueryEngine(first);
-        var b = new QueryEngine(second);
         int tdef = CreateTable(a, first, "T");
+        // Connected once the table is there: a Jet user reads the catalog as it connects, and finds a table created
+        // after that only at its poll, as ACE's does (measured: 3078 for a second connection of the process).
+        using JetDatabase second = JetDatabase.Open(copy.Path, readOnly: false);
+        var b = new QueryEngine(second);
         Assert.Equal((1, 2), (first.Channel.UserNumber, second.Channel.UserNumber));
 
         a.ExecuteNonQuery("BEGIN TRANSACTION");

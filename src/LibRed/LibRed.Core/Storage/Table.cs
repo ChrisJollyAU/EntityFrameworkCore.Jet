@@ -364,6 +364,9 @@ public sealed class Table
         {
             Channel.CatalogRewrite.RowUpdated();
             bool[] stored = ReadToWrite(setColumns);
+            // The row's page is locked before the row is read: the entries its indexes hold are those of the row as
+            // the file has it under the lock.
+            Channel.LockForUpdate(id.Page);
             object?[] original = GetRow(id, SeekDecoder(stored)) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
             var set = new HashSet<int>(setColumns);
             for (int i = 0; i < values.Length; i++)
@@ -381,6 +384,10 @@ public sealed class Table
             foreach (IndexDef index in indexes)
             {
                 if (reference is not null) writer.CheckReferences(index, values, reference, gained: null);
+                // A unique index is asked for the row's new key as its entry is about to move, under the write's locks
+                // (measured: ACE's UPDATE refuses a key another user added since it read the index, and takes one
+                // another user deleted).
+                writer.EnforceUnique(tree, index, values, id.Packed, gained: null);
                 MoveIndexEntry(index, original, values, id);
             }
         });
@@ -402,17 +409,13 @@ public sealed class Table
             new RowInserter(Channel, Definition).CountKeyMoved(index, atStatementEnd: _locked);
     }
 
-    /// <summary>Whether <paramref name="values"/>' key already exists in <paramref name="index"/> for a row
-    /// other than <paramref name="excludeRow"/> — used to enforce a UNIQUE/PRIMARY index on UPDATE.</summary>
-    public bool HasDuplicateKey(IndexDef index, object?[] values, RowId excludeRow) =>
-        new IndexTree(Channel, Definition).KeyExists(index, values, excludeRow.Packed);
-
     /// <summary>Deletes the row at <paramref name="id"/>: its space reclaimed, its entry removed from every index, its
     /// long values freed and the table's counts lowered (<see cref="RowInserter.Delete"/>).</summary>
     public void Delete(RowId id)
     {
         Write(() =>
         {
+            Channel.LockForUpdate(id.Page);   // before the row is read (Update)
             object?[] values = GetRow(id, SeekDecoder(ReadToWrite(null))) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
             // Only a table with a complex column has values elsewhere to remove, so only it asks MSysComplexColumns:
             // on a file whose registry is damaged, ACE deletes from any other table as usual (measured).
@@ -484,6 +487,29 @@ public sealed class Table
         LockForWrite(TableUse.Delete);
         Channel.RefuseIfReadOnly(ReadOnlyWrite.RowDelete);
     }
+
+    /// <summary>Locks the page of the row at <paramref name="id"/>, which a statement is about to update or delete, as
+    /// the write of the row locks it, and says whether the statement is to look at the row again: ACE reads the page
+    /// from the file under the lock and evaluates the statement on the row as read (measured, locking.md §6).</summary>
+    /// <param name="id">The row, as the statement read it before the lock.</param>
+    /// <param name="asRead">The row as read under the lock, every column of it, when the page so read is not the one
+    /// the statement read the row of; null when the row is gone from it — another user deleted it.</param>
+    /// <returns>Whether the page read under the lock is another than the statement read: the caller then goes on from
+    /// <paramref name="asRead"/>. False — the row is as the statement read it — in every other case, and outside a
+    /// transaction, where no lock is held past the write.</returns>
+    public bool LockRow(RowId id, out object?[]? asRead)
+    {
+        asRead = null;
+        Channel.LockForUpdate(id.Page);
+        if (!Channel.ReadAnew(id.Page)) return false;
+        asRead = GetRow(id);
+        return true;
+    }
+
+    /// <summary>Lets go of the page of the row at <paramref name="id"/> that <see cref="LockRow"/> locked, when the
+    /// statement passes the row over and has written nothing on the page: ACE lets the page go at once (measured,
+    /// locking.md §6).</summary>
+    public void PassOver(RowId id) => Channel.LetGoUnwritten(id.Page);
 
     /// <summary>States that rows of this table are about to be looked for as the children of a row of a relationship's
     /// parent that a statement deletes or re-keys — the table holding the relationship's foreign key.</summary>

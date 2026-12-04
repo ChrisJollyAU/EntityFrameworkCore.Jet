@@ -269,8 +269,11 @@ public class CommitSlotProtocolTests
         Assert.Equal(0xCDAB, Slot(copy.Path, 2));
     }
 
+    // ACE 16 (measured, this table and row): with the row rewritten in the file and another user's slot moved, the next
+    // statement still reads the row as cached, and reads the new one once the connection's poll — every 5 s from its
+    // connect — has seen the slot move.
     [Fact]
-    public void Another_users_commit_is_seen_by_the_next_statement_once_its_slot_moves()
+    public void Another_users_commit_is_seen_once_the_poll_finds_its_slot_moved()
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
         using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-commitslot-");
@@ -286,16 +289,49 @@ public class CommitSlotProtocolTests
         // Another user rewrites the row in place — first without moving its slot.
         RewriteInFile(copy.Path, "ZQXJZQXJZQXJ", "YQXJZQXJZQXJ");
 
-        // A limitation, not a goal: with no slot change there is nothing to notice, and the cached image is served.
+        // With no slot change there is nothing to notice, and the cached image is served.
         Assert.Equal("ZQXJZQXJZQXJ", ReadT(database));
 
-        // Its batch ends, as every batch does, with its slot.
+        // Its batch ends, as every batch does, with its slot: the next statement still reads the cached row, and the
+        // poll drops the cache.
         WriteSlot(copy.Path, 2, (ushort)(Slot(copy.Path, 2) + 1));
+        Assert.Equal("ZQXJZQXJZQXJ", ReadT(database));
+        TestDatabases.AwaitPoll(() => ReadT(database) == "YQXJZQXJZQXJ");
+    }
+
+    // ACE 16 (measured): the user's own slot does not count at its poll — its slot overwritten from outside drops
+    // nothing, where any other slot written from outside, one nobody holds included, drops the cache.
+    [Fact]
+    public void The_users_own_slot_written_from_outside_drops_nothing_at_the_poll()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-commitslot-");
+
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        database.CreateTable("CS", [
+            new ColumnSpec("Id", JetDataType.Int32, 4, IsFixedLength: true),
+            new ColumnSpec("T", JetDataType.Text, 40, IsFixedLength: false),
+        ], primaryKey: ["Id"]);
+        database.OpenTable("CS").Insert([1, "ZQXJZQXJZQXJ"]);
+        Assert.Equal("ZQXJZQXJZQXJ", ReadT(database));   // the data page is now cached, and nothing waits
+        int own = database.Channel.UserNumber!.Value;
+
+        RewriteInFile(copy.Path, "ZQXJZQXJZQXJ", "YQXJZQXJZQXJ");
+        WriteSlot(copy.Path, own, (ushort)(Slot(copy.Path, own) + 1));
+        TestDatabases.Poll(database);
+        Assert.Equal("ZQXJZQXJZQXJ", ReadT(database));
+
+        WriteSlot(copy.Path, 200, (ushort)(Slot(copy.Path, 200) + 1));
+        TestDatabases.Poll(database);
         Assert.Equal("YQXJZQXJZQXJ", ReadT(database));
     }
 
+    // The transaction holds its page's lock, which no other user's write gets past. Bytes written into the page from
+    // outside under that lock, a slot moved with them, do not stop the COMMIT, which writes the page as the
+    // transaction has it, as ACE's does (measured, ACE 16: a row's page changed in the file and a slot moved while a
+    // transaction that had updated another row of it was open — the COMMIT succeeded, and the page was ACE's image).
     [Fact]
-    public void A_transaction_open_across_another_users_commit_of_its_page_is_refused_at_commit()
+    public void A_transactions_COMMIT_writes_its_page_over_bytes_written_into_it_under_its_lock()
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
         using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-commitslot-");
@@ -304,7 +340,6 @@ public class CommitSlotProtocolTests
         channel.BeginTransaction();
         WriteMarker(channel, 5, 0x51);
 
-        // Another user writes page 5 and ends its batch.
         using (var other = new FileStream(copy.Path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
         {
             other.Seek(5L * Format.PageSize + 100, SeekOrigin.Begin);
@@ -312,10 +347,9 @@ public class CommitSlotProtocolTests
         }
         WriteSlot(copy.Path, 2, (ushort)(Slot(copy.Path, 2) + 1));
 
-        var conflict = Assert.Throws<InvalidOperationException>(() => channel.CommitTransaction());
-        Assert.Contains("write conflict on page 5", conflict.Message, StringComparison.Ordinal);
-        channel.RollbackTransaction();
-        Assert.Equal(0x77, channel.ReadPage(5).Span[100]);
+        channel.CommitTransaction();
+        Assert.Equal(0x51, channel.ReadPage(5).Span[100]);
+        Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
     }
 
     [Fact]
@@ -422,7 +456,7 @@ public class CommitSlotProtocolTests
 
             for (int attempts = 2; attempts <= 3; attempts++)
             {
-                var refused = Assert.Throws<InvalidOperationException>(() => channel.ReadConsistent(() => 0, runAgain: true));
+                var refused = Assert.Throws<InvalidOperationException>(() => channel.ReadConsistent(() => 0, own: true));
                 Assert.Equal("Could not save; currently locked by another user.", refused.Message);
                 Assert.Equal(attempts, writes.Pages.Count);
             }
@@ -431,7 +465,7 @@ public class CommitSlotProtocolTests
             refusing.Unlock(5L * Format.PageSize, Format.PageSize);
         }
 
-        Assert.Equal(0, channel.ReadConsistent(() => 0, runAgain: true));
+        Assert.Equal(0, channel.ReadConsistent(() => 0, own: true));
         Assert.Equal(before + 1, Slot(copy.Path, 1));
         Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
         Assert.True(TestDatabases.NoPageIsLocked(copy.Path));
@@ -463,11 +497,11 @@ public class CommitSlotProtocolTests
             if (next == "statement")
             {
                 // While the fault is there the statement meets it itself.
-                Assert.Same(failure, Assert.Throws<NotSupportedException>(() => channel.ReadConsistent(() => 0, runAgain: true)));
+                Assert.Same(failure, Assert.Throws<NotSupportedException>(() => channel.ReadConsistent(() => 0, own: true)));
                 Assert.Equal([5, 5], writes.Pages);
             }
             writes.Fail = null;
-            if (next == "statement") Assert.Equal(0, channel.ReadConsistent(() => 0, runAgain: true));
+            if (next == "statement") Assert.Equal(0, channel.ReadConsistent(() => 0, own: true));
             if (next == "commit")
             {
                 channel.BeginTransaction();
@@ -507,10 +541,10 @@ public class CommitSlotProtocolTests
             refusing.Lock(at, count);
             for (int statement = 0; statement < 2; statement++)
                 Assert.Equal("Could not save; currently locked by another user.",
-                    Assert.Throws<InvalidOperationException>(() => channel.ReadConsistent(() => 0, runAgain: true)).Message);
+                    Assert.Throws<InvalidOperationException>(() => channel.ReadConsistent(() => 0, own: true)).Message);
             refusing.Unlock(at, count);
         }
-        Assert.Equal(0, channel.ReadConsistent(() => 0, runAgain: true));
+        Assert.Equal(0, channel.ReadConsistent(() => 0, own: true));
         Assert.True(TestDatabases.NoPageIsLocked(copy.Path));
     }
 
@@ -545,14 +579,14 @@ public class CommitSlotProtocolTests
             refusing.Lock(slot, Format.CommitByteSlotSize);
             for (int statement = 0; statement < 2; statement++)
                 Assert.Equal("Could not save; currently locked by another user.",
-                    Assert.Throws<InvalidOperationException>(() => channel.ReadConsistent(() => 0, runAgain: true)).Message);
+                    Assert.Throws<InvalidOperationException>(() => channel.ReadConsistent(() => 0, own: true)).Message);
             refusing.Unlock(slot, Format.CommitByteSlotSize);
         }
         Assert.Equal(was, TestDatabases.ReadPage(copy.Path, 5));
         Assert.Equal(before, Slot(copy.Path, 1));
         Assert.False(TestDatabases.NoPageIsLocked(copy.Path));
 
-        Assert.Equal(0, channel.ReadConsistent(() => 0, runAgain: true));
+        Assert.Equal(0, channel.ReadConsistent(() => 0, own: true));
         Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
         Assert.Equal(before + 1, Slot(copy.Path, 1));
         Assert.True(TestDatabases.NoPageIsLocked(copy.Path));
@@ -583,7 +617,7 @@ public class CommitSlotProtocolTests
             Thread.Sleep(TestDatabases.DeferredWriteBound);
             Assert.Equal([5], writes.Pages);   // the timer's attempt
 
-            Assert.Equal(0, other.ReadConsistent(() => 0, runAgain: true));   // a statement of the other's runs
+            Assert.Equal(0, other.ReadConsistent(() => 0, own: true));   // a statement of the other's runs
             other.BeginTransaction();
             WriteMarker(other, 6, 0x61);   // and writes another page
             other.CommitTransaction();
@@ -600,7 +634,7 @@ public class CommitSlotProtocolTests
         other.RollbackTransaction();
         Assert.Equal([5], writes.Pages);
 
-        Assert.Equal(0, channel.ReadConsistent(() => 0, runAgain: true));   // its own statement writes it
+        Assert.Equal(0, channel.ReadConsistent(() => 0, own: true));   // its own statement writes it
         Assert.Equal([5, 5], writes.Pages);
         Assert.Equal(0x51, TestDatabases.ReadPage(copy.Path, 5)[100]);
     }
@@ -634,7 +668,7 @@ public class CommitSlotProtocolTests
             channel.Dispose();
 
             // The other connection's share of the cache is still its own.
-            Assert.Equal(0, beside.ReadConsistent(() => 0, runAgain: true));
+            Assert.Equal(0, beside.ReadConsistent(() => 0, own: true));
             Assert.Equal(TestDatabases.ReadPage(copy.Path, 5), beside.ReadPage(5).Span.ToArray());
         }
         Assert.False(File.Exists(JetLockFile.PathFor(copy.Path)));

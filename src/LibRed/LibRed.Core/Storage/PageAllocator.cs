@@ -133,7 +133,7 @@ internal sealed class PageAllocator
             if (_takenEarly[i] >= _reservationStart && _takenEarly[i] < _reservationStart + 32)
                 added &= ~(1u << (_takenEarly[i] - _reservationStart));
         if (added == 0) return;
-        try { ReadGlobalMaps(claim: true, refuseStale: false); }
+        try { ReadGlobalMaps(claim: true); }
         catch (Exception e) when (e is InvalidOperationException or InvalidDataException) { }   // the rollback meets it
     }
 
@@ -533,7 +533,7 @@ internal sealed class PageAllocator
         bool claimed = false;
         _channel.WhileAlone(() =>
         {
-            claimed = ClaimToGiveBack(refuseStale: false);
+            claimed = ClaimToGiveBack();
             if (!claimed) return;
             foreach (int page in _pending) Free(page);
             foreach (int page in own ?? []) Free(page);
@@ -594,7 +594,7 @@ internal sealed class PageAllocator
                 // An idle close that is not alone has nothing to do. Any other without its look locks page 1 now:
                 // refused past the retries, ACE closes writing nothing of it, and the pages it held are in neither
                 // map, unusable until a compact, as ACE leaves them (measured).
-                if (!looked && (idle || !ClaimToGiveBack(refuseStale: false)))
+                if (!looked && (idle || !ClaimToGiveBack()))
                 {
                     _reservationBits = 0;
                     _owners.Clear();
@@ -611,7 +611,7 @@ internal sealed class PageAllocator
                 held.UnionWith(_pending);   // what a look refused left waiting goes with the pages held
                 _pending.Clear();
                 _lookDue = false;
-                (_, MapRecord released) = ReadGlobalMaps(refuseStale: false);
+                (_, MapRecord released) = ReadGlobalMaps();
                 // Every bit kept, none bounded by the file: a page past its end is one taken unwritten, or never
                 // materialized (below).
                 SortedSet<int> pages = [.. held];
@@ -981,18 +981,17 @@ internal sealed class PageAllocator
     /// <remarks>A change to the global maps is a read-modify-write of their holder page — page 1 where ACE creates
     /// them — which ACE makes under that page's write lock, reading the page again once it holds it (locking.md §4).
     /// So with <paramref name="claim"/> — every caller that may change the maps — the holder pages are locked
-    /// (<see cref="PageChannel.LockForUpdate"/>) before the records are read: a lock newly taken after another user
-    /// committed drops the cache, so what is read is no older than the lock, and refuses the statement unless
-    /// <paramref name="refuseStale"/> is false — for a caller that reads nothing it uses before this. Held to the end
+    /// (<see cref="PageChannel.LockForUpdate"/>) before the records are read, and read from the file as they are
+    /// locked, so what is read is no older than the lock. Held to the end
     /// of the transaction. Outside one it does nothing, and each map write locks its page as it is written.</remarks>
-    private (MapRecord Free, MapRecord Released) ReadGlobalMaps(bool claim = true, bool refuseStale = true)
+    private (MapRecord Free, MapRecord Released) ReadGlobalMaps(bool claim = true)
     {
         (var freePointer, var releasedPointer) = ReadMapPointers(_channel.ReadPage(0).Span);
         if (freePointer == releasedPointer)
             throw new InvalidDataException(
                 $"Page 0 names the same record (page {freePointer.Page}, row {freePointer.Row}) for the global " +
                 "free-pages and released-pages maps; they must be distinct.");
-        if (claim) Claim(freePointer.Page, releasedPointer.Page, refuseStale, JetLockPurpose.PageWrite);
+        if (claim) Claim(freePointer.Page, releasedPointer.Page, JetLockPurpose.PageWrite);
 
         MapRecord free = ReadMapRecord("free-pages", freePointer);
         MapRecord released = ReadMapRecord("released-pages", releasedPointer);
@@ -1003,18 +1002,18 @@ internal sealed class PageAllocator
     /// <summary>Locks the maps' holder pages, <paramref name="free"/>'s and <paramref name="released"/>'s, for
     /// <paramref name="purpose"/> (<see cref="PageChannel.LockForUpdate"/>); false when one whose refusal ends in no lock
     /// was refused.</summary>
-    private bool Claim(int free, int released, bool refuseStale, JetLockPurpose purpose) =>
+    private bool Claim(int free, int released, JetLockPurpose purpose) =>
         free <= 0 || released <= 0
-        || (_channel.LockForUpdate(free, refuseStale, purpose) && _channel.LockForUpdate(released, refuseStale, purpose));
+        || (_channel.LockForUpdate(free, purpose) && _channel.LockForUpdate(released, purpose));
 
     /// <summary>Locks the global maps' holder page — page 1 where ACE creates them — to give pages back into the free
     /// map, as ACE locks it: retried as a page write, and refused once the retries are spent with nothing raised
     /// (<see cref="JetLockPurpose.GiveBack"/>). False then: nothing is locked, and the caller holds the pages, or leaves
     /// them, as ACE does (page-05 §9.1).</summary>
-    private bool ClaimToGiveBack(bool refuseStale)
+    private bool ClaimToGiveBack()
     {
         (var free, var released) = ReadMapPointers(_channel.ReadPage(0).Span);
-        return Claim(free.Page, released.Page, refuseStale, JetLockPurpose.GiveBack);
+        return Claim(free.Page, released.Page, JetLockPurpose.GiveBack);
     }
 
     /// <summary>The free-pages and released-pages map pointers, (row, page), as page 0 names them.</summary>

@@ -918,7 +918,7 @@ public class PageLockAccessTests
     }
 
     [Fact]
-    public void ACEs_child_INSERT_in_a_transaction_refuses_LibReds_parent_DELETE_with_3218_and_after_COMMIT_3200()
+    public void ACEs_child_INSERT_in_a_transaction_refuses_LibReds_parent_DELETE_with_3218_and_after_COMMIT_the_cached_look_finds_no_child()
     {
         string path = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
         try
@@ -941,9 +941,14 @@ public class PageLockAccessTests
                 transaction.Commit();
             }
 
-            var related = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery("DELETE FROM Parents WHERE Id = 1"));
-            Assert.Equal("The record cannot be deleted or changed because table 'Children' includes related records.", related.Message);
-            Assert.Equal(2, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM Parents").Rows.Single()[0]));
+            // LibRed made the tables and has the child's index cached, with no child in it: its look for the parent's
+            // children reads that cache until its poll, finds none, and the parent goes, the child left with no parent
+            // — as ACE's does (measured, ACE 16, these tables, the deleting connection the one that made them and
+            // another inserting the child in a transaction: 3218 beside it, and after its COMMIT the DELETE of one row,
+            // the child still there six seconds on; locking.md §6, a parent's look for its children reads the cache).
+            Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM Parents WHERE Id = 1"));
+            Assert.Equal(1, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM Parents").Rows.Single()[0]));
+            Assert.Equal(1, Convert.ToInt32(Scalar(ace, "SELECT ParentId FROM Children")));
         }
         finally { TemporaryDatabase.Delete(path); }
     }
@@ -1052,8 +1057,17 @@ public class PageLockAccessTests
             third.Unlock(offset, length);
             engine.ExecuteNonQuery("COMMIT");
             Assert.Equal(2, Convert.ToInt32(Scalar(ace, "SELECT COUNT(*) FROM AceMade"), System.Globalization.CultureInfo.InvariantCulture));
-            Assert.True(Poll(AceSees, () => Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM AceMade").Rows.Single()[0],
-                System.Globalization.CultureInfo.InvariantCulture) == 2), "LibRed did not read ACE's rows.");
+            // The table ACE made after LibRed connected is not in LibRed's catalog until its poll, as one LibRed makes is
+            // not in ACE's (3078 meanwhile, measured both ways).
+            Assert.True(Poll(AceSees, () =>
+            {
+                try
+                {
+                    return Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM AceMade").Rows.Single()[0],
+                        System.Globalization.CultureInfo.InvariantCulture) == 2;
+                }
+                catch (LibRed.Sql.Binding.SqlBindException) { return false; }
+            }), "LibRed did not read ACE's rows.");
         }
         finally { TemporaryDatabase.Delete(path); }
     }

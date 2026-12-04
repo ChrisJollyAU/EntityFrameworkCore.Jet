@@ -103,7 +103,7 @@ public class ReaderWriterIsolationTests
             writer.ExecuteNonQuery("UPDATE IsolationRows SET ValueText = 'new'");
             AssertGeneration(reader, "old");
             writer.ExecuteNonQuery("COMMIT");
-            AssertGeneration(reader, "new");
+            AssertCommitRead(readerDb, reader);
         }
         finally { TemporaryDatabase.Delete(path); }
     }
@@ -119,13 +119,16 @@ public class ReaderWriterIsolationTests
         try
         {
             using var childDb = JetDatabase.Open(path, readOnly: false);
-            using var parentDb = JetDatabase.Open(path, readOnly: false);
             var child = new QueryEngine(childDb);
-            var parent = new QueryEngine(parentDb);
 
             child.ExecuteNonQuery("CREATE TABLE Parents (Id LONG PRIMARY KEY)");
             child.ExecuteNonQuery(
                 "CREATE TABLE Children (Id LONG PRIMARY KEY, ParentId LONG REFERENCES Parents (Id))");
+            // Connected once the tables are there: a Jet user reads the catalog as it connects, and finds a table
+            // created after that only once its poll has seen the creator's slot move, as ACE's does (measured, a
+            // second connection of the process: 3078 until its poll).
+            using var parentDb = JetDatabase.Open(path, readOnly: false);
+            var parent = new QueryEngine(parentDb);
             child.ExecuteNonQuery("INSERT INTO Parents (Id) VALUES (1)");
             child.ExecuteNonQuery("INSERT INTO Parents (Id) VALUES (2)");
 
@@ -176,13 +179,14 @@ public class ReaderWriterIsolationTests
         try
         {
             using var parentDb = JetDatabase.Open(path, readOnly: false);
-            using var childDb = JetDatabase.Open(path, readOnly: false);
             var parent = new QueryEngine(parentDb);
-            var child = new QueryEngine(childDb);
 
             parent.ExecuteNonQuery("CREATE TABLE Parents (Id LONG PRIMARY KEY)");
             parent.ExecuteNonQuery(
                 "CREATE TABLE Children (Id LONG PRIMARY KEY, ParentId LONG REFERENCES Parents (Id))");
+            // Connected once the tables are there, as in the tests above.
+            using var childDb = JetDatabase.Open(path, readOnly: false);
+            var child = new QueryEngine(childDb);
             parent.ExecuteNonQuery("INSERT INTO Parents (Id) VALUES (1)");
             parent.ExecuteNonQuery("INSERT INTO Parents (Id) VALUES (2)");
 
@@ -230,13 +234,16 @@ public class ReaderWriterIsolationTests
         try
         {
             using var childDb = JetDatabase.Open(path, readOnly: false);
-            using var parentDb = JetDatabase.Open(path, readOnly: false);
             var child = new QueryEngine(childDb);
-            var parent = new QueryEngine(parentDb);
 
             child.ExecuteNonQuery("CREATE TABLE Parents (Id LONG PRIMARY KEY)");
             child.ExecuteNonQuery(
                 "CREATE TABLE Children (Id LONG PRIMARY KEY, ParentId LONG REFERENCES Parents (Id))");
+            // Connected once the tables are there: a Jet user reads the catalog as it connects, and finds a table
+            // created after that only once its poll has seen the creator's slot move, as ACE's does (measured, a
+            // second connection of the process: 3078 until its poll).
+            using var parentDb = JetDatabase.Open(path, readOnly: false);
+            var parent = new QueryEngine(parentDb);
             child.ExecuteNonQuery("INSERT INTO Parents (Id) VALUES (1)");
             child.ExecuteNonQuery("INSERT INTO Parents (Id) VALUES (2)");
 
@@ -275,13 +282,16 @@ public class ReaderWriterIsolationTests
         try
         {
             using var childDb = JetDatabase.Open(path, readOnly: false);
-            using var parentDb = JetDatabase.Open(path, readOnly: false);
             var child = new QueryEngine(childDb);
-            var parent = new QueryEngine(parentDb);
 
             child.ExecuteNonQuery("CREATE TABLE Parents (Id LONG PRIMARY KEY)");
             child.ExecuteNonQuery(
                 "CREATE TABLE Children (Id LONG PRIMARY KEY, ParentId LONG REFERENCES Parents (Id))");
+            // Connected once the tables are there: a Jet user reads the catalog as it connects, and finds a table
+            // created after that only once its poll has seen the creator's slot move, as ACE's does (measured, a
+            // second connection of the process: 3078 until its poll).
+            using var parentDb = JetDatabase.Open(path, readOnly: false);
+            var parent = new QueryEngine(parentDb);
             child.ExecuteNonQuery("INSERT INTO Parents (Id) VALUES (1)");
 
             // The child table is renamed before the row goes in, and the parent after: a transaction that has written
@@ -302,6 +312,12 @@ public class ReaderWriterIsolationTests
                 var refused = Assert.Throws<InvalidOperationException>(() => parent.ExecuteNonQuery("DELETE FROM Parents WHERE Id = 1"));
                 Assert.Equal(OpenedExclusively("Parents"), refused.Message);
                 child.ExecuteNonQuery("COMMIT");
+                // The other connection reads the table under its old name until its poll has seen the rename, and
+                // under the new one from then, as ACE's does (measured, a DAO rename beside an OLE DB connection of the
+                // process: the old name read the table and the new one gave 3078 until the poll, then the reverse).
+                Assert.Single(parent.ExecuteQuery("SELECT Id FROM Children").Rows);
+                Assert.Throws<LibRed.Sql.Binding.SqlBindException>(() => parent.ExecuteQuery("SELECT Id FROM Kids"));
+                LibRed.Core.Tests.TestDatabases.AwaitPoll(() => parentDb.Catalog.FindTable("Kids") is not null);
                 Assert.Single(parent.ExecuteQuery("SELECT Id FROM Kids").Rows);
                 return;
             }
@@ -337,12 +353,13 @@ public class ReaderWriterIsolationTests
         try
         {
             using var childDb = JetDatabase.Open(path, readOnly: false);
-            using var parentDb = JetDatabase.Open(path, readOnly: false);
             var child = new QueryEngine(childDb);
-            var parent = new QueryEngine(parentDb);
 
             child.ExecuteNonQuery("CREATE TABLE Parents (Id LONG PRIMARY KEY)");
             child.ExecuteNonQuery("CREATE TABLE Children (Id LONG PRIMARY KEY, ParentId LONG)");
+            // Connected once the tables are there, as in the tests above.
+            using var parentDb = JetDatabase.Open(path, readOnly: false);
+            var parent = new QueryEngine(parentDb);
             child.ExecuteNonQuery("INSERT INTO Parents (Id) VALUES (1)");
             child.ExecuteNonQuery("INSERT INTO Children (Id, ParentId) VALUES (10, 1)");
 
@@ -407,7 +424,7 @@ public class ReaderWriterIsolationTests
             while (!commit.IsCompleted)
                 AssertSingleGeneration(reader);
             commit.GetAwaiter().GetResult();
-            AssertGeneration(reader, "new");
+            AssertCommitRead(readerDb, reader);
         }
         finally { TemporaryDatabase.Delete(path); }
     }
@@ -430,6 +447,22 @@ public class ReaderWriterIsolationTests
             .Rows.Select(row => (string)row[0]!).Distinct().ToArray();
         Assert.Single(values);
         Assert.Contains(values[0], new[] { "old", "new" });
+    }
+
+    // What a reader that has the table's pages cached reads once the writer's COMMIT has returned. A Jet user has a
+    // page cache of its own and reads the commit once its poll has seen the writer's slot move, as an ACE connection
+    // does, two of one process included (measured, ACE 16, this table, a second connection of the process: 'old'
+    // right after the COMMIT, 'new' six seconds on). Connections that are no Jet user share one cache, and read it at
+    // once.
+    private static void AssertCommitRead(JetDatabase readerDb, QueryEngine reader)
+    {
+        if (readerDb.Channel.UserNumber is not null)
+        {
+            AssertGeneration(reader, "old");
+            LibRed.Core.Tests.TestDatabases.AwaitPoll(() =>
+                "new".Equals(reader.ExecuteQuery("SELECT ValueText FROM IsolationRows WHERE Id = 1").Rows.Single()[0]));
+        }
+        AssertGeneration(reader, "new");
     }
 
     private static void AssertGeneration(QueryEngine reader, string expected)

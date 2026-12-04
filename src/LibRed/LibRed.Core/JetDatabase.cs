@@ -34,6 +34,7 @@ public sealed class JetDatabase : IDisposable
         // Find MSysObjects via the page-0 bootstrap pointer: its page is also its own MSysObjects Id, but that row
         // can only be read once the table has been found.
         _catalog = new JetCatalog(channel, DefinitionPage.CatalogRootPage);
+        if (channel.UserNumber is not null) _catalog.ReadAtConnect();
     }
 
     /// <summary>The decoded database definition page (page 0) — re-read whenever the format version has moved
@@ -271,15 +272,15 @@ public sealed class JetDatabase : IDisposable
     }
 
     /// <summary>Runs a logical read without allowing a concurrent multi-page commit to publish halfway through.
-    /// Shared — reads on this file run concurrently with each other. A statement: run again when it meets another
-    /// user's commit (<see cref="PageChannel.ReadConsistent{T}"/>).</summary>
-    public T ReadConsistent<T>(Func<T> action) => _channel.ReadConsistent(action, runAgain: true);
+    /// Shared — reads on this file run concurrently with each other. A statement: the connection's waiting batch is written
+    /// before it begins (<see cref="PageChannel.ReadConsistent{T}"/>).</summary>
+    public T ReadConsistent<T>(Func<T> action) => _channel.ReadConsistent(action, own: true);
 
     /// <summary>Runs a logical write with every other reader and writer on this file excluded, so a reader
     /// never observes it half-published. Writing statements must use this rather than
     /// <see cref="ReadConsistent{T}"/>: the shared scope cannot be upgraded. A statement, as
     /// <see cref="ReadConsistent{T}"/> is.</summary>
-    public T WriteExclusive<T>(Func<T> action) => _channel.WriteExclusive(action, runAgain: true);
+    public T WriteExclusive<T>(Func<T> action) => _channel.WriteExclusive(action, own: true);
 
     /// <summary>Begins a page-level transaction; writes are undoable until <see cref="Commit"/>.</summary>
     public void BeginTransaction() => _channel.BeginTransaction();
@@ -381,7 +382,6 @@ public sealed class JetDatabase : IDisposable
     {
         get
         {
-            _channel.Asked();
             return _catalog;
         }
     }
@@ -805,8 +805,6 @@ public sealed class JetDatabase : IDisposable
             if (_external.TryGetValue(key, out JetDatabase? database) && (!writable || !database._channel.IsReadOnly))
                 return database;
             _external[key] = database = Open(path, readOnly: !writable, password);
-            // Its scopes are part of this database's statements (PageChannel.StatementScope).
-            database._channel.StatementScope = _channel.StatementScope;
             _externalOpened.Add(database);
             return database;
         }
@@ -857,7 +855,13 @@ public sealed class JetDatabase : IDisposable
         TableDefinition def = Find(name);
         _channel.LockTable(def.DefinitionPage, def.Name, use, out OpenResult? forTheOpen);
         forTheOpen?.Dispose();
-        return Opened(def);
+        // The table is the one its definition page says it is as read under the lock (PageChannel.ReadUnderLock), as
+        // ACE reads that page at every statement's open: another user's design change shows at once, and a table
+        // another user has dropped, which this connection's catalog still names, is refused with ACE's 3011
+        // (JetCatalog.ReadTableDefinition).
+        TableDefinition asRead = Find(name);
+        Catalog.Opening(asRead, toInsert: use == TableUse.Insert);
+        return Opened(asRead);
     }
 
     // The two halves every open of a table by name is made of: the definition the name finds, and the table over it.

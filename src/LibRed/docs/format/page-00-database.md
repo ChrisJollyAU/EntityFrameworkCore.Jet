@@ -393,8 +393,9 @@ later row — the rows before it, which ACE keeps; one for a refused `INSERT`'s 
 statement returns, and one more after it when the row was refused at a unique index. The cases are in
 [locking.md §6](locking.md#6-commit-slots-and-page-writes).
 
-**Idle reads.** An idle shared user reads the whole 512-byte table every 5 seconds (measured); what it compares
-and which process's read leads to a cache refresh are not known.
+**The poll.** A shared user reads the whole 512-byte table every 5 seconds from its connect, idle or inside a
+statement, and compares every slot but its own with what it last read there: one that moved drops its page cache
+(measured, [locking.md §6](locking.md#6-commit-slots-and-page-writes)).
 
 **Reopening does not reset it; compacting does.** The counter carries straight across a close and reopen. A
 DAO `CompactDatabase` writes a whole new file and its slot 1 starts at **256**, the idle value, then counts
@@ -402,7 +403,7 @@ normally from there.
 
 **LibRed** writes its own slot with the same rule — slot *n* as shared user *n*, slot 0 holding the file
 exclusively, none when it is neither — and writes page 0 only up to `0xE00`, so every other user's slot stays
-as it is on the file. A registered LibRed user reads the table at the start of each statement and commit, and
+as it is on the file. A registered LibRed user reads the table every 5 seconds from its open, as ACE's does, and
 drops its cached pages when a slot other than its own has moved ([locking.md §6](locking.md#6-commit-slots-and-page-writes)).
 After `FF FF` it goes on from `00 01`; what ACE does there is not measured.
 
