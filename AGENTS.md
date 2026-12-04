@@ -401,6 +401,20 @@ parser: the lexer/parser are pre-generated and committed under `LibRed.Sql/Gramm
 >   and publish under a lock, so a reader cannot see another handle's uncommitted pages. Where there is no Jet user
 >   (off Windows) connections stay optimistic among themselves, and a stale writer fails commit with
 >   a write-conflict error.
+> - **The locking is still being learned; the rest is not.** Page reads and writes and the query pipeline are
+>   mature, well tested and understood. The multi-user locking is not: we are still finding out what ACE does. So
+>   do not assume the locking's current behaviour is correct, and do not patch over it, work around it, or bolt
+>   something onto it to make a case pass. Some of it may need redesigning — and a redesign is **planned in full
+>   first**, then implemented, never grown piece by piece out of fixes. Tests of the locking can and probably will
+>   change as we learn more (still only to what ACE is measured to do). Tests that are *not* about locking are a
+>   different matter: be very careful with them — a locking change that breaks one is far more likely to be wrong
+>   than the test is.
+> - **Rule — lock a page before you read what you are going to change.** Take the page's lock
+>   (`PageChannel.LockForUpdate`) *before* reading the bytes a write derives from — a row, a usage map's bit, an
+>   index leaf, a counter — and read them from the file under that lock. Never read first and lock at the write.
+>   A path that read first lost rows against ACE (an `INSERT` appending to a page image it had read before its
+>   lock), and the run-again machinery that used to cover for such paths only hid them. Where ACE takes no lock on
+>   a page it leaves as it is, look first, then lock and read again before changing it.
 > - **A connection reads another's commit up to 5 s late, as ACE's does** — one of its own process included.
 >   Until its poll a table another connection created is not found, one it dropped fails with 3011, one it gave an
 >   index fails with 3159; a test that reads one connection's write through another waits for the poll
