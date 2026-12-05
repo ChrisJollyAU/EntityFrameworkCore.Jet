@@ -333,9 +333,14 @@ public sealed class DataPage : Page
     /// bytes themselves record. So this reads the leading pointer and ignores whatever follows, rather than
     /// asserting a width. The checks that matter are unchanged and do the real work — the target must be in the
     /// file, owned by the same table, and a nonempty hidden inline row.
+    /// <para>With <paramref name="toWrite"/> — a caller that writes the target page, an <c>UPDATE</c> or a
+    /// <c>DELETE</c> of the row — the page is locked before it is read (<see cref="PageChannel.LockForUpdate"/>),
+    /// and read from the file under the lock: the write is derived from the page as it is then, not from an image
+    /// read before another user's change to it, as ACE locks a relocated row's pointer page and then the page it
+    /// was moved to (locking.md §7.2, §7.3).</para>
     /// </remarks>
     internal static RelocatedRow ResolveRelocation(PageChannel channel, int owningTablePage,
-        DataPage.RowSlot sourceSlot, ReadOnlySpan<byte> sourceBytes)
+        DataPage.RowSlot sourceSlot, ReadOnlySpan<byte> sourceBytes, bool toWrite = false)
     {
         if (sourceSlot.IsDeleted || !sourceSlot.HasOverflow)
             throw new InvalidDataException("A relocation source must be a live overflow row slot.");
@@ -348,6 +353,7 @@ public sealed class DataPage : Page
             throw new InvalidDataException(
                 $"Relocation pointer targets page {pageNumber}, outside the file's 1..{channel.PageCount - 1} range.");
 
+        if (toWrite) channel.LockForUpdate(pageNumber);
         PageBuffer targetBuffer = channel.ReadPageShared(pageNumber);
         uint owner = DataPage.ReadOwner(targetBuffer.Span, channel.Format);
         if (owner != (uint)owningTablePage)

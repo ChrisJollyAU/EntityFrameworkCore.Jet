@@ -183,7 +183,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         // Long-value (memo/OLE) columns: keep an unchanged column's on-disk descriptor verbatim (so it is not
         // needlessly re-materialised onto fresh LVAL pages), and free a changed column's old chained pages —
         // after the new values are written, as ACE does: the UPDATE that frees them never reuses them.
-        byte[] oldRow = ReadRowBytes(id);
+        byte[] oldRow = ReadRowBytes(id, toWrite: true);
         // One layout for both: the trailer arithmetic is the same for either selection off this row.
         RowCodec.Layout oldLayout = RowCodec.ParseLayout(_table, format, oldRow);
         var oldDescriptors = RowCodec.LongValueDescriptors(_table.Columns, oldLayout, oldRow);
@@ -258,7 +258,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             DataPage.TryReadRow(srcPage, format, id.Row,
                 out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
             DataPage.RelocatedRow target = DataPage.ResolveRelocation(
-                _channel, _table.DefinitionPage, sourceSlot, sourceBytes);
+                _channel, _table.DefinitionPage, sourceSlot, sourceBytes, toWrite: true);
             if (TryRewriteRowInPlace(target.Buffer.PageNumber, target.RowNumber, record, rewrite: true))
             {
                 // The page holding the pointer is written with it, as it is: ACE's UPDATE of a relocated row writes
@@ -433,7 +433,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
 
         // The row's page first, before an index's or a long value's, as ACE locks them (measured).
         _channel.LockForUpdate(id.Page);
-        byte[] rowBytes = ReadRowBytes(id);
+        byte[] rowBytes = ReadRowBytes(id, toWrite: true);
         var oldDescriptors = RowCodec.LongValueDescriptors(_table, format, rowBytes);
 
         // Which real indexes this row was the LAST holder of a key for. Asked before the row and its entries go, with
@@ -460,7 +460,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
                 DataPage.TryReadRow(new PageBuffer(page.AsMemory(0, format.PageSize), id.Page), format, id.Row,
                     out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
                 ReclaimRelocationTarget(format, DataPage.ResolveRelocation(
-                    _channel, _table.DefinitionPage, sourceSlot, sourceBytes));
+                    _channel, _table.DefinitionPage, sourceSlot, sourceBytes, toWrite: true));
             }
 
             DataPage.ReclaimRow(page.AsSpan(0, format.PageSize), format, id.Row);
@@ -809,6 +809,10 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         {
             DataPage.TryReadRow(new PageBuffer(srcPage, id.Page), format, id.Row,
                 out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
+            // The page the row was moved to is read here before it is locked, at its write. The caller locks the rows'
+            // own pages ahead of the re-lay, in ACE's order (SchemaEditor.AlterColumnTypeInPlace), and that page is not
+            // among them; what keeps other users out of it is the table's design lock, where one is held
+            // (SchemaEditor.DesignTable; none through the Core API outside a transaction, locking.md §11.2).
             DataPage.RelocatedRow target = DataPage.ResolveRelocation(
                 _channel, _table.DefinitionPage, sourceSlot, sourceBytes);
             if (TryRewriteRowInPlace(target.Buffer.PageNumber, target.RowNumber, record)) return;
@@ -824,8 +828,9 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
     }
 
     /// <summary>The full inline bytes of the row at <paramref name="id"/>, following an overflow-forward
-    /// pointer to the row's real location if the slot has been relocated.</summary>
-    private byte[] ReadRowBytes(RowId id)
+    /// pointer to the row's real location if the slot has been relocated — with <paramref name="toWrite"/>, locking the
+    /// page it was moved to before it is read (<see cref="DataPage.ResolveRelocation"/>).</summary>
+    private byte[] ReadRowBytes(RowId id, bool toWrite = false)
     {
         JetFormatBase format = _channel.Format;
         PageBuffer page = _channel.ReadPageShared(id.Page);
@@ -833,7 +838,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
             throw new InvalidDataException($"Row {id.Page}:{id.Row} does not exist.");
         if (!slot.HasOverflow) return bytes.ToArray();
 
-        return DataPage.ResolveRelocation(_channel, _table.DefinitionPage, slot, bytes).Bytes.ToArray();
+        return DataPage.ResolveRelocation(_channel, _table.DefinitionPage, slot, bytes, toWrite).Bytes.ToArray();
     }
 
     /// <summary>

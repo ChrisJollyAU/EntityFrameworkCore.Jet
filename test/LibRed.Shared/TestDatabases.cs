@@ -256,6 +256,19 @@ internal static class TestDatabases
         return (row, page, holder.Span.ToArray(), slot);
     }
 
+    /// <summary>The page holding the pointer of the row of <paramref name="table"/> whose first column is
+    /// <paramref name="id"/>, a row moved out of its page, and the page it was moved to, as the database reads them
+    /// (<see cref="Pages.DataPage.ResolveRelocation"/>).</summary>
+    public static (int Pointer, int Moved) Relocation(JetDatabase database, string table, int id) => database.ReadConsistent(() =>
+    {
+        Storage.Table rows = database.OpenTable(table);
+        var at = rows.Rows().WithIds()
+            .Single(r => Convert.ToInt32(r.Values[0], System.Globalization.CultureInfo.InvariantCulture) == id).Id;
+        Assert.True(Pages.DataPage.TryReadRow(database.Channel.ReadPageShared(at.Page), database.Channel.Format, at.Row,
+            out Pages.DataPage.RowSlot slot, out ReadOnlySpan<byte> bytes) && slot.HasOverflow, $"Row {id} was not moved out of its page.");
+        return (at.Page, Pages.DataPage.ResolveRelocation(database.Channel, rows.Definition.DefinitionPage, slot, bytes).Buffer.PageNumber);
+    });
+
     /// <summary>On the closed file at <paramref name="path"/>, makes the logical index-info block called
     /// <paramref name="relationship"/> in <paramref name="table"/>'s definition a plain index's: its relationship byte
     /// (<see cref="Formats.JetFormatBase.IndexInfoFkTypeOffset"/>) written 0, everything else — the block's name, its

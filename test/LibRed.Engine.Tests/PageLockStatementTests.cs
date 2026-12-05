@@ -1946,15 +1946,7 @@ public class PageLockStatementTests
                 wait.Stop();
                 Assert.True(wait.ElapsedMilliseconds < 1000, $"The UPDATE took {wait.ElapsedMilliseconds} ms.");
                 Assert.Equal(new string('y', 250), engine.ExecuteQuery($"SELECT Wide FROM BT WHERE Id = {id}").Rows.Single()[0]);
-                return database.ReadConsistent(() =>
-                {
-                    Storage.Table table = database.OpenTable("BT");
-                    var at = table.Rows().WithIds().Single(r => Convert.ToInt32(r.Values[0]) == id).Id;
-                    Assert.True(Pages.DataPage.TryReadRow(database.Channel.ReadPageShared(at.Page), database.Channel.Format, at.Row,
-                        out Pages.DataPage.RowSlot slot, out ReadOnlySpan<byte> bytes) && slot.HasOverflow);
-                    return Pages.DataPage.ResolveRelocation(database.Channel, table.Definition.DefinitionPage, slot, bytes)
-                        .Buffer.PageNumber;
-                });
+                return TestDatabases.Relocation(database, "BT", id).Moved;
             }
 
             HoldExclusive(other, pages[0]);
@@ -1987,14 +1979,7 @@ public class PageLockStatementTests
         int id = database.ReadConsistent(() => Convert.ToInt32(   // a row on a full page
             database.OpenTable("BT").Rows().WithIds().First(r => r.Id.Page == pages[3]).Values[0]));
         Assert.Equal(1, engine.ExecuteNonQuery($"UPDATE BT SET Wide = String(250, 'y') WHERE Id = {id}"));
-        (int pointer, int moved) = database.ReadConsistent(() =>
-        {
-            Storage.Table table = database.OpenTable("BT");
-            var at = table.Rows().WithIds().Single(r => Convert.ToInt32(r.Values[0]) == id).Id;
-            Assert.True(Pages.DataPage.TryReadRow(database.Channel.ReadPageShared(at.Page), database.Channel.Format, at.Row,
-                out Pages.DataPage.RowSlot slot, out ReadOnlySpan<byte> bytes) && slot.HasOverflow);
-            return (at.Page, Pages.DataPage.ResolveRelocation(database.Channel, table.Definition.DefinitionPage, slot, bytes).Buffer.PageNumber);
-        });
+        (int pointer, int moved) = TestDatabases.Relocation(database, "BT", id);
         Assert.NotEqual(pointer, moved);
 
         byte pointerMarked = Writes(copy.Path, pointer), movedMarked = Writes(copy.Path, moved);
@@ -2002,6 +1987,64 @@ public class PageLockStatementTests
         TestDatabases.AwaitDeferredWrite(database);   // both are in the file about 500 ms after the UPDATE
         Assert.NotEqual(movedMarked, Writes(copy.Path, moved));
         Assert.NotEqual(pointerMarked, Writes(copy.Path, pointer));
+    }
+
+    // An UPDATE or a DELETE of a relocated row locks the page the row was moved to before it reads anything of it, and
+    // goes on from that page as read under the lock. ACE 16 (measured, the file calls traced: a row of R grown out of its
+    // full page, then UPDATE R SET A = 5 of it, and DELETE of it): the pointer's page locked and read, then the page the
+    // row is on locked and read, both written. So another user's change made while it held that page is kept — to
+    // another row of the page, and to the relocated row itself, whose pointer's page that change leaves as it was (ACE
+    // 16, two connections: the second's change to the moved row kept, the first's SET on top — locking.md §7.2,
+    // PageLockAccessTests).
+    [Theory]
+    [InlineData("UPDATE BT SET Kv = 5 WHERE Id = {0}", false)]
+    [InlineData("DELETE FROM BT WHERE Id = {0}", false)]
+    [InlineData("UPDATE BT SET Kv = 5 WHERE Id = {0}", true)]
+    public void A_write_of_a_relocated_row_keeps_another_users_change_to_the_page_it_was_moved_to(string statement, bool sameRow)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = OpenLogged(copy.Path);
+        var engine = new QueryEngine(database);
+        int[] pages = CreateRoomOnThreePages(engine, database);
+        int id = database.ReadConsistent(() => Convert.ToInt32(   // a row on a full page
+            database.OpenTable("BT").Rows().WithIds().First(r => r.Id.Page == pages[3]).Values[0]));
+        Assert.Equal(1, engine.ExecuteNonQuery($"UPDATE BT SET Wide = String(250, 'y') WHERE Id = {id}"));
+        (int pointer, int moved) = TestDatabases.Relocation(database, "BT", id);
+        Assert.NotEqual(pointer, moved);
+        int marked = sameRow ? id : database.ReadConsistent(() => Convert.ToInt32(   // another row of the page it was moved to
+            database.OpenTable("BT").Rows().WithIds().First(r => r.Id.Page == moved && Convert.ToInt32(r.Values[0]) != id).Values[0]));
+        Assert.Equal(1, engine.ExecuteNonQuery($"UPDATE BT SET Wide = 'MARKERAAAAAA' WHERE Id = {marked}"));
+        TestDatabases.AwaitDeferredWrite(database);
+        Assert.Equal((pointer, moved), TestDatabases.Relocation(database, "BT", id));   // still moved to that page
+        Assert.Equal("MARKERAAAAAA", engine.ExecuteQuery($"SELECT Wide FROM BT WHERE Id = {marked}").Rows.Single()[0]);   // cached
+
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, moved);
+        int affected = -1;
+        Thread run = OnOwnThread(() => affected = engine.ExecuteNonQuery(
+            string.Format(System.Globalization.CultureInfo.InvariantCulture, statement, id)));
+        Thread.Sleep(400);
+        Assert.True(run.IsAlive);   // waiting for the page the row was moved to
+        Assert.False(ExclusiveIsFree(other, pointer));   // the pointer's page locked first, ACE's order
+        RewriteInFile(copy.Path, "MARKERAAAAAA", "MARKERBBBBBB");   // the other user's change
+        WriteSlot(copy.Path, OtherUser, (ushort)(Slot(copy.Path, OtherUser) + 1));
+        ReleaseExclusive(other, moved);
+
+        run.Join();
+        Assert.Equal(1, affected);
+        TestDatabases.AwaitDeferredWrite(database);
+        if (statement.StartsWith("DELETE", StringComparison.Ordinal))
+        {
+            Assert.Empty(engine.ExecuteQuery($"SELECT Id FROM BT WHERE Id = {id}").Rows);
+            Assert.Equal("MARKERBBBBBB", engine.ExecuteQuery($"SELECT Wide FROM BT WHERE Id = {marked}").Rows.Single()[0]);
+        }
+        else
+        {
+            Assert.Equal("MARKERBBBBBB", engine.ExecuteQuery($"SELECT Wide FROM BT WHERE Id = {marked}").Rows.Single()[0]);
+            Assert.Equal(5, Convert.ToInt32(engine.ExecuteQuery($"SELECT Kv FROM BT WHERE Id = {id}").Rows.Single()[0]));
+        }
+        AssertNothingLocked(other, copy.Path);
     }
 
     // A write goes down an index of more than two levels with its exclusive lock on the root and on the leaf, and its

@@ -925,19 +925,23 @@ after one round. Setting columns of both tables locks and writes both rows' page
 
 **A row moved out of its page.** An `UPDATE` that grows a row out of its page moves it as an `INSERT` places a row
 (§6.2), and writes the page holding the row's pointer with the page the row is on. An `UPDATE` of a relocated row
-also locks a second data page with room that it does not use, and the table's usage-map page, which it does not
-write.
+locks the pointer's page and reads it, then locks the page the row was moved to and reads it, and writes both. An
+`UPDATE` from a connection that has both pages cached keeps a change another user made to the row where it was moved
+to, the pointer's page left as it was: the `SET` is written on the row as read under the lock (§9.3). An `UPDATE` of
+a relocated row also locks a second data page with room that it does not use, and the table's usage-map page, which
+it does not write.
 
 ### 7.3 `DELETE`
 
 **Row by row**, one after another: the row's data page — a relocated row's pointer page, then the page it was moved
-to — and the table's usage-map page when the page's free-space bit changes; then the path of each index, in the
-table's index order; then the first page of each chained long value (the shared byte, then the upgrade, §6.5), the
-column's usage-map page, and the page of a long value stored on one page. A parent row's children are looked for
-and a cascade written as §6.4 says. Then, once, after the last row: MSysObjects' definition page (a session that has
-written a system table, §7.5) and the table's definition page — one row or many; and last, when the statement gives
-pages back — a chain's, or a data page it emptied — the look (§5.6). Emptied data pages are not given back by that
-statement's batch, which leaves page 1 unwritten; they go at close ([page-05 §9.1](page-05-usage-maps.md)).
+to, each read under its lock — and the table's usage-map page when the page's free-space bit changes; then the path
+of each index, in the table's index order; then the first page of each chained long value (the shared byte, then the
+upgrade, §6.5), the column's usage-map page, and the page of a long value stored on one page. A parent row's
+children are looked for and a cascade written as §6.4 says. Then, once, after the last row: MSysObjects' definition
+page (a session that has written a system table, §7.5) and the table's definition page — one row or many; and last,
+when the statement gives pages back — a chain's, or a data page it emptied — the look (§5.6). Emptied data pages are
+not given back by that statement's batch, which leaves page 1 unwritten; they go at close
+([page-05 §9.1](page-05-usage-maps.md)).
 
 **With no `WHERE`**, a `DELETE` that empties the table at once writes the table's usage-map page and its definition
 page; it takes no lock another user's shared byte on a chain refuses (§6.5).
@@ -1736,16 +1740,21 @@ global map has just given it. **It locks a page before it reads the bytes it cha
 the lock is newly taken (`PageChannel.ReadUnderLock`), whatever it had cached; where ACE takes no lock on a page it
 leaves as it is, it looks first and then locks and reads again before changing it. A row an `UPDATE` or `DELETE` read
 before its page was locked is read again under the lock when the page differs (`Table.LockRow`) and the engine
-evaluates the `WHERE` and `SET` on it, as §9.3; no statement is run again. Inside a transaction the lock is taken when
-the page is first written, before its committed image is read as the commit's baseline, and held until the commit's
-batch has ended — for a statement on its own, until the waiting batch is written — or until the transaction, or the
-savepoint frame that first wrote the page, is rolled back. A page refused by one connection's lock is refused to
-another connection of the same process at the statement, with 3218, not at `COMMIT`. A refused lock is retried as §4
-says (`JetLockPurpose`), sleeping 100 ms between attempts and holding the statement's publish gate meanwhile, so the
-process's other statements on the file wait with it (only its writers, when the waiting statement only reads) — the
-holder's `COMMIT` on another thread among them, as ACE's waits. The data page with room a row is to go on
-(`RowInserter.FindPageWithRoom`) is tried once (`JetLockPurpose.RowPlacement`) and passed over, its free-space bit
-left set. A page whose write lock is refused is let go from the cache (`PageChannel.LockThenRead`).
+evaluates the `WHERE` and `SET` on it, as §9.3; no statement is run again. For a relocated row the page it was moved
+to is locked too, after the pointer's page, before anything of the row is read, and read under that lock
+(`DataPage.ResolveRelocation`, for the row's `UPDATE` and `DELETE`); `Table.LockRow` reads the row again when
+either page differs, as ACE locks and reads them (§7.2, §7.3). A row passed over, or found gone (§9.3), has its page
+let go at once (`PageChannel.LetGoUnwritten`); a relocated row's page it was moved to is kept (not measured, §12;
+§11.3). Inside a transaction the lock is taken when the page is first written, before its committed image is read as
+the commit's baseline, and held until the commit's batch has ended — for a statement on its own, until the waiting
+batch is written — or until the transaction, or the savepoint frame that first wrote the page, is rolled back. A
+page refused by one connection's lock is refused to another connection of the same process at the statement, with
+3218, not at `COMMIT`. A refused lock is retried as §4 says (`JetLockPurpose`), sleeping 100 ms between attempts and
+holding the statement's publish gate meanwhile, so the process's other statements on the file wait with it (only its
+writers, when the waiting statement only reads) — the holder's `COMMIT` on another thread among them, as ACE's
+waits. The data page with room a row is to go on (`RowInserter.FindPageWithRoom`) is tried once
+(`JetLockPurpose.RowPlacement`) and passed over, its free-space bit left set. A page whose write lock is refused is
+let go from the cache (`PageChannel.LockThenRead`).
 
 LibRed has **no row-level mode**: it locks a page it writes exclusively, a range that covers the bytes of the rows at
 indexes 0 to 255 and more — so it is refused the page while a DAO recordset holds a row of it, and refuses a
@@ -1890,6 +1899,7 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | An `UPDATE` of a referenced key | looks for the children before the new entry is placed | after |
 | A row failing two rules | refused by the first index in index order; a `CHECK` before any index | an `UPDATE`'s duplicate key is found before the row is written; a `CHECK` is evaluated after the row is written, its parents' bytes taken first |
 | A relocated row's `UPDATE` | locks a second data page with room and the usage-map page, writing neither | locks neither |
+| A row an `UPDATE` passes over, or a `DELETE` finds gone (§9.3) | works row by row: the page let go at once | locks every row's page before it writes any, one lock for the rows on a page: letting the page go can let go of it under another row still to be written there, whose write locks the page again and writes values evaluated on the row as read before — another user's change made meanwhile can be lost; a relocated row's page it was moved to is kept with the statement's other pages |
 | A `ROLLBACK` releasing | the table locks first | the pages, the bytes, then the table locks |
 | Design change: order of the catalog tables' definition pages at the end and at `COMMIT` | follows no rule found | the order it first wrote a row of each |
 | Design change: a relationship's parent's design lock | after the catalog rows (at once for `DROP TABLE`) | before them |
@@ -1982,9 +1992,10 @@ Unmeasured, and so not stated as fact above:
 - An index of more than two levels: whether a node's shared byte is kept, inside a transaction, through a statement
   that fails; what a root that splits is locked with.
 - A row moved out of its page: why its `UPDATE` locks a second data page with room that it does not use, and the
-  table's usage-map page that it does not write. Whether another user's byte on an `INSERT`'s own definition page
-  stops an `INSERT` into a table with an AutoNumber when held from a handle registered as another user number (one
-  held so did not stop an `INSERT` whose table's AutoNumber was not recorded).
+  table's usage-map page that it does not write; what an `UPDATE` that passes such a row over (§9.3) does with the
+  page the row was moved to. Whether another user's byte on an `INSERT`'s own definition page stops an `INSERT` into
+  a table with an AutoNumber when held from a handle registered as another user number (one held so did not stop an
+  `INSERT` whose table's AutoNumber was not recorded).
 - The waiting batch (§8.2): what decides that a statement's batch is not written when its wait is over and stays to
   the connection's next statement, and for how long an idle connection would hold it; what decides how much of a
   large statement on its own each batch written while it runs carries; what ACE does when the write of a waiting

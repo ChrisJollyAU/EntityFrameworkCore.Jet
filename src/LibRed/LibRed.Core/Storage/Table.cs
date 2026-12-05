@@ -183,8 +183,15 @@ public sealed class Table
     /// (<see cref="ConnectionLocks.ReadLongValue{T}"/>); null with none.</summary>
     internal OpenResult? ReadingUnder => _cover is { Held: true } cover ? cover : null;
 
-    private object?[]? GetRow(RowId id, RowCodec decoder)
+    private object?[]? GetRow(RowId id, RowCodec decoder, bool toWrite = false) =>
+        FindRow(id, toWrite, out ReadOnlySpan<byte> bytes, out _) ? decoder.Decode(bytes) : null;
+
+    // The bytes of the row at id — of a relocated row, on the page it was moved to, rowPage — or false when the slot is
+    // empty or deleted. With toWrite — a write of the row, its own page locked — the page a relocated row was moved to is
+    // locked before it is read (DataPage.ResolveRelocation).
+    private bool FindRow(RowId id, bool toWrite, out ReadOnlySpan<byte> bytes, out int rowPage)
     {
+        rowPage = id.Page;
         if (id.Page <= 0 || id.Page >= Channel.PageCount)
             throw new InvalidDataException(
                 $"Row pointer {id.Page}:{id.Row} is outside the file's 1..{Channel.PageCount - 1} page range.");
@@ -193,21 +200,22 @@ public sealed class Table
         // without copying the 4 KB page out — the bytes are consumed immediately by Decode. Both were the
         // seek's per-row hot cost.
         PageBuffer page = Channel.ReadPageShared(id.Page);
-        if (!Pages.DataPage.TryReadRow(page, Channel.Format, id.Row, out DataPage.RowSlot slot, out ReadOnlySpan<byte> bytes))
-            return null;
+        if (!Pages.DataPage.TryReadRow(page, Channel.Format, id.Row, out DataPage.RowSlot slot, out bytes))
+            return false;
 
         uint owner = DataPage.ReadOwner(page.Span, Channel.Format);
         if (owner != (uint)Definition.DefinitionPage)
             throw new InvalidDataException($"Row page {id.Page} belongs to TDEF {owner}, not TDEF {Definition.DefinitionPage}.");
 
-        if (slot.IsDeleted) return null;
+        if (slot.IsDeleted) return false;
         if (slot.HasOverflow)
         {
             DataPage.RelocatedRow target = DataPage.ResolveRelocation(
-                Channel, Definition.DefinitionPage, slot, bytes);
-            return decoder.Decode(target.Bytes);
+                Channel, Definition.DefinitionPage, slot, bytes, toWrite);
+            bytes = target.Bytes;
+            rowPage = target.Buffer.PageNumber;
         }
-        return decoder.Decode(bytes);
+        return true;
     }
 
     /// <summary>Yields the rows whose <paramref name="index"/> key equals <paramref name="values"/> — an index
@@ -367,7 +375,7 @@ public sealed class Table
             // The row's page is locked before the row is read: the entries its indexes hold are those of the row as
             // the file has it under the lock.
             Channel.LockForUpdate(id.Page);
-            object?[] original = GetRow(id, SeekDecoder(stored)) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
+            object?[] original = GetRow(id, SeekDecoder(stored), toWrite: true) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
             var set = new HashSet<int>(setColumns);
             for (int i = 0; i < values.Length; i++)
                 if (i < stored.Length && !stored[i]) continue;   // a calculated result, a long value not set: never read
@@ -416,7 +424,7 @@ public sealed class Table
         Write(() =>
         {
             Channel.LockForUpdate(id.Page);   // before the row is read (Update)
-            object?[] values = GetRow(id, SeekDecoder(ReadToWrite(null))) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
+            object?[] values = GetRow(id, SeekDecoder(ReadToWrite(null)), toWrite: true) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
             // Only a table with a complex column has values elsewhere to remove, so only it asks MSysComplexColumns:
             // on a file whose registry is damaged, ACE deletes from any other table as usual (measured).
             IEnumerable<ComplexColumn> complexColumns = Definition.Columns.Any(c => c.Type == JetDataType.Complex)
@@ -492,23 +500,27 @@ public sealed class Table
     /// the write of the row locks it, and says whether the statement is to look at the row again: ACE reads the page
     /// from the file under the lock and evaluates the statement on the row as read (measured, locking.md §9.3).</summary>
     /// <param name="id">The row, as the statement read it before the lock.</param>
-    /// <param name="asRead">The row as read under the lock, every column of it, when the page so read is not the one
-    /// the statement read the row of; null when the row is gone from it — another user deleted it.</param>
-    /// <returns>Whether the page read under the lock is another than the statement read: the caller then goes on from
-    /// <paramref name="asRead"/>. False — the row is as the statement read it — in every other case, and outside a
-    /// transaction, where no lock is held past the write.</returns>
+    /// <param name="asRead">The row as read under the lock, every column of it, when a page so read — the row's, or for
+    /// a relocated row the page it was moved to — is not the one the statement read; null when the row is gone from
+    /// it — another user deleted it.</param>
+    /// <returns>Whether a page read under the lock is another than the statement read — the row's, or a relocated row's
+    /// pointer page and then the page it was moved to, locked and read in that order, as ACE locks them (locking.md
+    /// §7.2, §7.3): the caller then goes on from <paramref name="asRead"/>. False — the row is as the statement read it
+    /// — in every other case, and outside a transaction, where no lock is held past the write.</returns>
     public bool LockRow(RowId id, out object?[]? asRead)
     {
         asRead = null;
         Channel.LockForUpdate(id.Page);
-        if (!Channel.ReadAnew(id.Page)) return false;
+        bool found = FindRow(id, toWrite: true, out _, out int rowPage);
+        if (!Channel.ReadAnew(id.Page) && !(found && Channel.ReadAnew(rowPage))) return false;
         asRead = GetRow(id);
         return true;
     }
 
     /// <summary>Lets go of the page of the row at <paramref name="id"/> that <see cref="LockRow"/> locked, when the
     /// statement passes the row over and has written nothing on the page: ACE lets the page go at once (measured,
-    /// locking.md §9.3).</summary>
+    /// locking.md §9.3). A relocated row's page it was moved to is kept: another row of the statement may be on it,
+    /// locked and not yet written, and the page's lock has one holder for all of them (locking.md §11.3).</summary>
     public void PassOver(RowId id) => Channel.LetGoUnwritten(id.Page);
 
     /// <summary>States that rows of this table are about to be looked for as the children of a row of a relationship's

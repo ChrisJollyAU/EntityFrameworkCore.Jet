@@ -1111,6 +1111,142 @@ public class PageLockAccessTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // An UPDATE of a relocated row locks the page the row was moved to before it reads it, as ACE's does (measured, ACE
+    // 16, the file calls traced: a row grown out of its full page, then UPDATE … SET A = 5 of it — the pointer's page
+    // locked and read, then the page the row is on locked and read, both written). So beside ACE's transaction holding
+    // that page, LibRed's UPDATE waits for it and goes on from the page as ACE's COMMIT left it: ACE's change to another
+    // row of the page is kept.
+    [Fact]
+    public void LibReds_UPDATE_of_a_relocated_row_waits_for_the_page_ACE_holds_and_keeps_ACEs_change_to_it()
+    {
+        string path = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        try
+        {
+            using JetDatabase database = JetDatabase.Open(path, readOnly: false);
+            var engine = new QueryEngine(database);
+            int neighbour = CreateRelocatedRow(engine);
+            Assert.Equal(1, RowA(engine, neighbour));   // the page the row was moved to is cached
+
+            using OleDbConnection ace = AceTestDatabase.Open(path);
+            int affected = -1;
+            Exception? failure = null;
+            var libRed = new Thread(() =>
+            {
+                try { affected = engine.ExecuteNonQuery("UPDATE R SET A = 5 WHERE Id = 3"); }
+                catch (Exception e) { failure = e; }
+            });
+            using (OleDbTransaction transaction = ace.BeginTransaction())
+            {
+                Exec(ace, $"UPDATE R SET A = 99 WHERE Id = {neighbour}", transaction);
+                libRed.Start();
+                Thread.Sleep(400);
+                Assert.True(libRed.IsAlive, "LibRed's UPDATE did not wait for the page ACE holds.");   // ACE's value below is what tells a lock taken before the read from one taken at the write
+                transaction.Commit();
+            }
+            libRed.Join();
+
+            Assert.Null(failure);
+            Assert.Equal(1, affected);
+            Assert.Equal(99, RowA(engine, neighbour));
+            Assert.Equal(5, RowA(engine, 3));
+            TestDatabases.AwaitDeferredWrite(database);
+            Assert.True(Poll(AceSees, () => AceRowA(ace, 3) == 5), "ACE did not read LibRed's update.");
+            Assert.Equal(99, AceRowA(ace, neighbour));
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // The other way round: LibRed's UPDATE of a relocated row in a transaction holds the page the row was moved to to
+    // COMMIT — a page the UPDATE writes (the same trace), held as ACE holds every page an explicit transaction writes
+    // until COMMIT (locking.md §6.2) — so ACE's UPDATE of another row of that page is refused with 3218 until
+    // LibRed commits, and then goes ahead on top of LibRed's change. This pins the hold; it is not what tells a lock
+    // taken before the read from one taken at the write — inside a transaction both hold the page to COMMIT.
+    [Fact]
+    public void LibReds_UPDATE_of_a_relocated_row_holds_the_page_it_was_moved_to_against_ACE_until_it_commits()
+    {
+        string path = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        try
+        {
+            using JetDatabase database = JetDatabase.Open(path, readOnly: false);
+            var engine = new QueryEngine(database);
+            int neighbour = CreateRelocatedRow(engine);
+
+            using OleDbConnection ace = AceTestDatabase.Open(path);
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            engine.ExecuteNonQuery("UPDATE R SET A = 5 WHERE Id = 3");
+            var refused = Assert.Throws<OleDbException>(() => Exec(ace, $"UPDATE R SET A = 99 WHERE Id = {neighbour}"));
+            Assert.Equal("3218", refused.Errors[0].SQLState);
+
+            engine.ExecuteNonQuery("COMMIT");
+            Exec(ace, $"UPDATE R SET A = 99 WHERE Id = {neighbour}");
+            Assert.Equal(5, AceRowA(ace, 3));
+            Assert.Equal(99, AceRowA(ace, neighbour));
+            Assert.True(Poll(AceSees, () => RowA(engine, neighbour) == 99), "LibRed did not read ACE's update.");
+            Assert.Equal(5, RowA(engine, 3));
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // ACE's own UPDATE of a relocated row that another connection changed after this one read it — the change made where
+    // the row was moved to, the pointer's page left as it was: ACE goes on from the row as read under the lock, keeps the
+    // other connection's change and writes its own SET on top. Two ACE connections, each a user of its own; the first has
+    // both pages cached, and its UPDATE comes within 5 s of its open, before its poll, and 1.5 s after the second's
+    // UPDATE — the second's batch written by then, and by its close.
+    [Fact]
+    public void ACEs_UPDATE_of_a_relocated_row_goes_on_from_the_row_another_user_changed_where_it_was_moved_to()
+    {
+        string path = TemporaryDatabase.CopyPath(Northwind, "libred-pagelock-ace-");
+        try
+        {
+            using (JetDatabase database = JetDatabase.Open(path, readOnly: false))
+                CreateRelocatedRow(new QueryEngine(database));
+
+            int affected;
+            using (OleDbConnection first = AceTestDatabase.Open(path))
+            {
+                Assert.Equal(new string('p', 255), Scalar(first, "SELECT T1 FROM R WHERE Id = 3"));   // both pages cached
+                using (OleDbConnection second = AceTestDatabase.Open(path))
+                {
+                    Exec(second, "UPDATE R SET T1 = String(255, 'z') WHERE Id = 3");
+                    Thread.Sleep(1500);
+                }
+                using OleDbCommand update = first.CreateCommand();
+                update.CommandText = "UPDATE R SET A = 5 WHERE Id = 3";
+                affected = update.ExecuteNonQuery();
+            }   // the close writes the first's batch
+            Assert.Equal(1, affected);
+
+            using OleDbConnection after = AceTestDatabase.Open(path);
+            Assert.Equal(new string('z', 255), Scalar(after, "SELECT T1 FROM R WHERE Id = 3"));
+            Assert.Equal(5, AceRowA(after, 3));
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // A table R whose row 3 has been moved out of its full page by LibRed; returns another row on the page it was moved
+    // to. The file has it, for ACE to read, when this returns.
+    private static int CreateRelocatedRow(QueryEngine engine)
+    {
+        JetDatabase database = engine.Database;
+        engine.ExecuteNonQuery("CREATE TABLE R (Id LONG CONSTRAINT pkR PRIMARY KEY, A LONG, T1 TEXT(255), T2 TEXT(255))");
+        for (int id = 1; id <= 50; id++)
+            engine.ExecuteNonQuery($"INSERT INTO R (Id, A, T1, T2) VALUES ({id}, 1, String(40, 'x'), String(40, 'y'))");
+        engine.ExecuteNonQuery("UPDATE R SET T1 = String(255, 'p'), T2 = String(255, 'q') WHERE Id = 3");
+        (int pointer, int moved) = TestDatabases.Relocation(database, "R", 3);
+        Assert.NotEqual(pointer, moved);
+        int neighbour = database.ReadConsistent(() => Convert.ToInt32(
+            database.OpenTable("R").Rows().WithIds().First(r => r.Id.Page == moved).Values[0],
+            System.Globalization.CultureInfo.InvariantCulture));
+        TestDatabases.AwaitDeferredWrite(database);
+        return neighbour;
+    }
+
+    private static int RowA(QueryEngine engine, int id) => Convert.ToInt32(
+        engine.ExecuteQuery($"SELECT A FROM R WHERE Id = {id}").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture);
+
+    private static int AceRowA(OleDbConnection ace, int id) =>
+        Convert.ToInt32(Scalar(ace, $"SELECT A FROM R WHERE Id = {id}"), System.Globalization.CultureInfo.InvariantCulture);
+
     private static void CreateParentsAndChildren(QueryEngine engine)
     {
         engine.ExecuteNonQuery("CREATE TABLE Parents (Id LONG PRIMARY KEY)");
