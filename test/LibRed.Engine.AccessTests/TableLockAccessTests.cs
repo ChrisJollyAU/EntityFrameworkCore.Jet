@@ -5,7 +5,7 @@ using Xunit;
 
 namespace LibRed.Engine.Tests;
 
-// LibRed and ACE sharing one file through ACE's table locks (docs/format/locking.md §4, §5, §7): a design change waits
+// LibRed and ACE sharing one file through ACE's table locks (docs/format/locking.md §4, §6.1, §8): a design change waits
 // for, and is refused by, the other engine having the table in use — ACE's 3211 either way — goes ahead once it lets
 // go, and the other engine sees the new design on its next statement. ACE runs on the test's own thread throughout:
 // its objects are created and used on one thread, and one connection per test, since ACE is unstable under connection
@@ -114,7 +114,7 @@ public class TableLockAccessTests
             engine.ExecuteNonQuery("CREATE TABLE CN (Id LONG CONSTRAINT pkCN PRIMARY KEY, Pid LONG, CONSTRAINT fkCN FOREIGN KEY (Pid) REFERENCES PN (Id))");
             for (int i = 1; i <= 3; i++) engine.ExecuteNonQuery($"INSERT INTO PN (Id, N) VALUES ({i}, 'n')");
             engine.ExecuteNonQuery("INSERT INTO CN (Id, Pid) VALUES (11, 1)");
-            // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §5).
+            // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §8.2).
             LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(database);
 
             using OleDbConnection ace = AceTestDatabase.Open(path);
@@ -163,7 +163,7 @@ public class TableLockAccessTests
             Assert.True(Poll(AceSees, () => AceCount(ace, "N") is null), "ACE still sees LibRed's dropped table.");
 
             // ACE's turn. Each ACE statement is followed by an ACE read: an autocommit statement can keep its write
-            // until ACE's next statement (locking.md §5).
+            // until ACE's next statement (locking.md §8.2).
             Exec(ace, "CREATE TABLE M (Id INTEGER)");
             Exec(ace, "INSERT INTO M (Id) VALUES (8)");
             Assert.Equal(1, AceCount(ace, "M"));
@@ -380,7 +380,7 @@ public class TableLockAccessTests
         engine.ExecuteNonQuery("CREATE TABLE T (Id INTEGER PRIMARY KEY, A TEXT(20))");
         for (int id = 1; id <= count; id++)
             engine.ExecuteNonQuery($"INSERT INTO T (Id, A) VALUES ({id}, 'row{id}')");
-        // The file has the last, for ACE to read, about 500 ms after it (locking.md §5).
+        // The file has the last, for ACE to read, about 500 ms after it (locking.md §8.2).
         LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(engine.Database);
     }
 

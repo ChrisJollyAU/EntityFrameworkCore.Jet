@@ -82,7 +82,7 @@ public class CatalogDdlCacheTests
             // written, and another connection reads it once it is in the file — about 500 ms after it, or sooner when
             // its connection next opens a table to read, which writes what waits first, as here (ACE 16, measured
             // through DAO on this table: AddNew/Update's batch 503 ms after, Edit/Update's 512 ms, Delete's with the
-            // batch after; OpenRecordset wrote the waiting batch before its own first lock). locking.md §5.
+            // batch after; OpenRecordset wrote the waiting batch before its own first lock). locking.md §8.2.
             Assert.Single(writer.OpenTable("T").Rows());
             TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
             TableDefinition after = Polled(reader).Catalog.RequireTable("T");
@@ -312,7 +312,7 @@ public class CatalogDdlCacheTests
             objects.Update(moved.Id, moved.Values, new HashSet<int> { flags });
             // The Update waits to be written, and the other connection reads it once it is in the file: about 500 ms
             // after it, or sooner when its connection next opens a table to read, as here (ACE 16, measured through
-            // DAO: a recordset's Update 512–530 ms after; OpenRecordset wrote the waiting batch first). locking.md §5.
+            // DAO: a recordset's Update 512–530 ms after; OpenRecordset wrote the waiting batch first). locking.md §8.2.
             Assert.Single(objects.Rows(), r => Equals(r[name], "Orders"));
             TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
             Assert.True(Polled(reader).Catalog.RequireTable("Orders").IsSystem);
@@ -336,7 +336,7 @@ public class CatalogDdlCacheTests
             writer.OpenTable("Cache0").Insert([1]);
             // The Insert waits to be written, and the other connection reads it once it is in the file: about 500 ms
             // after it, or sooner when its connection next opens a table to read, as here (ACE 16, measured through
-            // DAO: AddNew/Update on this table 509 ms after; OpenRecordset wrote the waiting batch first). locking.md §5.
+            // DAO: AddNew/Update on this table 509 ms after; OpenRecordset wrote the waiting batch first). locking.md §8.2.
             Assert.Single(writer.OpenTable("Cache0").Rows());
             TestDatabases.AssertNothingWaits(writer);   // written: the file has it, and its pages' locks are gone
             Assert.Equal(1, Polled(reader).Catalog.RequireTable("Cache0").RowCount);

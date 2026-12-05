@@ -59,7 +59,7 @@ lock of page 1, some as a single probe before the page-1 lock and some in bursts
 and newly reserved pages are held. LibRed made this probe only as part of connecting. It is ACE asking whether
 any other user is connected before it gives pages back: granted, freed pages go to the global free map, refused,
 they are held and parked in the released-pages map at close ([page-05 §9.1](../format/page-05-usage-maps.md),
-[locking.md §3](../format/locking.md)). LibRed now makes the same probe at the same points — a statement giving
+[locking.md §5.6](../format/locking.md#56-the-look-at-the-global-maps)). LibRed now makes the same probe at the same points — a statement giving
 back a chained long value, a rollback giving back pages, a close with pages to give back.
 
 **ACE takes more page locks, in a different order.** ACE takes about 11% more exclusive page locks over the
@@ -67,7 +67,7 @@ run: 2870 to LibRed's 2542. Almost all of the 328 are of page 2, MSysObjects' de
 The run's first statement is a `CREATE TABLE`, and an ACE session that has added or removed a row of a system
 table locks page 2 in every later statement that adds or removes rows, writes two tables or changes a table's
 design, and writes it unchanged with the statement's batch: 428 of the 479 statements here, where LibRed then
-locked page 2 only in the 145 that changed its bytes ([locking.md §4](../format/locking.md)). LibRed now does
+locked page 2 only in the 145 that changed its bytes ([locking.md §7.5](../format/locking.md#75-msysobjects-definition-page-once-a-session-has-written-a-system-table)). LibRed now does
 the same. Within a `CREATE TABLE` the order differs too: ACE locks catalog pages 17, 7 and 8 before the table
 locks on page 18 and pages 41, 10, 2 and 3 after them; LibRed takes the table locks first and then pages 2, 17,
 7, 8, 3, 41, 10.

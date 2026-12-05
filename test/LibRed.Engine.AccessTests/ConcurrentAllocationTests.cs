@@ -58,7 +58,7 @@ public class ConcurrentAllocationTests
             $"INSERT INTO ConcurrentAlloc (K, M) VALUES ('first', '{firstMemo}')");
 
         // ACE, two connections in one process, this sequence on this table (measured): the first draws 1; the second's
-        // INSERT draws 2 — the first's INSERT wrote its id ahead of its COMMIT (locking.md §5) — and is refused with
+        // INSERT draws 2 — the first's INSERT wrote its id ahead of its COMMIT (locking.md §8.3) — and is refused with
         // 3218 after ACE's retries, 2.2 to 2.7 s; both then commit, the second nothing; and the retry below gets 3.
         // Each connection is a Jet user of its own, in LibRed as in ACE.
         var wait = System.Diagnostics.Stopwatch.StartNew();

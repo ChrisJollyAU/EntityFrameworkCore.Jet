@@ -30,7 +30,7 @@ internal sealed class JetUserRegistration : IDisposable
     /// without a workgroup file writes this one (measured).</summary>
     public const string SecurityName = "Admin";
 
-    /// <summary>ACE's error 3239, for an open that finds every user number taken (measured, locking.md §3).</summary>
+    /// <summary>ACE's error 3239, for an open that finds every user number taken (measured, locking.md §5.2).</summary>
     public const string TooManyUsersMessage = "Too many active users.";
 
     /// <summary>ACE's error 3050, for a read-only open whose lock file cannot be opened (measured, locking.md
@@ -38,19 +38,19 @@ internal sealed class JetUserRegistration : IDisposable
     public const string CouldNotLockFileMessage = "Could not lock file.";
 
     /// <summary>ACE's error 3043, for an open whose computer name does not fit the 32 bytes ACE asks Windows for it
-    /// in (measured, locking.md §1).</summary>
+    /// in (measured, locking.md §2.3).</summary>
     public const string NetworkAccessInterruptedMessage =
         "Your network access was interrupted. To continue, close the database, and then open it again.";
 
     /// <summary>ACE's error 3045, for an open refused because the database file is held open in a way that does not
-    /// share it, when the lock file holds no first record (measured, locking.md §7). It names the file only when its
+    /// share it, when the lock file holds no first record (measured, locking.md §4.3). It names the file only when its
     /// extension is one ACE takes for an ACE database's, in lower case; for any other — <c>.ACCDB</c>, <c>.mdb</c> —
     /// the name is empty (measured).</summary>
     public static string FileInUseMessage(string databasePath) =>
         $"Could not use '{(JetLockFile.HasAceExtension(databasePath, StringComparison.Ordinal) ? databasePath : "")}'; file already in use.";
 
     /// <summary>ACE's error 3704, for the same refusal when the lock file holds a first record: it names that record's
-    /// user, whoever is connected (measured, locking.md §7).</summary>
+    /// user, whoever is connected (measured, locking.md §4.3).</summary>
     public static string AlreadyOpenedByMessage(string securityName, string computerName) =>
         $"You attempted to open a database that is already opened by user '{securityName}' on machine '{computerName}'. Try again when the database is available.";
 
@@ -59,17 +59,17 @@ internal sealed class JetUserRegistration : IDisposable
     private static readonly TimeSpan TooManyUsersAfter = TimeSpan.FromSeconds(1.5);
 
     /// <summary>ACE's error 3218, for a write refused a page lock once the retries are spent (measured,
-    /// locking.md §7).</summary>
+    /// locking.md §4.2).</summary>
     public const string CurrentlyLockedMessage = "Could not update; currently locked.";
 
     /// <summary>ACE's error 3624, for a read of a chained long value refused its shared byte on the chain's first page
     /// once the retries are spent, and for a child row's foreign-key check refused its shared byte on the parent's index
-    /// page (measured, locking.md §7).</summary>
+    /// page (measured, locking.md §4.2).</summary>
     public const string CouldNotReadMessage = "Could not read the record; currently locked by another user.";
 
     /// <summary>ACE's error 3202, for an <c>UPDATE</c> replacing a chained long value refused the exclusive lock on the
     /// old chain's first page once the retries are spent, and its 3046 — the same text — for a page the database file
-    /// itself refuses to have written (<see cref="LockViolation"/>; measured, locking.md §7).</summary>
+    /// itself refuses to have written (<see cref="LockViolation"/>; measured, locking.md §4.2, §8.6).</summary>
     public const string CouldNotSaveMessage = "Could not save; currently locked by another user.";
 
     /// <summary>The HRESULT of Windows' ERROR_SHARING_VIOLATION: a file is held open by another handle that does not
@@ -82,7 +82,7 @@ internal sealed class JetUserRegistration : IDisposable
 
     /// <summary>What this connection does between two attempts of a refused lock, given the wait ACE makes there
     /// (<see cref="JetEngineSettings.LockDelay"/>; its attempts are about 108 ms apart, its own work between them
-    /// included — measured, locking.md §7): its channel's wait (<see cref="PageChannel.WaitRefused"/>), or a plain
+    /// included — measured, locking.md §4.1): its channel's wait (<see cref="PageChannel.WaitRefused"/>), or a plain
     /// sleep with no channel.</summary>
     internal Action<TimeSpan> BetweenAttempts { get; set; } = Thread.Sleep;
 
@@ -121,7 +121,7 @@ internal sealed class JetUserRegistration : IDisposable
     public int User { get; }
 
     /// <summary>Registers as a user of <paramref name="databasePath"/>, as ACE's connection does once it has the
-    /// database file open (locking.md §1, §3): opens the lock file, creating it when missing, takes a user number and
+    /// database file open (locking.md §2, §5): opens the lock file, creating it when missing, takes a user number and
     /// writes the user's record, as every ACE connection writes it, whatever the number's last user left there
     /// (measured). Returns null, having touched nothing, off Windows; and null, with <paramref name="unavailable"/>
     /// saying which, when the lock file cannot be opened in one of the ways ACE then opens the database differently
@@ -199,7 +199,7 @@ internal sealed class JetUserRegistration : IDisposable
     }
 
     /// <summary>ACE's error 3343, for an open of a database a commit slot says was left mid-write, or holds a
-    /// corrupted page (measured, locking.md §6).</summary>
+    /// corrupted page (measured, locking.md §8.7).</summary>
     public static string UnrecognizedFormatMessage(string databasePath) => $"Unrecognized database format '{databasePath}'.";
 
     /// <summary>The first commit count: a slot below it holds no count but a state — <c>00 00</c> mid-write,
@@ -221,7 +221,7 @@ internal sealed class JetUserRegistration : IDisposable
         return false;
     }
 
-    /// <summary>ACE's look at the commit slots as a user connects, and as it closes (measured, locking.md §6). From slot 0
+    /// <summary>ACE's look at the commit slots as a user connects, and as it closes (measured, locking.md §8.7). From slot 0
     /// up: a slot at <c>01 00</c> refuses the open at once. For one at <c>00 00</c> — a multi-page batch not finished —
     /// the byte of that number in group 0 is tried (slot 0: byte 0): refused, its user is connected and writing, and the
     /// look goes on; granted, the table is read again from the file and the byte let go, and a slot still at
@@ -250,7 +250,7 @@ internal sealed class JetUserRegistration : IDisposable
     }
 
     /// <summary>What ACE reports for an open of <paramref name="databasePath"/> that Windows refused with a sharing
-    /// violation on the database file, and what it does to find out (measured, locking.md §7): it opens the lock file
+    /// violation on the database file, and what it does to find out (measured, locking.md §4.3): it opens the lock file
     /// the database's name gives it, not having read the file — as a connecting user does, creating it when missing —
     /// reads the first record, takes no lock, closes the file and deletes it, which any other handle on it refuses.
     /// With a first record there the refusal is 3704 naming it, whoever is connected; with none — the file empty, or
@@ -298,7 +298,7 @@ internal sealed class JetUserRegistration : IDisposable
         public static extern bool GetComputerNameA([Out] byte[] buffer, ref uint size);
     }
 
-    /// <summary>ACE's search for a user number (measured, locking.md §3), which also settles whether the user holds a
+    /// <summary>ACE's search for a user number (measured, locking.md §5.2), which also settles whether the user holds a
     /// group-1 byte: the database is in row-level locking mode while its users hold one, the mode its first user asked
     /// for. A connection opened for writing asks for it, as ACE's OLE DB connection does by default: it tries the whole
     /// of group 0, and granted — alone — lets it go and is in row-level mode; refused, it tries the whole of group 1,
@@ -350,7 +350,7 @@ internal sealed class JetUserRegistration : IDisposable
     // one's momentary hold of the whole of group 5 would refuse another the group with nobody barring.
     private static readonly Lock ConnectionControlGate = new();
 
-    /// <summary>ACE's connection-control check (measured, locking.md §3), made by a user once it has its number and
+    /// <summary>ACE's connection-control check (measured, locking.md §5.4), made by a user once it has its number and
     /// has written its record, and by a user setting connection control (<paramref name="bar"/>). The whole of group 5
     /// granted — nobody bars new connections — is let go, and the newcomer is connected; the setter then tries its own
     /// byte of the group, which it holds when granted, and holds nothing when refused. Refused the whole group, it
@@ -428,12 +428,12 @@ internal sealed class JetUserRegistration : IDisposable
         $"The database has been placed in a state by user '{securityName}' on machine '{computerName}' that prevents it from being opened or locked.";
 
     /// <summary>ACE's error 3733, for an open refused by connection control when no user is found holding it
-    /// (measured, locking.md §7).</summary>
+    /// (measured, locking.md §4.3).</summary>
     public const string BarredByUnknownUserMessage =
         "The database has been placed in a state by an unknown user that prevents it from being opened or locked.";
 
     /// <summary>Bars new connections, or admits them again, as ACE's session property <c>Jet OLEDB:Connection
-    /// Control</c> does set to 1 or 2 (measured, locking.md §3). Barring runs the connection-control check
+    /// Control</c> does set to 1 or 2 (measured, locking.md §5.4). Barring runs the connection-control check
     /// (<see cref="PassConnectionControl"/>): with nobody barring, this user takes its group-5 byte and holds it;
     /// otherwise it holds nothing and raises nothing. Barring again while the byte is held makes no lock call and only
     /// counts, and the byte is let go by as many admits — or by <see cref="Dispose"/>; an admit while it holds nothing
@@ -466,20 +466,20 @@ internal sealed class JetUserRegistration : IDisposable
 
     /// <summary>ACE's error 3008, for a table's read byte refused once the retries are spent: another user holds the
     /// table for a design change (measured: a <c>SELECT</c> beside another connection's <c>ALTER TABLE</c> in an open
-    /// transaction, locking.md §7); and for an <c>INSERT</c> refused its shared byte in the table-write region
+    /// transaction, locking.md §4.2); and for an <c>INSERT</c> refused its shared byte in the table-write region
     /// (measured).</summary>
     public static string TableOpenedExclusivelyMessage(string table) =>
         $"The table '{table}' is already opened exclusively by another user, or it is already open through the user interface and cannot be manipulated programmatically.";
 
     /// <summary>ACE's error 3009, for the deny-write lock refused a table opened for writing by something other than a
-    /// statement naming it as its target once the retries are spent (measured, locking.md §7): an updatable recordset's
+    /// statement naming it as its target once the retries are spent (measured, locking.md §4.2, §10.3): an updatable recordset's
     /// open, naming the table, and the open of a relationship's child table as a parent row's children are looked for,
     /// the name empty.</summary>
     public static string TableCannotBeLockedMessage(string table) =>
         $"You tried to lock table '{table}' while opening it, but the table cannot be locked because it is currently in use. Wait a moment, and then try the operation again.";
 
     /// <summary>Takes this user's lock on <paramref name="page"/>'s window in <paramref name="region"/> for one more
-    /// holder in the connection, for <paramref name="purpose"/> (locking.md §2, §4): <paramref name="exclusive"/>, or
+    /// holder in the connection, for <paramref name="purpose"/> (locking.md §3, §6): <paramref name="exclusive"/>, or
     /// the shared byte. A lock another user holds refuses it, and it is retried as ACE retries it — 100 ms apart, as
     /// many attempts as the purpose's terms for the lock say (<see cref="JetLockPurpose.Terms"/>) — and then refused as
     /// they say (<see cref="JetLockPurpose.Refuse"/>): with ACE's error, naming <paramref name="table"/> where it names
@@ -654,7 +654,7 @@ internal sealed class JetUserRegistration : IDisposable
     /// else is connected: the delete goes through only when no other handle is open on the file, since no user shares
     /// it for deleting. Never throws.</summary>
     /// <summary>The closing user's look at the commit slots, made while the database is still open (measured,
-    /// locking.md §6): the table read, and each slot at <c>00 00</c> tried once (<see cref="AskMidWrite"/>). Nothing
+    /// locking.md §8.7): the table read, and each slot at <c>00 00</c> tried once (<see cref="AskMidWrite"/>). Nothing
     /// follows from what it finds.</summary>
     public void Closing()
     {
@@ -689,7 +689,7 @@ internal sealed class JetUserRegistration : IDisposable
         JetLockFile.Delete(_lockFilePath);
     }
 
-    /// <summary>ACE's test of whether anyone else is connected (locking.md §3): every other user's group-0 byte, those
+    /// <summary>ACE's test of whether anyone else is connected (locking.md §5.5): every other user's group-0 byte, those
     /// below this user's own as one range and those above as another, each tried once, the second only when the first
     /// is granted — user 1 tries bytes 2–255 as one range; user 2 tries user 1's byte, and with it refused tries nothing
     /// more (measured). Granted, both ranges are held, nobody else being connected, until <see cref="UnlockOthers"/>; a
@@ -719,7 +719,7 @@ internal sealed class JetUserRegistration : IDisposable
 }
 
 /// <summary>Why a shared open on Windows has no lock file to register in, when it is for one of the reasons ACE then
-/// opens the database differently (<see cref="JetUserRegistration.Connect"/>; measured, locking.md §1).</summary>
+/// opens the database differently (<see cref="JetUserRegistration.Connect"/>; measured, locking.md §2.5).</summary>
 internal enum LockFileUnavailable
 {
     /// <summary>A lock file was had, or none is used: the open goes on as it is.</summary>

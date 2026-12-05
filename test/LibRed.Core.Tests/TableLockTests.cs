@@ -4,7 +4,7 @@ using Xunit;
 
 namespace LibRed.Core.Tests;
 
-// A connection's lock table (docs/format/locking.md §2, §4): one user per connection, whose holders of one lock share
+// A connection's lock table (docs/format/locking.md §3, §6.1): one user per connection, whose holders of one lock share
 // the operating-system lock, and its own shared byte never stands in the way of its own exclusive lock — which, with no
 // byte of its own held, is ACE's single range, and only when the connection holds its byte is an upgrade: the other
 // users' bytes on top of its own. "The other user" is a second JetLockFile handle as
@@ -261,7 +261,7 @@ public class TableLockTests
 
     // Outside every statement, an enumeration of a table's rows holds its table-read byte from its first row until it
     // ends or is disposed, in a transaction or not — as ACE's open reader holds it until closed, not to COMMIT (measured,
-    // locking.md §4) — and another user's design lock refuses it with 3008.
+    // locking.md §6.1) — and another user's design lock refuses it with 3008.
     [Fact]
     public void A_Core_API_enumeration_outside_a_statement_holds_the_tables_read_byte_until_it_is_disposed()
     {

@@ -2,7 +2,7 @@ namespace LibRed.IO;
 
 /// <summary>ACE's engine settings that govern when a connection writes and how long it waits for a lock, under ACE's
 /// own names and with ACE's defaults (measured by setting each as a <c>Jet OLEDB:</c> session property,
-/// docs/format/locking.md §5). The one copy: nothing else in Core restates a value here.</summary>
+/// docs/format/locking.md §4.1, §8.2, §9.1). The one copy: nothing else in Core restates a value here.</summary>
 internal static class JetEngineSettings
 {
     /// <summary><c>ImplicitCommitSync</c>: whether a statement on its own writes its pages before it returns. ACE's

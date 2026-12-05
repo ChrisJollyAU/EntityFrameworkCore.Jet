@@ -7,7 +7,7 @@ namespace LibRed.IO;
 /// statement or transaction that committed or was rolled back alike, ACE's session does the same: from then until it
 /// closes, a statement adding or removing rows, writing two tables or changing a table's design locks MSysObjects'
 /// definition page and writes it with its batch though no byte of it changes, and its close locks and writes MSysACEs'
-/// and MSysObjects' (measured, locking.md §4). This type decides when the page is locked and written; the channel locks
+/// and MSysObjects' (measured, locking.md §7.5). This type decides when the page is locked and written; the channel locks
 /// it and puts it in its overlay (<see cref="PageChannel.LockToWriteAsItIs"/>). One per <see cref="PageChannel"/>
 /// (<see cref="PageChannel.CatalogRewrite"/>), owned by the channel's own thread, as the overlay is.</summary>
 /// <remarks>Each page is locked once, without the retries of a page write: held by another user, it is left out of the
@@ -62,7 +62,7 @@ internal sealed class CatalogRewrite(PageChannel channel)
     /// (<see cref="RowUpdated"/>) it rewrites the catalog's definition page (<see cref="Due"/>) as it ends, after its
     /// rows are written and before its commit's own work (<see cref="StatementEnded"/>), as ACE's does — whether it
     /// writes one of the tables or both — locking it after the rows' pages; one matching no row, and one reading
-    /// another table in a subquery, do not (measured, locking.md §4). A rollback of the statement forgets it
+    /// another table in a subquery, do not (measured, locking.md §7.5). A rollback of the statement forgets it
     /// (<see cref="StatementRolledBack"/>).</summary>
     internal void UpdateThroughJoin()
     {
@@ -130,7 +130,7 @@ internal sealed class CatalogRewrite(PageChannel channel)
     /// <summary>Once this Jet user has added or removed a row of a system table (<see cref="RowAddedOrRemoved"/>): locks
     /// MSysObjects' definition page for the open statement and writes it with the statement's batch whether or not the
     /// statement changes it, as ACE's session does from then on for every statement that adds or removes a row, writes
-    /// two tables or changes a table's design (measured, locking.md §4). Inside an explicit transaction it is locked
+    /// two tables or changes a table's design (measured, locking.md §7.5). Inside an explicit transaction it is locked
     /// and written at <c>COMMIT</c> instead, with the transaction's other pages, as ACE's is; a rollback writes it not
     /// at all.</summary>
     /// <param name="last">Locked as the statement's batch is published, after every other page it locks, rather than
@@ -152,7 +152,7 @@ internal sealed class CatalogRewrite(PageChannel channel)
     /// <summary>Runs <paramref name="close"/> — the close's own writes — in a transaction that first locks MSysACEs' and
     /// then MSysObjects' definition pages and writes both as the file has them, when this Jet user has added or removed a
     /// row of a system table: ACE's close of such a session locks pages 3, 2 and 1 in that order and writes them in one
-    /// batch, its slot moved though nothing else changed (measured, locking.md §4). Otherwise it only runs
+    /// batch, its slot moved though nothing else changed (measured, locking.md §7.5). Otherwise it only runs
     /// <paramref name="close"/>. A page another user holds is left out, as at a statement. MSysObjects' page is locked
     /// by what <paramref name="close"/> is handed to run after its look at the global maps: ACE's close whose look is
     /// due locks page 3, looks — the probe, page 1 — and then locks page 2 (measured).</summary>

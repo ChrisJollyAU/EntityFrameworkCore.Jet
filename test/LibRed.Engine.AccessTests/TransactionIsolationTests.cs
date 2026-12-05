@@ -72,7 +72,7 @@ public class TransactionIsolationTests : TempDatabaseTest
             writer.ExecuteNonQuery("COMMIT");
             // The reader has the row's page cached, and reads the commit once it has read the commit slots, as at its
             // poll — an ACE connection, two of one process included, reads another's commit of a cached page then
-            // (measured, locking.md §6).
+            // (measured, locking.md §9).
             LibRed.Core.Tests.TestDatabases.Poll(readerDb);
             Assert.Equal("Committed", Contact(reader, "ALFKI")); // now visible
         }
@@ -173,7 +173,7 @@ public class TransactionIsolationTests : TempDatabaseTest
             Assert.Equal(1, second.ExecuteNonQuery("UPDATE SamePageWriters SET A = 'second' WHERE Id = 2"));
             // On its own, the second's UPDATE is in the file — for the first to read — about 500 ms after it (ACE,
             // two connections in one process, this statement on this table, measured: the page written 506 ms after
-            // the UPDATE, the other connection reading 'second' only after that). locking.md §5.
+            // the UPDATE, the other connection reading 'second' only after that). locking.md §8.2.
             Assert.InRange(LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(secondDb).TotalMilliseconds, 0, 2000);
             LibRed.Core.Tests.TestDatabases.Poll(firstDb);   // the first has the page cached, and reads the slots
             Assert.Equal("second", Scalar(first, "SELECT A FROM SamePageWriters WHERE Id = 2"));

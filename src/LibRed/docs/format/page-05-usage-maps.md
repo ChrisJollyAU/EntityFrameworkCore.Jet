@@ -90,8 +90,9 @@ free = row 1); an index's map spills the same way rather than being squeezed in.
 >   set when its first row leaves room for another, leaving at most the tail marked free. That holds when the page with room is not the last one tried
 >   too: a catalog insert that passes over a full `MSysObjects` page to a later one clears the full page's bit
 >   (verified). A page **with room** that another user holds locked is passed over too, and keeps its bit (verified,
->   ACE 16 beside a held page: the row went to the next page with room, or to an appended page with them all held,
->   and the next insert once it was let go went back to it — [locking.md §4](locking.md)); LibRed does the same.
+>   ACE 16): the row goes to the next page with room, or to an appended page with them all held, and once the page
+>   is let go the next insert goes back to it ([locking.md §6.2](locking.md#62-page-write-locks-region-2)); LibRed
+>   does the same.
 > - **A delete puts the bit back.** Space freed in a page that had none makes that page a candidate again, so
 >   its free bit is set when the row's space is reclaimed — otherwise the space is there and nothing looks at
 >   it. Verified vs ACE: deleting a row from the **first** of many data pages (full, so its bit had been
@@ -284,7 +285,7 @@ made in a transaction that rolls back frees nothing; one that commits stays rele
 on the connection rolls back.
 
 Three kinds of page are freed sooner (verified): they are set in the free map the next time the session **looks
-at the global maps** with no other user connected ([locking.md §3](locking.md#3-user-registration-region-1)) —
+at the global maps** with no other user connected ([locking.md §5.6](locking.md#56-the-look-at-the-global-maps)) —
 page 1 locked under the presence probe, the bits set, page 1 written with the batch the look belongs to — and are
 in neither map until then:
 
@@ -308,9 +309,8 @@ A look that is refused — another user connected, or page 1 held by another loc
 the next, and the close puts what still waits where it puts the pages it holds (below). A page the free map gives
 out again lies inside the file; the session that takes it writes it with no page lock.
 
-**With another user connected, nothing a statement frees reaches the free map** (verified, ACE 16, beside a second
-idle user). Before it gives a page back, the user tries to lock every other user's group-0 byte
-([locking.md §3](locking.md#3-user-registration-region-1)); refused, it does not lock or write page 1, and the
+**With another user connected, nothing a statement frees reaches the free map** (verified, ACE 16). Before it gives a page back, the user tries to lock every other user's group-0 byte
+([locking.md §5.5](locking.md#55-is-anyone-else-connected--the-probe)); refused, it does not lock or write page 1, and the
 chain's pages — and the page an `UPDATE` took unwritten, a definition's old continuation pages, a rollback's —
 wait: in neither global map, out of the column's maps, their bytes untouched. Once the other user has gone, the
 session's next look sets them in the free map. At that user's close — another user still connected — every
@@ -320,9 +320,9 @@ user's close merges the released map into the free map and clears it, as below, 
 knows of the pages: an idle user that closes before its 5-second read has seen the other user's close leaves them
 in the released map.
 
-**Page 1 held by another lock holder** (verified, ACE 16, page 1's exclusive write lock held from a handle that is no
+**Page 1 held by another lock holder** (verified, ACE 16; page 1's exclusive write lock held by a handle that is no
 user). Alone, a `DELETE` freeing a chain is granted the probe and refused page 1 for the retries of
-[locking.md §7](locking.md#7-conflicts-and-errors); it goes on without page 1, and the chain waits as with another
+[locking.md §4.1](locking.md#41-retries); it goes on without page 1, and the chain waits as with another
 user connected: the first look made with page 1 free sets it in the free map. Its close, alone, tries page 1 in
 rounds of retries; given page 1, it sets the pages in the free map. Beside another user, a close refused page 1 for
 one round of retries writes nothing: the pages it held are in **neither map**, and the last user's close does not
@@ -349,13 +349,12 @@ Any page set in the released-pages map is likewise **never allocated**, and at t
 merged into the free map and the map is left empty — by a close that did nothing else, too: one open and close of a
 file whose released map holds a page sets it free and clears the map (verified). Before that merge, the close sizes
 the map to cover every page released; a close beside another user sizes it the same way for the pages it sets in
-it (verified: pages 1,489–1,494 set by a close beside two users in a 69-byte record starting at page 0 — start
-page 1,488, 69 bytes). An inline record that already covers them stays as it is. Otherwise:
+it (verified; pages 1,489–1,494 into a 69-byte record starting at page 0 give start page 1,488, 69 bytes). An inline record that already covers them stays as it is. Otherwise:
 
 - **Move its window.** A record that marks no page, asked for pages that all lie past its window, takes the
   lowest of them rounded down to a multiple of 8 as its start page and keeps its length, as every inline map is
-  re-based (§9): a table's two pages at the end of files of 718, 918, 998, 1,058 and 1,218 pages give start pages
-  712, 912, 992, 1,056 and 1,216 in a record still 69 bytes long. It is then lengthened from there when the pages
+  re-based (§9): a table's two pages at the end of a 718-page file give start page 712 in a record still 69
+  bytes long. It is then lengthened from there when the pages
   run on past the moved window — pages 716–717 and 1,320–1,321 give start page 712 and an 85-byte record.
 - **Lengthen it.** A record that marks a page, or is asked for a page inside its window too, keeps its start page
   and grows, never shrinks, to the shortest that covers the highest page released: 5 header bytes plus
@@ -434,7 +433,7 @@ refilled: the pages the undone writes took from it go to the free map, and the n
 reservation's next page. Those pages are left free below it, as zero pages once the file has grown past them. The
 undone writes are never on disk — inside a transaction ACE writes only the reservation's bits to the free map,
 about 500 ms after the statement that reserved it and before `COMMIT`; a `ROLLBACK` writes nothing, and the run,
-with the pages the undone writes took, goes back to the free map at close ([locking.md §5](locking.md#5-lifetimes))
+with the pages the undone writes took, goes back to the free map at close ([locking.md §8.4](locking.md#84-commit-and-rollback))
 — beside another user, the pages the undone writes took go to the released map instead (§9.1 above).
 This is allocation policy, not an on-disk requirement; see `docs/design/page-allocation.md`.
 
@@ -454,11 +453,10 @@ This is allocation policy, not an on-disk requirement; see `docs/design/page-all
 > whole window past it, and another owner passes over a group's unwritten held pages). Two users inserting at once
 > each append into a run of their own, with unwritten pages between the runs; reserving a run is a
 > read-modify-write of the global map's holder page under its write lock, re-read once locked
-> ([locking.md §4](locking.md)). An intervening page — another user's, reserved and perhaps written since — is never
+> ([locking.md §6.2](locking.md#62-page-write-locks-region-2)). An intervening page — another user's, reserved and perhaps written since — is never
 > written: the file is grown over it by the one-byte write at the end of the highest new page, as ACE grows it
-> ([locking.md §6](locking.md#6-commit-slots-and-page-writes)). A second user's run begins past the window the
-> first reserved, written or not (measured: one user's pages 384–392 appended past another's reserved, unwritten
-> 366–383).
+> ([locking.md §8.1](locking.md#81-commit-slots-and-batches)). A second user's run begins past the window the
+> first reserved, written or not (measured).
 > Repeated allocations can therefore consume an ACE-authored run
 > of future bits without creating a sparse file. For the same reason a covered page past the end of the file
 > whose bit is clear is never handed out as unused: when nothing eligible is free, the map is grown past every
@@ -490,7 +488,7 @@ This is allocation policy, not an on-disk requirement; see `docs/design/page-all
 > look at the maps that is granted (`PageAllocator.Look`), made where ACE makes it — as a statement on its own
 > begins, as an `INSERT`, `UPDATE` or `DELETE` on its own that gave pages back ends, as a statement on its own
 > fails, and at a `COMMIT` for what waited before it. Closing a
-> writable `JetDatabase` makes ACE's calls ([locking.md §3](locking.md#3-user-registration-region-1)) and, alone,
+> writable `JetDatabase` makes ACE's calls ([locking.md §5.7](locking.md#57-closing)) and, alone,
 > returns the held and waiting pages and any already set in the released-pages map to the free map and clears the
 > released map; beside another user it sets them in the released map
 > and leaves the rest of it as it is; either way it first sizes the map as above, gives the reservation back to the

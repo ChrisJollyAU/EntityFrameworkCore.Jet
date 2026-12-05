@@ -59,7 +59,7 @@ public sealed class LongValueStore(PageChannel channel)
             return value;
         }
 
-        // A chain is read under the reader's lock on its first page, as ACE reads one (locking.md §4).
+        // A chain is read under the reader's lock on its first page, as ACE reads one (locking.md §6.5).
         (byte[] chained, IReadOnlyList<int> chainPages) = _channel.Locks.ReadLongValue(page, Table?.ReadingUnder, () =>
         {
             VerifyChainStamp(stamp, page);

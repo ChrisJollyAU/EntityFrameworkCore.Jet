@@ -51,7 +51,7 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// <param name="toWrite">The look of a write that is to put the key in: the pages on the way down are locked as
     /// the write locks them, each read from the file under its lock (<see cref="Descend(int, byte[])"/>), so the answer
     /// is the file's and not this connection's cache's — ACE's <c>INSERT</c> and <c>UPDATE</c> refuse a key another
-    /// user added since they last read the index, and take one another user deleted (measured, locking.md §6).</param>
+    /// user added since they last read the index, and take one another user deleted (measured, locking.md §9.3).</param>
     public bool KeyExists(IndexDef index, object?[] values, int? excludePointer = null, bool toWrite = false)
     {
         byte[] key = IndexKeyCodec.Encode(index.Columns, values);
@@ -169,7 +169,7 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// <summary>Has the leaf holding a row's entry written as it is, having locked the pages from the root down to
     /// it (<see cref="Descend(int, byte[])"/>): what an <c>UPDATE</c> does to each index on a column it names, before
     /// it moves any entry and whether or not the key then changes — ACE locks the path and writes the leaf with the
-    /// statement's batch when no byte of it differs (measured, locking.md §4). Nothing for a WITH IGNORE NULL index the
+    /// statement's batch when no byte of it differs (measured, locking.md §7.2). Nothing for a WITH IGNORE NULL index the
     /// row is absent from, as ACE locks no page of it (measured).</summary>
     public void RewriteEntry(IndexDef index, object?[] values, RowId rowId)
     {
@@ -354,7 +354,7 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
             {
                 path.Add(pageNumber);
                 // The root and the leaf exclusively; a node between them with the shared byte, which a write of it
-                // then takes the exclusive lock on top of (measured, a four-level index: locking.md §4).
+                // then takes the exclusive lock on top of (measured, a four-level index: locking.md §6.3).
                 if (depth == 0 || ReadIndexPage(pageNumber).Type == PageType.LeafIndexPage) _channel.LockOnTheWay(pageNumber);
                 else _channel.Locks.LockPage(pageNumber, JetLockPurpose.IndexNode, out _);
             }

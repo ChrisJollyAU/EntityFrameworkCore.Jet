@@ -6,7 +6,7 @@ using Xunit;
 
 namespace LibRed.Core.Tests;
 
-// LibRed and ACE in one file at once, through the page-0 commit slots (docs/format/locking.md §6): each ends its batches
+// LibRed and ACE in one file at once, through the page-0 commit slots (docs/format/locking.md §8.1): each ends its batches
 // with its own slot, and LibRed's next statement after ACE's slot moves reads what ACE wrote. The writes strictly take
 // turns — LibRed takes no page locks yet, so two writers at once are not safe. One ACE connection per test: ACE is
 // unstable under connection churn.

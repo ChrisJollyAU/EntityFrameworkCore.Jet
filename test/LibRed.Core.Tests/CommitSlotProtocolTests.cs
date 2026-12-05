@@ -7,7 +7,7 @@ using Xunit;
 
 namespace LibRed.Core.Tests;
 
-// LibRed writes its own page-0 commit slot around every batch of page writes, as ACE does (docs/format/locking.md §6):
+// LibRed writes its own page-0 commit slot around every batch of page writes, as ACE does (docs/format/locking.md §8.1):
 // one existing page — the page, then the counter plus one; two or more — 00 00, the pages, the counter plus one; pages
 // appended to the file before any of that. And it watches the other users' slots to notice their commits. "Another
 // user" here is a raw handle on the file, writing what another process would.
@@ -181,7 +181,7 @@ public class CommitSlotProtocolTests
 
         const int batches = 7;
         // Each row in a transaction of its own, committed: a COMMIT's batch is written inside the call, where rows
-        // written one after another with none open wait, and go out as one batch (locking.md §5).
+        // written one after another with none open wait, and go out as one batch (locking.md §8.2).
         Storage.Table table = database.OpenTable("CS");
         for (int i = 0; i < batches; i++)
         {
@@ -392,7 +392,7 @@ public class CommitSlotProtocolTests
         }
     }
 
-    // The flush to disk (locking.md §6; ACE 16, measured: FlushFileBuffers on the connection's 5-second tick, counted
+    // The flush to disk (locking.md §8.8; ACE 16, measured: FlushFileBuffers on the connection's 5-second tick, counted
     // from its open, when pages were written since the last flush and the last of them 2 seconds or more before; a
     // tick sooner after the last batch leaves it to the next; nothing else flushes, a COMMIT included). Seen from
     // outside by the file's entry in its directory: Windows puts a file's last-write time there when a handle that

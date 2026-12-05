@@ -2,12 +2,12 @@ using LibRed.Storage;
 
 namespace LibRed.IO;
 
-/// <summary>One lock a connection holds in the lock file (locking.md §4): its region, its page — a table's definition
+/// <summary>One lock a connection holds in the lock file (locking.md §6): its region, its page — a table's definition
 /// page, a chained long value's first page, or a page of a parent's index the seek of a foreign key's referenced key
 /// went down — and whether it is exclusive.</summary>
 internal readonly record struct HeldLock(JetLockRegion Region, int Page, bool Exclusive);
 
-/// <summary>The table locks, long-value locks and referenced-key locks a channel's connection holds (locking.md §4), and
+/// <summary>The table locks, long-value locks and referenced-key locks a channel's connection holds (locking.md §6), and
 /// who in the connection owns each: its open transaction, its running statement, or a result read after its statement
 /// returned. One per <see cref="PageChannel"/> (<see cref="PageChannel.Locks"/>), as each channel is a Jet user of its
 /// own. Only a registered user takes the operating-system locks; every channel keeps the record of what its statement,
@@ -39,7 +39,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     internal int TransactionLockCount => _transactionLocks.Count;
 
     /// <summary>Takes the table locks ACE takes for <paramref name="use"/> of the table whose definition is on
-    /// <paramref name="tdefPage"/> (locking.md §4): its shared byte in the table-read region to read it; to write it,
+    /// <paramref name="tdefPage"/> (locking.md §6.1): its shared byte in the table-read region to read it; to write it,
     /// that and the table-write region's shared byte, taken under a momentary exclusive lock in the deny-write region;
     /// for a design change, the table-read region exclusively. A lock the connection already holds is not taken
     /// twice. The locks come back as <c>result</c> when the caller is to own them — a read outside every statement,
@@ -165,7 +165,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
         }
 
         // The table's definition page is read from the file under its lock, as ACE reads it for every statement,
-        // whatever the commit slots say (measured, locking.md §6).
+        // whatever the commit slots say (measured, locking.md §9.2).
         if (took) channel.ReadUnderLock(tdefPage);
 
         if (callers) result = Hold(owner, started: true, channel.TransactionDepth, OpenResult.RecordsetClosedMessage);
@@ -256,7 +256,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     /// long value read for a row of <paramref name="result"/>, is the result's while its reading stays on that row: let
     /// go as the reading moves to its next row (<see cref="NextRow"/>) or the result lets go of everything
     /// (<see cref="Release"/>), as ACE's reader and its recordsets hold it while they stay on the row (measured,
-    /// locking.md §4). False when the result holds its locks no longer, and the byte is the caller's to let go.</summary>
+    /// locking.md §6.1). False when the result holds its locks no longer, and the byte is the caller's to let go.</summary>
     internal bool KeepForRow(OpenResult result, int page)
     {
         lock (_heldTableLocks)
@@ -282,7 +282,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     }
 
     // A row's long-value bytes go with the connection's waiting batch, as ACE's reader lets them go about 0.5 s
-    // after it moves to its next row or is closed (measured, locking.md §4).
+    // after it moves to its next row or is closed (measured, locking.md §6.5).
     private void UnlockRow(int[]? pages)
     {
         if (pages is null) return;
@@ -293,7 +293,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     /// table locks go now, as ACE's go as the statement returns; its long-value locks — the shared byte it read a
     /// chain under, a writer's lock on the old chain's first page — with the connection's waiting batch, as ACE lets
     /// them go about 500 ms after the statement or at what writes that batch sooner, inside a transaction too
-    /// (measured, locking.md §5; <see cref="PageChannel.UnlockLater"/>) — not with <paramref name="later"/> false: a
+    /// (measured, locking.md §8.2; <see cref="PageChannel.UnlockLater"/>) — not with <paramref name="later"/> false: a
     /// design change on its own, which ACE writes inside the statement, the long-value byte it took let go right
     /// after its batch (measured).</summary>
     internal void StatementEnded(bool later)
@@ -308,7 +308,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     }
 
     /// <summary>As the open transaction ends, committed or rolled back: lets go of its table and referenced-key locks,
-    /// as ACE's go at <c>COMMIT</c> (locking.md §5) — but for the write byte of a table a result of the connection
+    /// as ACE's go at <c>COMMIT</c> (locking.md §8.2) — but for the write byte of a table a result of the connection
     /// still holds the read byte of, which stays with that result and goes after its read byte as the result lets go:
     /// ACE keeps a table a transaction wrote open for writing until the reader of it is closed, after a
     /// <c>COMMIT</c> and after the <c>ROLLBACK</c> of a transaction begun with the reader open alike
@@ -397,7 +397,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
 
     /// <summary>Whether this connection itself has the table whose definition is on <paramref name="tdefPage"/> in use,
     /// which refuses its own design change of the table at once, with 3211 and no retries, as ACE refuses it
-    /// (measured, locking.md §4): a result of its own still open on the table, or one read or enumeration of it; or its
+    /// (measured, locking.md §6.1): a result of its own still open on the table, or one read or enumeration of it; or its
     /// open transaction, having written the table in an earlier statement — one that matched no row, failed or was
     /// rolled back in a nested transaction included. Not a table the transaction only read, nor one it created or
     /// changed the design of (it then holds the design lock, and is not asked here).</summary>
@@ -444,7 +444,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     internal void ReadingBegun() => Interlocked.Increment(ref _readingsBegun);
 
     /// <summary>Runs <paramref name="read"/>, the read of a chained long value whose first page is
-    /// <paramref name="firstPage"/>, under this user's shared byte on that page, as ACE reads one (locking.md §4): a
+    /// <paramref name="firstPage"/>, under this user's shared byte on that page, as ACE reads one (locking.md §6.5): a
     /// writer holding the page refuses it, retried one round as ACE retries it. Only the first page of a chain is
     /// locked, and no page of a value stored on a single page or in its row — ACE locks none of those
     /// (measured).</summary>
@@ -457,7 +457,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     /// value a statement reads, and for one read through the Core API, as a recordset's field read is refused; for a
     /// row of a statement's result read after the statement returned, after three rounds for its first row and two for
     /// a later one, as ACE's reader makes one round as it opens on its first row and two as it fetches a row
-    /// (measured, locking.md §4). The row is not read: it carries its values, and has none for that
+    /// (measured, locking.md §6.5). The row is not read: it carries its values, and has none for that
     /// column.</exception>
     /// <remarks>
     /// <para>Held for the statement — the outermost <see cref="PageChannel.ReadConsistent{T}"/> or
@@ -484,7 +484,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     /// exclusive lock and then the shared byte under it.</summary>
     /// <remarks>A writer's goes with the connection's waiting batch (<see cref="PageChannel.UnlockLater"/>), as the
     /// lock a recordset's Memo assignment took goes with the deferred write after its <c>Update</c> (measured,
-    /// locking.md §3).</remarks>
+    /// locking.md §10.2).</remarks>
     internal void UnlockPage(int page, bool exclusive)
     {
         if (!exclusive)
@@ -497,7 +497,7 @@ internal sealed class ConnectionLocks(PageChannel channel, JetUserRegistration? 
     }
 
     /// <summary>Takes this user's lock on <paramref name="page"/> in the page write/read region for something other
-    /// than writing it (locking.md §4): on the first page of a chained long value, the shared byte to read it
+    /// than writing it (locking.md §6.5): on the first page of a chained long value, the shared byte to read it
     /// (<see cref="ReadLongValue{T}"/>), and for an <c>UPDATE</c> that replaces it or a <c>DELETE</c> that removes it
     /// the shared byte and then the exclusive lock on top of it — ACE's upgrade — as ACE's writer locks the old chain's
     /// first page before it gives the chain back (measured); on a page of the parent's index a child row's seek of the
@@ -624,7 +624,7 @@ internal enum TableUse
 /// (<see cref="ConnectionLocks.HandBackStatementTables"/>), the write byte a transaction that ended meanwhile left it
 /// (<see cref="ConnectionLocks.TransactionEnded"/>), and the long-value locks of the row its reading is on
 /// (<see cref="ConnectionLocks.KeepForRow"/>).
-/// <para>What it is in ACE's terms (measured, locking.md §4): a statement's result is an OLE DB reader, open from
+/// <para>What it is in ACE's terms (measured, locking.md §6.1): a statement's result is an OLE DB reader, open from
 /// <c>ExecuteReader</c> to its close, and a row read from it is the reader's <c>Read</c> and the fetch of its columns
 /// together, since the row carries its values; a read or enumeration of a table outside every statement is a read-only
 /// recordset opened for it and closed as it ends.</para></remarks>
@@ -665,7 +665,7 @@ internal sealed class OpenResult : IDisposable
 
     /// <summary>Whether its reading is followed from row to row (<see cref="NextRow"/>): a registered user's, which
     /// holds a row's long-value locks while the reading stays on the row and whose readers a rollback closes, as ACE's
-    /// (measured, locking.md §4). A channel that is no Jet user has neither lock to follow a row for.</summary>
+    /// (measured, locking.md §6.5). A channel that is no Jet user has neither lock to follow a row for.</summary>
     internal bool FollowsRows { get; }
 
     /// <summary>Whether the reading of a statement's result has not moved past its first row.</summary>

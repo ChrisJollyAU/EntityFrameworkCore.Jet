@@ -34,7 +34,7 @@ public class PageCacheTests
 
             // The reader had this page cached from its earlier read. Channels that are no Jet user share one pool, and
             // it now sees the write. A Jet user has a pool of its own, as each ACE connection has (measured,
-            // locking.md §3): it reads the page as cached until its poll has seen the writer's slot move.
+            // locking.md §5.3): it reads the page as cached until its poll has seen the writer's slot move.
             if (reader.UserNumber is not null)
             {
                 Assert.Equal(original, reader.ReadPage(page).Span.ToArray());

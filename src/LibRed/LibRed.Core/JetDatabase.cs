@@ -237,7 +237,7 @@ public sealed class JetDatabase : IDisposable
     /// <summary>
     /// Bars new connections to the file while true, and admits them again when set back to false — ACE's session
     /// property <c>Jet OLEDB:Connection Control</c> set to 1 or 2 ("passive shutdown"), done the way ACE does it
-    /// (docs/format/locking.md §3). False when opened. While it bars, any other open of the file — by Access, by ACE
+    /// (docs/format/locking.md §5.4). False when opened. While it bars, any other open of the file — by Access, by ACE
     /// or by LibRed, shared or read-only — is refused with ACE's 3734 naming this connection's computer and
     /// <c>'Admin'</c>; users already connected are unaffected, and so are this database's own statements and
     /// transactions. The bar ends when it is set back to false or the database is closed.
@@ -826,7 +826,7 @@ public sealed class JetDatabase : IDisposable
     /// <c>reference</c>), or the child a parent row's children are looked for in
     /// (<see cref="Table.BeginChildSearch"/>).</summary>
     /// <remarks>Nothing is locked at the open: ACE takes the parent's read byte as it looks a row's key up and lets it
-    /// go right after, for each row it checks (measured, locking.md §4), and so does the seek of a reference check
+    /// go right after, for each row it checks (measured, locking.md §6.4), and so does the seek of a reference check
     /// (<see cref="Table.SeekRowsWithIds"/>); the child it opens for writing as it looks for a parent row's children,
     /// and not before. Any other read of the table through it is locked as a table opened by
     /// <see cref="OpenTable(string)"/> is, from that read on.</remarks>
@@ -908,7 +908,7 @@ public sealed class JetDatabase : IDisposable
         try
         {
             // With the catalog's definition pages a session that has written a system table's rows rewrites at close,
-            // ahead of page 1, as ACE's does (locking.md §4).
+            // ahead of page 1, as ACE's does (locking.md §7).
             if (!_channel.IsReadOnly)
                 _channel.Closing(() => _channel.CatalogRewrite.Close(_channel.Allocator.ReturnReleasedPages));
         }

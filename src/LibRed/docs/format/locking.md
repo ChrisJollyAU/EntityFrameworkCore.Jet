@@ -1,16 +1,67 @@
 # Locking — the lock file and the locking protocol
 
-> Part of the [LibRed Jet / ACE file-format reference](README.md). This is a cross-cutting topic: it describes the **side file** ACE keeps beside a database and the byte-range locks taken on it, not a page type. The page-0 commit-slot table it works with is [page-00 §2.2](page-00-database.md#22-the-user-commit-byte-table-0xe00-0xfff).
+> Part of the [LibRed Jet / ACE file-format reference](README.md). A cross-cutting topic: the **side file** ACE
+> keeps beside a database, the byte-range locks taken on it, and how users write and notice each other's pages.
+> The page-0 commit-slot table it works with is [page-00 §2.2](page-00-database.md#22-the-user-commit-byte-table-0xe00-0xfff).
 
-Everything here is **measured** against ACE 16 (`Microsoft.ACE.OLEDB.16.0`, x64) over OLE DB, with a shared user, a second shared user, and exclusive and read-only opens. What was not measured is listed under [Not known](#not-known) and in `verification-backlog.md`. The lock layout is implemented as `JetLockLayout` (`LibRed.Core/IO`) and decoded by `tools/JetLockTrace`; both state the layout in code and are kept consistent with this file.
+Everything in §1–§10 is ACE's behaviour, **measured** against ACE 16 (`Microsoft.ACE.OLEDB.16.0`, x64) over OLE DB
+and DAO. What LibRed does is in [§11](#11-libred), with every place it differs from ACE in
+[§11.3](#113-where-libred-differs-from-ace). What is not known is in [§12](#12-not-known) and
+`verification-backlog.md`. How the measurements were made, and the measured interplay of LibRed and ACE, are in
+[design/locking-measurements.md](../design/locking-measurements.md).
 
-**What LibRed does.** On Windows every shared or read-only open — every connection, two in one process included — registers as a user of its own as §1 and §3 describe: the database opened first, then its own handle on the lock file its format names, its group-0 byte and — in row-level locking mode — its group-1 byte, and its record, written on every connect; its close deregisters it and deletes the file, which any other user's handle on it refuses (the page-1 lock ACE takes at close aside). A writable open denied its lock file is a read-only open, one whose lock file another process holds open is an exclusive one, a read-only open is refused by either with ACE's 3050, and an open with every user number taken with ACE's 3239, as ACE's are (§1, §3). An open the database file itself refuses fails with ACE's 3704 or 3045 (§7). Its open is refused, with ACE's 3734 or 3733, while another user bars new connections (§3). So two connections of one process meet each other's locks exactly as two processes do, as ACE's do (§5). A writer writes **its own commit slot** around every batch of page writes in the order and with the values of §6 — slot `n` as shared user `n`, slot 0 holding the file exclusively, none when it is neither (off Windows) — and a page-0 write never carries the slot table. Each connection has a page cache of its own, as each ACE connection has, and reads the catalog as it connects. A registered user reads the commit table every 5 seconds from its open, as ACE's does, and at no statement, lock or commit: when a slot other than its own has moved it drops every cached page and re-reads the catalog, and until then a statement reads a page it has cached as cached — another connection's commit of it included, in the same process too (§6). A connection's design change of a table it has in use itself is refused at once, on every open, exclusive and off Windows included (§4). It takes **ACE's page write lock** on every existing page it writes, honours another user's, reads the page from the file as it takes the lock, and goes on from the page as read: a row an `UPDATE` or `DELETE` found through its cache is read again under the lock and its `WHERE` and `SET` evaluated on it, as ACE's are (§4, §6). It takes **ACE's table locks** (regions 4–6) for every table a statement reads or writes and for every design change, honours another user's, and reads the table's TDEF page from the file under the lock, as ACE reads it for every statement: the table a statement opens is the one that page then says it is (§4). An `INSERT` into a table with an AutoNumber locks the table's TDEF page before anything else and reads its counters under the lock; a `DELETE`, an `UPDATE` and an `INSERT` into a table with none try it once, and refused, leave its counts as the file has them (§4). Every change to the global maps locks page 1 before reading them; refused page 1 when giving pages back, a statement holds them and a close gives up after ACE's rounds of retries (§3). A statement on its own leaves its pages waiting to be written, their write locks held, and they are written about 500 ms after it returns — or sooner by the connection's next statement on its own, its `COMMIT`, its `ROLLBACK` or its close — as ACE's are; no other connection or user reads them meanwhile, and a design change and a `COMMIT` are written inside the call (§5). Inside an explicit transaction it writes the pages a statement took out of the global free map and the AutoNumbers it drew, and lets page 1 and the table's TDEF page go, about 500 ms after the statement, as ACE does; its `COMMIT` locks the TDEF page again and adds its row and index counts to the page as the file has it then (§5). It reads a **chained long value** under its shared byte on the chain's first page, as ACE does, let go about 500 ms after the statement as ACE's is, and its `UPDATE` replacing or `DELETE` removing one locks that page exclusively first, as ACE's do — refused with ACE's 3202, or, for a `DELETE`, leaving the chain where it is (§4). A query's **table locks are held by its result** until the rows have been read and the reader closed, as an open ACE reader holds them, and a table read through the Core API outside a statement is locked for each read or enumeration (§4). A child row's `INSERT`, and an `UPDATE` of its foreign key, finds the parent's key under ACE's **shared byte on the parent's index page** holding it, held to the end of the transaction, so another user's `DELETE` or `INSERT` of a parent row on that page is refused meanwhile, as ACE's are (§4). Once a connection has added or removed a row of a system table, its statements that add or remove rows, or change a table's design, lock **MSysObjects' definition page** and write it unchanged, and its close does the same for MSysACEs' and MSysObjects', as ACE's session does (§4). What is and is not covered is in §4 ([transactions design](../design/transactions.md)).
+## Contents
 
-## 1. The lock file
+1. [Overview and terms](#1-overview-and-terms)
+2. [The lock file](#2-the-lock-file)
+3. [Lock offsets and shapes](#3-lock-offsets-and-shapes)
+4. [Retries and errors](#4-retries-and-errors)
+5. [Users](#5-users)
+6. [Lock kinds](#6-lock-kinds)
+7. [Statements](#7-statements)
+8. [Writing pages](#8-writing-pages)
+9. [Seeing other users' commits](#9-seeing-other-users-commits)
+10. [DAO](#10-dao)
+11. [LibRed](#11-libred)
+12. [Not known](#12-not-known)
 
-A shared or read-only user locks a side file next to the database. **Every byte-range lock is on the lock file; none is on the database file.**
+## 1. Overview and terms
 
-**Its name** is the database's with the last extension replaced (or one added, when it has none) by the **format's**: **`.laccdb`** for a file in an ACE format, **`.ldb`** for one in a Jet format — whatever the database's own extension:
+A database opened **shared** (or read-only) is shared by **users**. Each user registers in a lock file beside the
+database (§2) and coordinates with the others through operating-system byte-range locks on that file (§3) — none
+on the database file itself — and through its own **commit slot** on page 0, which it moves each time it writes
+pages (§8). Users do not tell each other what they changed: each keeps a page cache, and drops it when its
+periodic read of the commit slots shows that another user has written (§9). An **exclusive** open takes part in
+none of this: it holds the database file with no sharing, creates no lock file, takes no lock and writes slot 0.
+
+Terms used throughout:
+
+| Term | Meaning |
+| --- | --- |
+| **user** | one registration in the lock file: a number `n` (1–255), a 64-byte record, the user bytes of region 1, and commit slot `n`. Every OLE DB connection is a user of its own, two in one process included; every DAO `Database` of one process is one user (§10) |
+| **region** | the top nibble of a lock offset, saying what kind of lock it is (§3) |
+| **window** | the 512 offsets of one page in one region; a page's locks are bytes of its window |
+| **shared byte** | the one byte of a window at the user's number |
+| **exclusive lock** | the range of a window from byte 1, `256 + n` long, covering every user's shared byte |
+| **round** | 21 attempts at a refused lock, about 108 ms apart — about 2.2 s (§4) |
+| **batch** | the page writes a user makes between its commit-slot writes (§8) |
+| **waiting batch** | what a statement on its own changed, left unwritten with its locks held until about 500 ms after it returns (§8.2) |
+| **the poll** | a user's read of the commit-slot table every 5 seconds (§9) |
+| **the probe** | a user's attempt to lock every other user's group-0 byte, to learn whether it is alone (§5.5) |
+| **a look** | a user's visit to the global usage maps on page 1 to give back pages it freed (§5.6) |
+| **statement on its own** | an autocommit statement: ACE's implicit transaction |
+
+## 2. The lock file
+
+A shared or read-only user locks a side file next to the database. **Every byte-range lock is on the lock file;
+none is on the database file.**
+
+### 2.1 Name
+
+The database's name with the last extension replaced (or one added, when it has none) by the **format's**:
+**`.laccdb`** for a file in an ACE format, **`.ldb`** for one in a Jet format — whatever the database's own
+extension. Registration, the record and every lock shape are the same in the `.ldb` of a Jet 4 file as in a
+`.laccdb`.
 
 | Database | Format | Lock file |
 | --- | --- | --- |
@@ -18,226 +69,894 @@ A shared or read-only user locks a side file next to the database. **Every byte-
 | `h.accdb.bak` | ACE | `h.accdb.laccdb` |
 | `m.mdb`, `m.mde`, `m.mdw`, `m.dat`, `m.txt` | Jet 4 | `m.ldb` |
 
-Registration, the record and every lock shape are the same in the `.ldb` of a Jet 4 file as in a `.laccdb`.
+(An open the database file refuses names the lock file by the database's extension instead: §4.3.)
+
+### 2.2 Opening it
 
 | | |
 | --- | --- |
 | Database file | opened **first**: read/write (read-only for `Mode=Read`), share mode Read\|Write |
-| Lock file | opened next, by every connection: open-or-create, read/write, share mode Read\|Write; that handle closed at once; then opened as it stands, the same access and sharing. Never shared for deleting |
-| Content | one **64-byte record per user**, at offset `(userNumber − 1) × 64`: computer name then security name, 32 bytes each. A user writes its record right after taking its user locks, in one 64-byte write, on **every** connect, whatever the number's last user left there; records of other numbers are untouched. Nothing of the file is read at a connect |
+| Lock file | opened next, by every connection: open-or-create, read/write, share mode Read\|Write, `FILE_FLAG_RANDOM_ACCESS \| FILE_FLAG_OPEN_NO_RECALL`; that handle closed at once; then opened as it stands, the same access and sharing. Never shared for deleting |
+| Content | one **64-byte record per user**, at offset `(userNumber − 1) × 64`. Nothing of the file is read at a connect |
 
-**The record.** Each name is single-byte text **ended by a `00` and padded with spaces (`20`)** to 32 bytes.
+An **exclusive** open (`Mode=Share Exclusive`) opens the database file with share mode None, **creates no lock
+file, takes no byte-range lock**, and writes commit slot 0 (`0xE00`).
 
-- The **computer name** is what Windows' `GetComputerNameA` returns — the NetBIOS name, in the machine's ANSI code page — asked for into a 32-byte buffer and written byte for byte: a name of bytes `50 43 2D DC D1 CF` is written as those bytes, and one of 31 bytes fills the field, its `00` last. A name the buffer cannot hold fails the open with **3043** *"Your network access was interrupted. To continue, close the database, and then open it again."* (a NetBIOS name is 15 characters at most, so Windows gives none).
-- The **security name** is **`Admin`** for a database opened over OLE DB without a workgroup file (DAO writes `admin`, §3); with a workgroup file it is the user's name in the ANSI code page — `Zoë Ünïcode` is `5A 6F EB 20 DC 6E EF 63 6F 64 65` on a Windows-1252 machine, and a character the code page lacks is `3F` (`?`). A user name is 20 characters at most, so it always fits.
+### 2.3 The record
 
-A read-only user writes the same record. User 1 on machine `DESKTOP-D1RBTPV`:
+A user writes its record right after taking its user locks (§5.2), in one 64-byte write, on **every** connect,
+whatever the number's last user left there; records of other numbers are untouched. A read-only user writes the
+same record. It is two 32-byte fields, each single-byte text **ended by a `00` and padded with spaces (`20`)**:
+
+- **Computer name** — what Windows' `GetComputerNameA` returns (the NetBIOS name, in the machine's ANSI code
+  page), asked for into a 32-byte buffer and written byte for byte: a name of bytes `50 43 2D DC D1 CF` is written
+  as those bytes, and one of 31 bytes fills the field, its `00` last. A name the buffer cannot hold fails the open
+  with **3043** (§4.3); a NetBIOS name is 15 characters at most, so Windows gives none.
+- **Security name** — **`Admin`** for a database opened over OLE DB without a workgroup file (DAO writes `admin`,
+  §10.1); with a workgroup file, the user's name in the ANSI code page — `Zoë Ünïcode` is
+  `5A 6F EB 20 DC 6E EF 63 6F 64 65` on a Windows-1252 machine, and a character the code page lacks is `3F` (`?`).
+  A user name is 20 characters at most, so it always fits.
+
+User 1 on a machine named `WORKSTATION1`:
 
 ```
-00  44 45 53 4B 54 4F 50 2D 44 31 52 42 54 50 56 00   DESKTOP-D1RBTPV.
+00  57 4F 52 4B 53 54 41 54 49 4F 4E 31 00 20 20 20   WORKSTATION1.
 10  20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20
 20  41 64 6D 69 6E 00 20 20 20 20 20 20 20 20 20 20   Admin.
 30  20 20 20 20 20 20 20 20 20 20 20 20 20 20 20 20
 ```
 
-The names of the **first** record are what an open the database file refuses reports (§7), read in the ANSI code page (`80` reads as `€` on a Windows-1252 machine). LibRed writes the same record: the computer name from `GetComputerNameA`, as bytes, and `Admin` (`JetUserRegistration.Connect`, `JetLockLayout.UserRecord`).
+The **first** record's names are what an open the database file refuses reports (3704, §4.3), read in the ANSI
+code page (`80` reads as `€` on a Windows-1252 machine).
 
-An **exclusive** open (`Mode=Share Exclusive`) is different: the holder opens the database file with share mode None, **creates no lock file, takes no byte-range lock**, and writes commit slot 0 (`0xE00`).
-
-**A lock file that cannot be opened.** The database is open by then (read/write, shared Read\|Write), and what follows goes by how Windows refuses the lock file:
-
-- *Access denied* — the file has the read-only attribute, its permissions deny the user writing (or reading and writing), the directory's deny creating it, or a directory has its name: the open succeeds and the database is **read-only for every user**. A data write is refused at once with **3073** *"Operation must use an updateable query."* (`INSERT`, `UPDATE`) or **3086** *"Could not delete from specified tables."* (`DELETE`), a design change with **3370** *"Cannot modify the design of table '\<name\>'. It is in a read-only database."*; a `SELECT` reads. A second process opens the database and reads it too, and is refused the same. While it is open the user holds no group-0, group-1 or group-5 byte and no page-1 lock, makes no lock call in its statements, and holds the database file open for reading, sharing it for reading only: another handle's read/write open of it is refused, a read-only one is not. The lock file is left as it was, and none is created. (ACE reopens the database for reading, shared Read\|Write, tries the lock file once more, and then reopens the database for reading, shared for reading only.) When that last open is refused too — another user has the database open for writing — the open fails as one the database file refuses (§7).
-- *A sharing violation* — another process holds the lock file open sharing nothing, or sharing it for reading only: the open succeeds **as an exclusive one**: the database file is reopened read/write with no sharing — every other open of it is refused, a read-only one included — its writes are counted in commit slot 0, the user slots untouched, and the lock file is left as it was. Another process's open fails with 3045 (§7). When the exclusive reopen is itself refused — another program has the database open — ACE tries the lock file once more and then opens the database **read-only**, for reading and shared for reading only, as no user; refused that too, the open fails as one the database file refuses (§7).
-- *Not found at the second open* — another user's close deleted the file between the two opens: as a sharing violation, the open is an **exclusive** one. Inside one process this does not arise: connections opening and closing on several threads at once never find the file gone between their two opens.
-
-A **read-only** open (`Mode=Read`) refused its lock file in any of these ways fails with **3050** *"Could not lock file."*
-
-**What LibRed does with a lock file it cannot open.** The same, on Windows (`JetUserRegistration.Connect` says which way the lock file was refused, `PageChannel.Open` opens the database accordingly): access denied makes a writable shared open a **read-only open**, registered as no user — no lock, no commit slot — holding the database for reading and sharing it for reading only, refused at the statement with the read-only path's messages, ACE's above; a sharing violation, or the file gone at its second open, makes it an **exclusive open** — share mode None, slot 0, no lock file — and, the database being open elsewhere, a read-only one as above; a read-only open is refused with an `IOException` carrying ACE's 3050 text. A connecting user's two opens of the lock file and a closing user's delete of it are made one at a time in the process, so its connections never find the file gone, as ACE's do not. Any other failure of the lock file — a path too long, a device error — refuses the open with the operating system's exception; what ACE does there is not measured. It opens the lock file with `FILE_FLAG_RANDOM_ACCESS`, as ACE does, and without ACE's `FILE_FLAG_OPEN_NO_RECALL`, which .NET's file API does not pass.
-
-### Lifecycle
+### 2.4 Lifecycle
 
 - The lock file is created by the first shared user.
-- **Every** user that closes cleanly closes its handle on it and then **deletes** it, whoever else is connected and with no probe first: Windows refuses the delete (a sharing violation) while any other handle is open on the file, since no user shares it for deleting, so only the last one's goes through. The database handle is closed before the user's bytes are let go.
-- A user killed without closing loses its locks with the process; the lock file stays. The next user reuses it, and the last clean closer deletes it.
-- A process that looks in the lock file for an open the database refused (§7) creates it when missing and deletes it the same way.
+- **Every** user that closes cleanly closes its handle on it and then **deletes** it, whoever else is connected
+  and with no probe first: Windows refuses the delete (a sharing violation) while any other handle is open on the
+  file, since no user shares it for deleting, so only the last one's goes through. The database handle is closed
+  before the user's bytes are let go.
+- A user killed without closing loses its locks with the process; the lock file stays. The next user reuses it,
+  and the last clean closer deletes it.
+- A user's number is reused by the next user to connect, its record overwritten. The file grows by one record per
+  number first used and is not shortened when a user closes.
+- A process that looks in the lock file for an open the database refused (§4.3) creates it when missing and
+  deletes it the same way.
 
-## 2. Lock offsets
+### 2.5 A lock file that cannot be opened
 
-Every lock is an operating-system **exclusive** lock, taken **fail-immediately**. No OS-shared lock is ever taken; Jet's "shared" and "exclusive" are different byte ranges, not different lock modes. The locks lie far past the end of the lock file, so they are pure semaphores.
+The database is open by then (read/write, shared Read\|Write). What follows goes by how Windows refuses the lock
+file:
+
+- **Access denied** — the file has the read-only attribute, its permissions deny the user writing (or reading and
+  writing), the directory's deny creating it, or a directory has its name. The open succeeds and the database is
+  **read-only for every user**:
+  - a data write is refused at once with **3073** *"Operation must use an updateable query."* (`INSERT`,
+    `UPDATE`) or **3086** *"Could not delete from specified tables."* (`DELETE`), a design change with **3370**
+    *"Cannot modify the design of table '\<name\>'. It is in a read-only database."*; a `SELECT` reads;
+  - a second process opens the database and reads it too, and is refused the same;
+  - the user holds no group-0, group-1 or group-5 byte and no page-1 lock, makes no lock call in its statements,
+    and holds the database file open for reading, sharing it for reading only: another handle's read/write open
+    of it is refused, a read-only one is not;
+  - the lock file is left as it was, and none is created.
+
+  (ACE reopens the database for reading, shared Read\|Write, tries the lock file once more, and then reopens the
+  database for reading, shared for reading only.) When that last open is refused too — another user has the
+  database open for writing — the open fails as one the database file refuses (§4.3).
+- **A sharing violation** — another process holds the lock file open sharing nothing, or sharing it for reading
+  only. The open succeeds **as an exclusive one**: the database file is reopened read/write with no sharing —
+  every other open of it is refused, a read-only one included — its writes are counted in commit slot 0, the user
+  slots untouched, and the lock file is left as it was. Another process's open fails with 3045 (§4.3). When the
+  exclusive reopen is itself refused — another program has the database open — ACE tries the lock file once more
+  and then opens the database **read-only**, for reading and shared for reading only, as no user; refused that
+  too, the open fails as one the database file refuses.
+- **Not found at the second open** — another user's close deleted the file between the two opens: as a sharing
+  violation, the open is an **exclusive** one. Inside one process this does not arise: connections opening and
+  closing on several threads at once never find the file gone between their two opens.
+
+A **read-only** open (`Mode=Read`) refused its lock file in any of these ways fails with **3050** *"Could not lock
+file."*
+
+## 3. Lock offsets and shapes
+
+Every lock is an operating-system **exclusive** lock, taken **fail-immediately**. No OS-shared lock is ever taken:
+Jet's "shared" and "exclusive" are different byte ranges, not different lock modes. The locks lie far past the end
+of the lock file, so they are pure semaphores.
 
 ```
 offset = (region << 28) | (page << 9) | byteInWindow
 ```
 
-`(region << 28) | (page << 9)` is the page's **window**; byte 0 of a window is unused. The `<< 9` is not the page size.
+`(region << 28) | (page << 9)` is the page's **window**; byte 0 of a window is unused. The `<< 9` is not the page
+size.
 
 | Region | Kind | Target |
 | --- | --- | --- |
-| `1` | User | not page-based: groups of 256 bytes — group 0 the users, group 1 the users in row-level locking mode, group 5 connection control, group 6 tried when connection control refuses (§3) |
-| `2` | Page write / read | data, index, long-value, usage-map and TDEF pages |
+| `1` | User | not page-based: groups of 256 bytes (§5) — group 0 the users, group 1 the users in row-level locking mode, group 5 connection control, group 6 tried when connection control refuses |
+| `2` | Page write / read | data, index, long-value, usage-map and TDEF pages, page 1 and page 0 |
 | `4` | Table read | the table's TDEF page |
 | `5` | Table write | the table's TDEF page |
 | `6` | Table deny-write | the table's TDEF page |
 
 Region `3` is the white paper's Jet 2.x region; ACE 16 takes no lock in it.
 
-**Shapes on a page window** (user number `n`):
+**Shapes on a window** (user number `n`):
 
 - A **shared** lock is **one byte** at `window + n`.
-- An **exclusive** lock starts at `window + 1` and is **`256 + n` bytes** long (257 for user 1, 258 for user 2): it covers every user's shared byte, and where it ends names the holder.
-- An **upgrade** — the user making the shared byte it holds exclusive — is two more locks: first the range **above** its byte, from `window + n + 1` and always **255 bytes** long, then the range **below** it, `window + 1`, `n − 1` bytes (none for user 1). User 1 locks `window + 2`, 255; user 2 `window + 3`, 255 and then `window + 1`, 1; user 3 `window + 4`, 255 and `window + 1`, 2; user 5 `window + 6`, 255 and `window + 1`, 4. It lets them go in that order, and its own byte after them. With its byte they cover bytes 1 to `n + 255`, one fewer than its exclusive range.
+- An **exclusive** lock starts at `window + 1` and is **`256 + n` bytes** long (257 for user 1, 258 for user 2;
+  511 for user 255): it covers every user's shared byte, and where it ends names the holder.
+- An **upgrade** — the user making the shared byte it holds exclusive — is two more locks: first the range
+  **above** its byte, from `window + n + 1`, always **255 bytes** long; then the range **below** it, `window + 1`,
+  `n − 1` bytes (none for user 1). User 1 locks `window + 2`, 255; user 2 `window + 3`, 255 and then
+  `window + 1`, 1; user 5 `window + 6`, 255 and `window + 1`, 4. They are let go in that order, and the user's own
+  byte after them. With its byte they cover bytes 1 to `n + 255`, one fewer than its exclusive range.
 
-Which of the two a user takes goes by what it holds, since Windows refuses a handle an exclusive range overlapping a byte it holds itself:
+**Which shape a user takes** goes by what it holds, since Windows refuses a handle an exclusive range overlapping a
+byte it holds itself:
 
-- A design change of a table (`CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `DROP TABLE`, and DAO adding a calculated column to a table with rows) takes the table's region-4 window exclusive in **one call**, the exclusive shape above, with no shared byte taken first: its first lock of the table. No upgrade is made in region 4.
-- A page a statement writes is locked with the exclusive range, unless the user holds its shared byte on it: then it is upgraded — a parent row inserted on an index page the transaction's own child row has pinned (§4). A `DELETE` of a row with a chained long value, and an `UPDATE` replacing one, lock the chain's first page as the **shared byte and then the upgrade**, whether or not the statement read the value first.
-- A shared lock asked for on a window the user holds exclusively is **no lock call at all**: a child row whose parent the transaction has just inserted locks nothing on the parent's index page, and the `COMMIT` lets the range go in one call, taking no byte.
+- A page a statement writes is locked with the exclusive range, unless the user holds its shared byte on it: then
+  it is upgraded (a parent row inserted on an index page the transaction's own child row has pinned, §6.4; a
+  chain's first page, §6.5; an index node, §6.3).
+- A design change takes the table's region-4 window exclusive in **one call**, with no shared byte taken first:
+  its first lock of the table. No upgrade is made in region 4.
+- A shared lock asked for on a window the user holds exclusively is **no lock call at all**: a child row whose
+  parent the transaction has just inserted locks nothing on the parent's index page, and the `COMMIT` lets the
+  range go in one call, taking no byte.
 
-LibRed takes the same shapes (`JetUserRegistration.Lock`, `JetLockLayout.UpgradeRanges`): the single range with no byte of its own held, the upgrade over its byte, and nothing for a shared holder under its own range — which holds nothing once the range is let go, the next shared holder taking the byte. A chained long value's first page is locked for a `DELETE` or a replacing `UPDATE` as ACE locks it: the shared byte, then the upgrade (`ConnectionLocks.LockPage`).
+## 4. Retries and errors
 
-## 3. User registration (region 1)
+### 4.1 Retries
+
+A refused lock is retried: **21 attempts in all, about 108 ms apart (~2.2 s) — one round** — then the statement
+fails (the engine settings `LockRetry` and `LockDelay`). A lock let go meanwhile is taken within about 110 ms. Some
+operations make more than one round: a table opened for reading is opened twice by a `SELECT`, `UPDATE` and
+`DELETE`, so its refused read byte costs two rounds (§6.1); a refused look at the global maps is asked again at
+several points of a statement (§5.6); an OLE DB reader's fetch makes a refused long-value read two or three times
+(§6.5).
+
+A user that lets a lock go and takes it again for its next statement within a millisecond can win every round
+against another user's retries (§7.1). In **page-level mode** (§5.1) a user refused a lock tries, after its 21
+attempts, one byte at offset 256 of the window and one at 256 plus its own number — table and page locks alike; in
+row-level mode it tries neither. What those two bytes are for is not known. A refused page write lock gives no
+holder's name, and the lock-file record is not read.
+
+### 4.2 Statement errors
+
+| Situation | Error |
+| --- | --- |
+| `INSERT`, or `UPDATE` moving a row, whose data page with room another user holds | no error, at once: the row goes on another page (§6.2) |
+| `UPDATE` / `DELETE` / `INSERT` needing a page another user holds exclusively — the row's own data page, an index page | *"Could not update; currently locked."* — **3218**, after one round. During the retries a user that has pages to give back tries the holder's group-0 byte (§5.6) |
+| Reading a chained long value whose first page another user holds exclusively | *"Could not read the record; currently locked by another user."* — **3624**, for that value's read, after one round; over OLE DB the fetch of the row makes two rounds and leaves the column unavailable, and `ExecuteScalar` of the value fails after three, about 6.5 s (§6.5). An `UPDATE` naming the column fails with it after one round |
+| `UPDATE` replacing a chained long value whose first page another user holds the shared byte on — `SET Notes = Notes` included | *"Could not save; currently locked by another user."* — **3202**, after one round |
+| `DELETE` of a row whose chained long value another user holds the shared byte on | no error: after one round the row is deleted and the chain left allocated (§6.5) |
+| `INSERT` into a table with an AutoNumber whose TDEF page another user holds | **3218** after one round, nothing written (§6.2) |
+| `DELETE` (row by row or emptying the table), `UPDATE` naming a column of an index whose total is not 0, or `INSERT` into a table with no AutoNumber, whose TDEF page another user holds | no error, at once: one attempt, and the counts are left unwritten for good (§6.2) |
+| A statement giving back a chain alone, page 1 held — a `DELETE`, or an `UPDATE` replacing the chain with a run in hand | no error: after one round the statement goes on, its batch without page 1; the chain waits for the session's next look that is granted (§5.6) |
+| Any statement on its own begun while a look is due, page 1 held | no error: two rounds as it begins and one more before each table it opened is closed — a `SELECT` of one table 8.7 s — and the statement runs (§5.6) |
+| A statement that needs a new run of pages, page 1 held — an `INSERT … SELECT` that fills the table's data page, an `UPDATE` replacing a chained long value — in a session that has reserved no run | **3218** after one round. The `INSERT … SELECT` keeps the AutoNumbers it drew and the rows it counted before the refusal (the counter one ahead of the row count: the refused row drew its number), its rows gone, the slot two higher, page 1 untouched; the `UPDATE` writes nothing, no slot |
+| The same `INSERT … SELECT`, page 1 held, in a session that holds a run of its own it has partly used | **3218** after three rounds, about 6.5 s: the statement's own 21 attempts for the run, and the two looks its failure makes for the pages its undone rows took — the probe and 21 attempts each, one before its source table is closed and one after the definition page of the counts it keeps (§5.6). The AutoNumbers and counted rows are kept as above — the counter at return, the row count about 2 s after, the slot one higher each time — its rows gone. The pages the undone rows took are in neither global map: a later look with page 1 free, or the close, gives them to the free map; a close with page 1 held still, its three rounds spent, leaves them in neither |
+| A close with pages to give back, page 1 held | no error: alone, three rounds when pages wait for a look (two looks under the probe, then the lock without it) and one round with only a run to give back; one round with another user connected; then closed writing nothing of page 1, the pages in neither map (§5.7) |
+| `ALTER TABLE` / `CREATE INDEX` / `DROP TABLE` on a table another user holds — its open reader, its transaction | *"The database engine could not lock table '\<name\>' because it is already in use by another person or process."* — **3211**, after one round. Once the other user lets go the same statement succeeds |
+| A design change of a table the connection itself has in use — its own open reader, or its open transaction having written it | **3211** at once, no retries; on an exclusive open too (§6.1) |
+| `SELECT`, `UPDATE`, `DELETE` of a table another user holds for a design change | *"The table '\<name\>' is already opened exclusively by another user, or it is already open through the user interface and cannot be manipulated programmatically."* — **3008**, after two rounds (42 attempts at the shared table-read byte and nothing else, about 4.4 s). An `INSERT` into it — which opens the table once — 3008 after one round |
+| A write of a table whose region-5 (table-write) or region-6 (deny-write) window another user holds | after one round: an `INSERT` **3008** beside region 5 and **3211** beside region 6; an `UPDATE` **3073** *"Operation must use an updateable query."* and a `DELETE` **3086** *"Could not delete from specified tables."* beside either, a read-only user's too. A `SELECT` is refused by neither |
+| A read-only user's `UPDATE`, `DELETE` or `INSERT` | **3073**, **3086**, **3073**, once the table is open for writing (§6.1) |
+| A `DELETE` of a parent row, or an `UPDATE` naming its referenced key — with a cascade or none, a child there or not — beside another user's hold of a child table's window | after one round: region 4 and region 5 **3008**; region 6 *"You tried to lock table '' while opening it, but the table cannot be locked because it is currently in use. Wait a moment, and then try the operation again."* — **3009**; the table's name empty |
+| `CREATE TABLE` beside another user's hold of MSysComplexColumns' window | after one round: region 6 **3211**, regions 5 and 4 **3008**, naming the table being created |
+| An `UPDATE` through a join whose `SET` reads the other table, beside another user's hold of that table | its region 5 or region 6: no error — one round, then the statement goes on and succeeds (§7.2); its region 4: **3008** naming it after two rounds; the joined row's page there: **3218** after one round |
+| `DELETE` of a parent row, or `INSERT` of one, whose key is on an index page another user's foreign-key check holds | **3218** after one round. Once that user has committed, the `DELETE` fails with *"The record cannot be deleted or changed because table '\<child\>' includes related records."* — **3200** |
+| `INSERT` of a child row, or `UPDATE` of its foreign key, with a page of the parent's index on the seek's way held exclusively by another user | **3624** after one round |
+| `INSERT` of a child row, or `UPDATE` of its foreign key, beside another user's design lock on the parent | **3008**, the name empty, after one round |
+| An index node held exclusively by another user, met by an `INSERT` or `DELETE` | **3624** after one round, the pages locked so far let go (§6.3) |
+| An SQL `UPDATE` of a row another user deleted since the connection's poll | *"The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time."* — **3197**, at once; a `DELETE` of it reports the row deleted and no error — or **3167** *"Record is deleted."* when the connection has the data page as it now is and the index page as it was (§9.3) |
+| A statement on a table another user created, dropped or indexed since the connection's poll | created: **3078** (`SELECT`), **3192** (`INSERT`), **3010** (`CREATE TABLE` of the name); dropped: **3011**; a new index: **3159** *"Not a valid bookmark."*; a new column and an `INSERT` with the old number of values: **3346** (§9.2) |
+| A page write the database file refuses | *"Could not save; currently locked by another user."* — **3046** (§8.6) |
+| DAO errors | §10.3 |
+
+### 4.3 Open errors
+
+| Situation | Error |
+| --- | --- |
+| Any open the database file itself refuses — a sharing violation: shared or read-only while a user, or another program, holds it with no sharing; exclusive while anyone has it open | ACE **looks in the lock file**: it opens it as a connecting user does (§2.2), creating it when missing, reads the **first record** (64 bytes at offset 0), takes no lock, closes it and deletes it, which another handle on it refuses. A first record there: **3704** *"You attempted to open a database that is already opened by user '\<security name\>' on machine '\<computer name\>'. Try again when the database is available."*, naming it — a record a user long gone left, when that is what the file starts with — whoever is connected (over OLE DB the number is the error's `SQLState`). No record (the file empty, or not to be opened): *"Could not use '\<path\>'; file already in use."* — **3045**. A writable shared open then tries the database for reading, shared for reading only: granted — the holder only reads it — it is a **read-only open** with no lock file and no user; refused, it looks in the lock file again and reports that second look. Not having read the database, ACE names the lock file it looks in by the database's extension: `.laccdb` for `.accdb`, `.accde`, `.accdr` and `.accdt` in any case, `.ldb` for every other name. The 3045 text carries the path only for those four extensions in lower case; for any other name (`a.ACCDB`, `m.mdb`, `c.dat`) it reads *"Could not use ''; file already in use."* |
+| An exclusive open while the process has a shared connection open | **3704**, as from another process |
+| Any open while the process has an exclusive connection open — one database handle, no lock file | **3045** |
+| A read-only open whose lock file cannot be opened (§2.5) | *"Could not lock file."* — **3050** |
+| An open with all 255 user numbers taken (§5.2) | *"Too many active users."* — **3239**, after about 1.5 s |
+| An open on a machine whose computer name does not fit 31 bytes (§2.3) | *"Your network access was interrupted. To continue, close the database, and then open it again."* — **3043** |
+| A shared or read-only open while a user bars new connections (§5.4) | *"The database has been placed in a state by user '\<security name\>' on machine '\<computer name\>' that prevents it from being opened or locked."* — **3734**, the names read from that user's lock-file record |
+| A shared or read-only open while group 5 is held and no user is found (§5.4) | *"The database has been placed in a state by an unknown user that prevents it from being opened or locked."* — **3733**, after ten rounds of the check |
+| An open finding a commit slot at `01 00`, or at `00 00` with its user not connected (§8.7) | *"Unrecognized database format '\<path\>'."* — **3343** |
+
+## 5. Users
 
 Region 1 is in 256-byte groups (`0x10000000 + group × 256 + byte`). User `n` holds, for its whole session:
 
 - byte `0x10000000 + n` (group 0), and
 - byte `0x10000100 + (n − 1)` (group 1) — **while the database is in row-level locking mode**.
 
-**Group 1 marks row-level locking mode**, which the database's first user decides for all (`Jet OLEDB:Database Locking Mode`: 1, row-level, is the default of an OLE DB connection opened for writing; a connection opened with 0, a read-only connection (`Mode=Read`) and DAO do not ask for it). While the users connected hold their group-1 bytes the database is in row-level mode and every newcomer takes one; while they hold none it is in page-level mode and no newcomer takes one, whatever it asked for. Inside one process the mode asked for is the first connection's: a later connection's own `Database Locking Mode` is ignored (a read-only one still does not ask, whichever came first). The lock shapes of §2 are the same in both modes.
+### 5.1 Row-level and page-level mode
 
-**Connecting.** What a user tries first goes by what it asks for:
+**Group 1 marks row-level locking mode**, which the database's first user decides for all. `Jet OLEDB:Database
+Locking Mode` 1, row-level, is the default of an OLE DB connection opened for writing; a connection opened with 0,
+a read-only connection (`Mode=Read`) and DAO do not ask for it. While the users connected hold their group-1 bytes
+the database is in row-level mode and every newcomer takes one; while they hold none it is in page-level mode and
+no newcomer takes one, whatever it asked for. Inside one process the mode asked for is the first connection's: a
+later connection's own `Database Locking Mode` is ignored (a read-only one still does not ask, whichever came
+first).
 
-- *A connection asking for row-level locking* tries the whole of group 0, `0x10000001`, length 255. Granted — it is alone — it releases it and is in row-level mode. Refused, it tries the whole of group 1, `0x10000100`, length 255: refused, the database is in row-level mode; granted, it releases it and is in page-level mode with the users already there.
-- *A connection not asking for it* tries the whole of group 1 first, and no whole of group 0: granted, it releases it and is in page-level mode; refused, it is in row-level mode.
+The lock shapes of §3 are the same in both modes, and so are SQL's: an `UPDATE` or `INSERT` locks the whole page
+exclusively, and another user's `UPDATE` of a different row on the same page is refused. Only a DAO recordset's
+edit differs (§10.2); and a refused user's two extra bytes are tried in page-level mode alone (§4.1).
 
-Then it takes the lowest number it can, trying each from 1 in turn — passing over, with no lock call, every number whose commit slot on page 0 holds less than `00 01` (256): `00 00`, `01 00`, `02 00`, `80 00` and `FF 00` each sent the newcomer to the next number, the slot left as it was. In row-level mode it tries the number's group-1 byte and then its group-0 byte — both, whatever the first got — and has the number when it got both. In page-level mode it tries the group-0 byte alone. It then writes the number's record, and looks at the commit slots for a user that died inside a batch (§6) before the connection-control check.
+### 5.2 Connecting
 
-- *Alone, asking for row-level locking*: `0x10000001`/255 granted and released, then `0x10000100` and `0x10000001` taken, record 1 written.
-- *With user 1 present in row-level mode*: refused on `0x10000001`/255, `0x10000100`/255, `0x10000100`/1 and `0x10000001`/1, then `0x10000101` and `0x10000002` taken, record 2 written. A read-only connection there: refused on `0x10000100`/255, then the same.
-- *A read-only connection alone*: `0x10000100`/255 granted and released, `0x10000001` taken, record 1 written — it holds no group-1 byte.
-- *With a user present that holds no group-1 byte* (a read-only user, a DAO user, a page-mode user): refused on `0x10000001`/255, granted and released `0x10000100`/255, refused on `0x10000001`/1, then `0x10000002` taken alone, record 2 written; its close releases that one byte.
+**Mode.** What a user tries first goes by what it asks for:
 
-**The byte of a number not taken.** A user that gets one of a number's two bytes and is refused the other does not let the one go: it holds it until it closes the lock file, and its close does not unlock it — closing the file frees it. With `0x10000100` alone held by another handle, a newcomer becomes user 2 and holds `0x10000001` as well; with `0x10000001`, `0x10000002` and `0x10000101` held, it becomes user 3 and holds `0x10000100` as well.
+- *Asking for row-level locking*, it tries the whole of group 0, `0x10000001`, length 255. Granted — it is alone —
+  it releases it and is in row-level mode. Refused, it tries the whole of group 1, `0x10000100`, length 255:
+  refused, the database is in row-level mode; granted, it releases it and is in page-level mode with the users
+  already there.
+- *Not asking for it*, it tries the whole of group 1 first, and no whole of group 0: granted, it releases it and
+  is in page-level mode; refused, it is in row-level mode.
 
-**Every number taken.** User numbers run from 1 to **255**: with 254 taken the newcomer is user 255 (`0x100001FE`, `0x100000FF`; its exclusive page lock is 511 bytes long). With all 255 taken it walks the numbers again and again, with no pause between passes, for about **1.5 s**, and then the open fails with **3239** *"Too many active users."*, no record written.
+**Number.** It then takes the lowest number it can, trying each from 1 in turn — passing over, with no lock call,
+every number whose commit slot on page 0 holds less than `00 01` (256), the slot left as it was. In row-level mode
+it tries the number's group-1 byte and then its group-0 byte — both, whatever the first got — and has the number
+when it got both. In page-level mode it tries the group-0 byte alone. It then writes the number's record (§2.3),
+looks at the commit slots for a user that died inside a batch (§8.7), and makes the connection-control check (§5.4).
 
-**Connection control (group 5).** Once it has its number and has written its record, every user tries the whole of group 5, `0x10000500`, length 256. Granted, it releases it and is connected.
+| Case | Calls |
+| --- | --- |
+| Alone, asking for row-level locking | `0x10000001`/255 granted and released; `0x10000100` and `0x10000001` taken; record 1 written |
+| User 1 present in row-level mode | refused `0x10000001`/255, `0x10000100`/255, `0x10000100`/1 and `0x10000001`/1; `0x10000101` and `0x10000002` taken; record 2. A read-only connection there: refused `0x10000100`/255, then the same |
+| A read-only connection alone | `0x10000100`/255 granted and released; `0x10000001` taken; record 1 — no group-1 byte |
+| A user present that holds no group-1 byte (read-only, DAO, page-mode) | refused `0x10000001`/255; granted and released `0x10000100`/255; refused `0x10000001`/1; `0x10000002` taken alone; record 2 — its close releases that one byte |
 
-A user `n` that bars new connections — `Jet OLEDB:Connection Control` set to 1 on its session ("passive shutdown") — locks and releases the whole of group 5, then locks byte `n` of it (`0x10000500 + n`; `0x10000501` for user 1) and holds it. Setting the property back to 2 releases the byte; closing the connection releases it, before the group-1 and group-0 bytes, so the bar never outlives the user that set it. A connected user's statements run as before while any user, itself included, holds a group-5 byte.
+**The byte of a number not taken.** A user that gets one of a number's two bytes and is refused the other does not
+let the one go: it holds it until it closes the lock file, and its close does not unlock it — closing the file
+frees it. With `0x10000100` alone held by another handle, a newcomer becomes user 2 and holds `0x10000001` as
+well; with `0x10000001`, `0x10000002` and `0x10000101` held, it becomes user 3 and holds `0x10000100` as well.
 
-**The check.** A newcomer refused the whole of group 5 looks for the user barring connections, in rounds. Each round:
+**Every number taken.** Numbers run from 1 to **255**: with 254 taken the newcomer is user 255 (`0x100001FE`,
+`0x100000FF`). With all 255 taken it walks the numbers again and again, with no pause between passes, for about
+**1.5 s**, and the open fails with **3239**, no record written.
+
+### 5.3 Each connection is a user
+
+Each OLE DB connection — in one process or several, read-only included — opens a handle of its own on the
+database and on the lock file, and takes a user number, a record and a commit slot of its own: three connections
+in one process hold the group-0 bytes of users 1, 2 and 3 on three lock-file handles, and each writes only its own
+slot. With OLE DB session pooling on (the default of `System.Data.OleDb`) a closed connection lets its handles and
+its number go the same. So two connections of one process meet each other's locks exactly as two processes do.
+Each has a page cache of its own too, and reads another connection's commit only at its poll (§9). DAO is the
+exception: every `Database` of one process is one user (§10.1).
+
+### 5.4 Connection control (groups 5 and 6)
+
+**The check.** Once it has its number and has written its record, every user — a read-only one too — tries the
+whole of group 5, `0x10000500`, length 256. Granted, it releases it and is connected. Refused, it looks for the
+user barring connections, in rounds. Each round:
 
 1. It tries the whole of group 5. Granted, it releases it and is connected.
-2. Refused, it takes the lock file's length: the file has a **record** for each 64 bytes, the newcomer's own, just written, among them.
+2. Refused, it takes the lock file's length: the file has a **record** for each 64 bytes, the newcomer's own, just
+   written, among them.
 3. It tries byte 0 of **group 6**, `0x10000600`.
-   - *Granted*: it releases it and tries the group-5 byte of every record's number **but its own**, from 1 up, whether or not a user is connected under that number, releasing each one granted at once. The first refused is the user barring connections. With five records in the file and the newcomer taking number 2, it tries `0x10000501`, `0x10000503`, `0x10000504`, `0x10000505`.
-   - *Refused*: it tries no group-5 byte. It tries the group-6 byte of every record's number from the highest down to 1, **its own included**, releasing each one granted at once. A refused byte of another number is the user barring connections; its own byte refused ends the round with no user found.
-4. *A user found*: the newcomer reads that number's record, releases its own group-1 byte and then its group-0 byte (its record is left as written), closes the lock file and deletes it as a closing user does (§3 Closing) — which the user barring connections, having the file open, refuses — and the open fails with **3734** naming the record's security and computer names (§7).
-5. *No user found*: the next round, from step 1. After **10 rounds** in all it releases its bytes, closes and deletes the lock file the same way, and the open fails with **3733**, an unknown user (§7). No round waits for the next: an open refused after ten rounds takes no longer than an ordinary open.
+   - *Granted*: it releases it and tries the group-5 byte of every record's number **but its own**, from 1 up,
+     whether or not a user is connected under that number, releasing each one granted at once. The first refused
+     is the user barring connections. With five records in the file and the newcomer taking number 2, it tries
+     `0x10000501`, `0x10000503`, `0x10000504`, `0x10000505`.
+   - *Refused*: it tries no group-5 byte. It tries the group-6 byte of every record's number from the highest down
+     to 1, **its own included**, releasing each one granted at once. A refused byte of another number is the user
+     barring connections; its own byte refused ends the round with no user found.
+4. *A user found*: the newcomer reads that number's record, releases its own group-1 byte and then its group-0
+   byte (its record is left as written), closes the lock file and deletes it as a closing user does (§2.4) — which
+   the user barring connections, having the file open, refuses — and the open fails with **3734** naming the
+   record's security and computer names.
+5. *No user found*: the next round, from step 1. After **10 rounds** it releases its bytes, closes and deletes the
+   lock file the same way, and the open fails with **3733**. No round waits for the next: an open refused after
+   ten rounds takes no longer than an ordinary open.
 
-So a bar is found whichever user holds it — one whose number is above the newcomer's as one below — and a held group-5 byte of a number that has a record names that record, though nobody is connected under it. A held byte of a number with no record (`0x10000507` with two records in the file), or of the newcomer's own number, is never tried: ten rounds, then 3733. With `0x10000600` held from outside, a user's group-5 byte is not found (3733 after ten rounds, though user 1 holds `0x10000501`) unless that user's group-6 byte is held too (3734 naming it); `0x10000600` and the newcomer's own group-6 byte held give ten rounds of three tries, then 3733. Group-6 bytes held with byte 0 free change nothing, and byte 0 of group 6 held alone bars nothing: group 5 is granted and group 6 never tried.
+So a bar is found whichever user holds it — one whose number is above the newcomer's as one below — and a held
+group-5 byte of a number that has a record names that record, though nobody is connected under it. Edge cases:
 
-A read-only newcomer makes the same check.
+- A held byte of a number with no record (`0x10000507` with two records in the file), or of the newcomer's own
+  number, is never tried: ten rounds, then 3733.
+- With `0x10000600` held from outside, a user's group-5 byte is not found (3733 after ten rounds, though user 1
+  holds `0x10000501`) unless that user's group-6 byte is held too (3734 naming it); `0x10000600` and the
+  newcomer's own group-6 byte held give ten rounds of three tries, then 3733.
+- Group-6 bytes held with byte 0 free change nothing, and byte 0 of group 6 held alone bars nothing: group 5 is
+  granted and group 6 never tried.
 
-**Setting connection control.** A user setting `Jet OLEDB:Connection Control` to 1 while it does not hold its byte runs **one round** of the same check:
+**Barring new connections.** A user `n` sets `Jet OLEDB:Connection Control` to 1 on its session ("passive
+shutdown"). While it does not hold its byte that runs **one round** of the check:
 
-- *Granted the whole of group 5*, it releases it and tries its own byte (`0x10000502` for user 2), which it then holds. That byte refused — another user's lock landing on it between the two calls — it stops, holding nothing.
-- *Refused the whole group*, it walks group 5 or group 6 as a newcomer does (steps 2 and 3: every record's number but its own in group 5, so the users above it and those connected since it connected too). A user found, it reads that record and stops. No user found — a group-5 byte held under a number with no record, or `0x10000600` held and no group-6 byte refused — it stops after that one round.
+- *Granted the whole of group 5*, it releases it and takes its own byte (`0x10000500 + n`; `0x10000501` for
+  user 1), which it then holds. That byte refused — another user's lock landing on it between the two calls — it
+  stops, holding nothing.
+- *Refused the whole group*, it walks group 5 or group 6 as a newcomer does (steps 2 and 3: every record's number
+  but its own in group 5, so the users above it and those connected since it connected too). A user found, it
+  reads that record and stops. No user found — a group-5 byte held under a number with no record, or
+  `0x10000600` held and no group-6 byte refused — it stops after that one round.
 
-In every case but the first it takes and holds nothing and raises no error, and the property reads back 1. A second user's setting therefore bars nothing — only the first setter bars connections, and the bar ends when that user sets its own back to 2 or closes, a newcomer then connecting.
+In every case but the first it takes and holds nothing and raises no error, and the property reads back 1. Only
+the first setter bars connections. The property:
 
-The property's value is the one last set, whatever is held: the second setter's reads 1 while it holds nothing, and setting it to 1 again once the first setter has let its bar go takes the setter's own byte. More of the property:
+- takes 1 and 2 only, and is 2 on a new connection; 0, 3 or −1 is refused with OLE DB's `DB_E_ERRORSOCCURRED`
+  (`0x80040E21`, "Property value is invalid"), and the value stays as it was;
+- reads as the value last set, whatever is held: the second setter's reads 1 while it holds nothing, and setting
+  it to 1 again once the first setter has let its bar go takes the setter's own byte;
+- set to 1 again while the user holds its byte, makes no lock-file call and counts: the byte is held until the
+  property has been set to 2 as many times, although it reads 2 after the first (set to 1 three times, it takes
+  three 2s, and a newcomer is refused 3734 until the third). A 1 that took nothing is not counted. Set to 2 while
+  the user holds nothing, it does nothing;
+- is untouched by the user's statements and transactions: the byte stays held across an `UPDATE`, a transaction
+  and its rollback; set inside a transaction it takes or lets go of the byte at once, and the transaction's
+  rollback or commit does not undo it;
+- works the same on a read-only connection;
+- on a connection that is no user — an exclusive one, or one made read-only by its lock file (§2.5) — takes 1
+  and 2 and reads them back, with no error and no lock-file call: it holds nothing.
 
-- It takes 1 and 2 only, and is 2 on a new connection; 0, 3 or −1 is refused with OLE DB's `DB_E_ERRORSOCCURRED` (`0x80040E21`, "Property value is invalid"), and the value stays as it was.
-- Set to 1 again while the user holds its byte, it makes no lock-file call and counts: the byte is held until the property has been set to 2 as many times, although it reads 2 after the first. Set to 1 three times, it takes three 2s, and a newcomer is refused 3734 until the third. A setter's 1 that took nothing is not counted. Set to 2 while the user holds nothing, it does nothing.
-- Closing lets the byte go however many times it was set.
-- The user's statements and transactions do not touch it: the byte stays held across an `UPDATE`, a transaction and its rollback; set inside a transaction it takes or lets go of the byte at once, and the transaction's rollback or commit does not undo it.
-- A read-only connection bars as a shared one does.
-- A connection that is no user — an exclusive one, or one to a database opened read-only because its lock file could not be opened (§1) — takes 1 and 2 and reads them back, with no error and no lock-file call: it holds nothing.
+Closing the connection lets the byte go however many times it was set, before the group-1 and group-0 bytes, so
+the bar never outlives the user that set it. A connected user's statements run as before while any user, itself
+included, holds a group-5 byte.
 
-**In one process the checks are made one at a time.** Connections of one process setting connection control at the same moment, or connecting at the same moment, never have a call of one's check fall inside another's: of those setting it, exactly one is granted the whole group and holds its byte, and every other finds that user. Between processes nothing keeps two checks apart: a user's momentary lock of the whole group refuses another's, which then finds no user — a newcomer's next round, a setter holding nothing.
+**In one process the checks are made one at a time.** Connections of one process setting connection control at
+the same moment, or connecting at the same moment, never have a call of one's check fall inside another's: of those
+setting it, exactly one is granted the whole group and holds its byte, and every other finds that user. Between
+processes nothing keeps two checks apart: a user's momentary lock of the whole group refuses another's, which then
+finds no user — a newcomer's next round, a setter holding nothing.
 
-**Who else holds groups 5 and 6.** `DBEngine.CompactDatabase` registers on the source as a user, makes the check and holds no byte of either group; an exclusive open refused takes no lock (§7). No ACE call measured holds a byte of group 6.
+**Who else holds groups 5 and 6.** `DBEngine.CompactDatabase` registers on the source as a user, makes the check
+and holds no byte of either group; an exclusive open refused takes no lock. No ACE call measured holds a byte of
+group 6.
 
-**What LibRed does with connection control.** The same, call for call (`JetUserRegistration.Connect`, `PassConnectionControl`): its connect makes the check above and refuses the open with an `IOException` carrying ACE's 3734 or 3733 text, its group-1 and group-0 bytes released first, the lock file closed and its delete tried. It sets connection control through `JetDatabase.BarsNewConnections` — true for ACE's 1, false for 2 — by the setter's one round (`JetUserRegistration.SetConnectionControl`): it holds its own byte or holds nothing and raises nothing, the property reading true all the same; it counts repeated bars with no lock call and lets the byte go before its group-1 and group-0 bytes at close. An open that is no Jet user — exclusive, made read-only or exclusive by its lock file (§1), or off Windows — takes the value and holds nothing. A process's connections make the check one at a time, connecting and setting alike.
+### 5.5 Is anyone else connected? — the probe
 
-**User numbers.** The next user to connect takes the lowest free number: a dead or closed user's number is reused and its record overwritten. The lock file grows by one record per number first used and is not shortened when a user closes.
+A user asks by trying to lock every *other* user's group-0 byte, fail-immediately: the bytes below its own as one
+range, then those above as another. User 1 tries `0x10000002`, length 254. User 2 tries `0x10000001`, length 1 —
+refused with user 1 connected, it tries nothing more; granted, it tries `0x10000003`, length 253, and refused there
+lets `0x10000001` go. User 3 tries `0x10000001`, length 2, and refused — by user 1 and 2, or by user 2 alone — tries
+nothing more; user 4 `0x10000001`, length 3 and `0x10000005`, length 251. Granted, the ranges are held until the
+probe is let go. The probe is made only to give pages back (§5.6, §5.7).
 
-**Each connection is a user.** Each OLE DB connection — in one process or several, read-only included — opens a handle of its own on the database and a handle of its own on the lock file, and takes a user number, a record and a commit slot of its own: three connections in one process hold the group-0 bytes of users 1, 2 and 3, on three lock-file handles, and each writes only its own slot. With OLE DB session pooling on (the default of `System.Data.OleDb`) a closed connection lets its handles and its number go the same. Each has a page cache of its own too: a connection does not read another connection's commit at once, in the same process either, but once its own poll has seen the other's slot move (§6) — 3.8 to 5 s later, an autocommit `INSERT`'s as an explicit `COMMIT`'s — and until then it reads, and writes, as §6 has it for another process's user: a table another connection creates is not found (3078), a column another connection adds is read on the next statement.
+### 5.6 The look at the global maps
 
-**DAO in one process is one user.** Every DAO `Database` a process opens on the file — a second in the same workspace, one in a second workspace, one through a second `DBEngine` object (which is the same engine object) — belongs to one Jet user: one record in the lock file, one registration at the first `OpenDatabase`, and no lock-file call for the later opens. It registers as a connection that does not ask for row-level locking (above). Alone on the file, it tries `0x10000100`, length 255 (the whole of group 1), lets it go, takes `0x10000001` (its group-0 byte) and writes record 1 — it holds **no group-1 byte**; the security name in its record is `admin`, in lower case. Its close lets go of the group-0 byte and nothing else: no page-1 lock, no probe of the other users' bytes. Beside an OLE DB user in row-level mode it is refused the whole of group 1 and takes both bytes of number 2; an OLE DB connection opened beside a DAO user alone is refused the whole of group 0, granted the whole of group 1, and takes `0x10000002` alone, as does a third. Either way it makes the connection-control check of group 5. A second database opened in the same workspace shares the first's transaction: its `UPDATE` of a row the open transaction changed goes ahead, taking no lock. Between workspaces ACE arbitrates in memory, with no lock-file call and no retry: an `UPDATE` of a row another workspace's transaction, or its pessimistic recordset edit, holds is refused at once with **3188** (§7). The workspaces being one user, they hold one byte of a table's region-4 and region-5 windows between them: a statement of the second workspace refused 3188 let go of the table bytes the first workspace's open transaction held on the table, and the next statement of that transaction's workspace took them again.
+A session keeps the pages it has given back and not yet put in a map, and *looks* for them: the probe; granted,
+page 1 locked exclusively and read under it, and the probe let go; the pages that are to go to the free map set in
+it; page 1 written with the batch the look belongs to and let go after it. A look with nothing to set locks and
+reads page 1 and writes nothing. With another user connected nothing a statement frees reaches the free map
+([page-05 §9.1](page-05-usage-maps.md)).
 
-**DAO recordsets.** A recordset opens its table **once**. A read-only table-type recordset, a snapshot and a forward-only recordset take the table's region-4 byte at `OpenRecordset` and hold it to `Close`. An updatable table-type recordset and a dynaset take the table's locks for writing at the open — the read byte, then the region-6 exclusive, the region-5 byte, the region-6 lock released — and hold the region-4 and region-5 bytes until they are closed; their `Close` locks the table's definition page for the counts of the rows they added or removed, lets the region-4 and region-5 bytes go, and writes and lets go of the definition page with the deferred write (§5). In page-level mode:
+**What waits for a look:**
 
-- A pessimistic `Edit` (`LockEdits` true, the default) takes the exclusive page write lock on the row's data page at the `Edit`, reading the page, and holds it until `Update` has written the page and the slot, letting it go with the deferred write. An optimistic `Edit` takes nothing; its `Update` takes the page's exclusive lock, reads the page, and — the page having changed since the `Edit` — fails with **3197** and lets the lock go (§7).
-- `AddNew` takes nothing; its `Update` locks the data page the row goes on and its index pages, and no definition page. `Delete` locks the row's data page and its index pages.
-- A Memo field's **assignment** inside an `Edit` — not the `Update` — takes the user's shared byte on the old chain's first page and then the upgrade (§2), and page 1 for the new chain's run; the `Update` locks the column's usage-map page. All go with the deferred write after the `Update`, and inside a workspace transaction the chain's lock still goes about 500 ms after the `Update`, not at `CommitTrans`.
-- Inside a workspace transaction (`BeginTrans`) the pages an `Update` or `Delete` locks are held to `CommitTrans`, which locks the definition page, writes, and lets go of the pages and then the table's region-4 and region-5 bytes — a recordset's `Close` inside the transaction, after it wrote, lets go of nothing.
-- **`Rollback` closes every recordset opened inside the transaction it rolls back**, read-only and updatable alike: their table bytes go at the rollback, and their next move fails with **3420**, *"Object invalid or no longer set."* A recordset opened before `BeginTrans` is left open, moves on and keeps its byte to its `Close`.
+- the pages the undone writes of a `ROLLBACK`, of a nested transaction's rollback or of a failed statement had taken
+  from the session's run; a chained long value's pages a `DELETE` or a replacing `UPDATE` gave back, with the page
+  such an `UPDATE` took unwritten; a rewritten definition's old continuation pages. The look sets these in the free
+  map;
+- the pages held to close — a dropped index's or table's, a data page a `DELETE` emptied. They stay held; freeing
+  them makes the next look due all the same.
 
-**A recordset's refusals** (each one round of 21 attempts, about 2.2 s): beside another user's design lock (the region-4 window) every `OpenRecordset` fails with **3008** naming the table — one round, where a SQL `SELECT`, which opens the table twice, makes two. Beside another user's region-6 window an updatable table-type recordset's open fails with **3009**, *"You tried to lock table '\<name\>' while opening it, but the table cannot be locked because it is currently in use. Wait a moment, and then try the operation again."*, and beside its region-5 window with **3008**; a dynaset refused either opens all the same after the round, read-only; a read-only recordset meets neither. Another user's region-5 byte refuses nothing. With the row's data page held by another user a pessimistic `Edit`, an optimistic `Update` and a `Delete` fail with **3218**; an `AddNew`'s `Update` tries the page once and puts the row on another page (§4). A Memo field's assignment fails with **3202** beside another user's shared byte on the chain's first page and with **3624** beside its exclusive lock there, and the `Edit` is over. In page-level mode a user refused a lock tries, after its 21 attempts, one byte at offset 256 of the window and one at 256 plus its own number — table and page locks alike; in row-level mode it tries neither.
+**When ACE looks:**
 
-**Recordset edits in row-level mode** (the database's first user asked for it, above: every user then holds its group-1 byte). An `Edit` or `Update` of a row locks **one byte** of the data page's region-2 window, **the row's index on its page plus one** — the row at index 1 of page 394 is `0x20031402`, at index 0 `0x20031401` — pessimistic at the `Edit` and held to the `Update`, optimistic at the `Update` and let go with the deferred write; the `Update` writes **the row's bytes alone**, not the page, then its slot once. `Delete` takes the row's byte and each index page exclusively, and writes the row's two-byte offset entry and the index pages. `AddNew`'s `Update` locks the data page and the index pages **exclusively**, whole, as in page-level mode, and lets them go at once. The table locks are those of page-level mode, and no group-1 call is made for an edit. A row's byte is refused by another user's exclusive lock on the page (3218 after one round), and refuses one: another connection's SQL `UPDATE` of a different row of the page, which locks the whole page (§4), fails with 3218 while a recordset's `Edit` holds a row of it. Measured for rows at indexes 0 to 5.
+- **as a statement on its own begins** — a `SELECT` included, and SQL's `BEGIN TRANSACTION`, which is such a
+  statement; not the OLE DB transaction API's begin — when pages have been given back since the last look: before
+  the statement's first table lock, page 1 and the slot in a batch of the look's own;
+- **as an `INSERT`, `UPDATE` or `DELETE` on its own that gave pages back ends**: after the table's definition page,
+  page 1 in the statement's batch (an `UPDATE` that reserved a run holds page 1 already, and only probes). A design
+  change does not look as it ends: its pages are looked for as the next statement begins;
+- **as a statement on its own fails**, for the pages its undone writes took: granted, page 1 is written with the
+  counts the failure keeps (§8.5). Refused, it asks once for each table the statement has open, the last after the
+  definition pages of those counts;
+- **at a `COMMIT`**, when a look is due from before the transaction's own statements — a rollback's pages, an
+  earlier statement's: after the definition pages, page 1 in the `COMMIT`'s batch. What the transaction's own
+  statements gave back is not looked for by its `COMMIT`, which locks and writes no page 1 for it, and waits for
+  the next look;
+- never as a statement inside a transaction begins or ends, and never at a `ROLLBACK`, which locks and writes
+  nothing;
+- at close (§5.7).
 
-**LibRed beside a row-level user.** LibRed has no row-level mode: it locks a page it writes exclusively, the range of §2, which covers the bytes of the rows at indexes 0 to 255 and more — so it is refused the page while a recordset holds a row of it, and refuses a recordset's row byte while it holds the page — and it reads the page again under its lock before it changes it (§4), so the row bytes another user wrote meanwhile are in what it writes back. It takes no byte of its own on a data page: its shared bytes are on a chain's first page and on index pages (§4).
+**A look refused** — the probe refused, another user being connected; or the probe granted and page 1 held by
+another lock holder for one round, the probe then let go — gives nothing back and raises nothing: the statement
+goes on and succeeds, its batch without page 1, and every page goes on waiting. The session asks again at each
+point it looks, and at more while a look stays refused: twice as a statement begins, again before each table it
+opened is closed, after it locks page 1 to reserve a run (twice), and before and after its definition page — so a
+`SELECT` of one table with page 1 held throughout makes four rounds, 8.7 s. Two users inserting at once therefore
+probe each other's byte at those points (§7.1). The first look granted sets the pages in the free map.
 
-**What LibRed does when it connects.** LibRed has no DAO surface and no locking-mode setting: a connection opened for writing registers as ACE's default OLE DB connection does, asking for row-level locking, and a read-only one as ACE's `Mode=Read` connection does, not asking (`JetUserRegistration.TakeUserNumber`). So a writable connection alone holds both bytes, a read-only one alone its group-0 byte only, and either joins the mode of the users it finds: beside a DAO user, or a read-only user, a writable connection holds its group-0 byte alone. It keeps the byte it got of a number it did not take until it closes the lock file, and with every number taken walks them for 1.5 s and refuses the open with an `IOException` carrying ACE's 3239 text. Its page and table lock shapes are §2's in either mode.
+### 5.7 Closing
 
-**Exclusive opens in one process.** With a shared connection open, an exclusive open in the same process is refused with 3704, as from another process (§7). With an exclusive connection open — one database handle, no lock file — every other open in the same process, shared, read-only or exclusive, is refused with 3045.
+A session with nothing to give back — no run of pages, no page freed, no pages in the released map that it knows
+of — closes the database file, releases its group-1 byte (when it holds one) and its group-0 byte, closes the lock
+file and deletes it (§2.4): no page lock, no probe. One with something to give back makes these calls, in order:
 
-**Closing.** A session with nothing to give back — no run of pages, no page freed, no pages in the released map that it knows of — closes the database file, releases its group-1 byte, when it holds one, and its group-0 byte, closes the lock file and deletes it (§1): no page lock, no probe. One with something to give back looks at the global maps and locks page 1 first (below); one that has written a system table's rows also locks MSysACEs' definition page before that and MSysObjects' after its first look, and writes them with page 1 in one batch (§4).
+1. A session whose look is due looks: granted, the waiting pages are set in the free map. Refused, it looks once
+   more — after MSysObjects' definition page, in a session that locks it (§7.5). An idle session that knows of pages
+   in the released map looks once: granted, it merges them; refused, it does nothing more.
+2. A session that has not been granted a look, and has a run of pages or held pages to give back, locks page 1 with
+   no probe, one round. Refused, it closes writing nothing of page 1: the pages it held, and what is left of its
+   run, are in neither map, unusable until a compact; the last user's close after it reads pages 1 and 0 and
+   writes nothing.
+3. Holding page 1, it probes once when it has a run to give back or its look was refused, and once more when it
+   holds pages for close or its look was refused. The run goes to the free map whoever is connected. The last
+   answer decides the rest: granted, every held and waiting page and every page of the released map goes to the
+   free map and the released map is cleared; refused, the held and waiting pages are set in the released map and
+   the pages already there stay.
 
-**Is anyone else connected?** ACE asks by trying to lock every *other* user's group-0 byte, fail-immediately: the bytes below its own as one range, then those above as another. User 1 tries `0x10000002`, length 254. User 2 tries `0x10000001`, length 1 — refused with user 1 connected, it tries nothing more; granted, it tries `0x10000003`, length 253, and refused there lets `0x10000001` go. User 3 tries `0x10000001`, length 2, and refused — by user 1 and 2, or by user 2 alone — tries nothing more; user 4 `0x10000001`, length 3 and `0x10000005`, length 251. Granted, the ranges are held until the probe is let go.
+So a close alone with only a run locks page 1 and probes once; one after a `ROLLBACK` probes around page 1's lock
+and once more; one after a `DROP TABLE` in a session that reserved a run looks and probes twice more; beside
+another user a close with pages waiting makes four refused probes, two before page 1's lock and two after, and with
+only a run one. With page 1 held throughout by another lock holder: a close alone with pages waiting makes three
+rounds — two looks and the lock, 63 attempts — and one with only a run one round; granted page 1 in the third
+round, it probes twice and writes page 1 with the pages in the free map. A session that has written a system
+table's rows also locks MSysACEs' definition page before all this and MSysObjects' after its first look, and writes
+them with page 1 in one batch (§7.5).
 
-**The look at the global maps.** A session keeps the pages it has given back and not yet put in a map, and *looks* for them: the probe; granted, page 1 locked exclusively and read under it, and the probe let go; the pages that are to go to the free map set in it; page 1 written with the batch the look belongs to and let go after it. A look with nothing to set locks and reads page 1 and writes nothing. What waits for a look ([page-05 §9.1](page-05-usage-maps.md)):
+**A close and the poll.** A session decides whether it has a released map to merge from page 1 as it has it — read
+again only once its poll (§9) has seen another user's slot move. An idle session that closes sooner than that after
+another user's close set pages in the released map does not look, and the pages stay in the released map for a
+later last user; one whose poll has seen the slot move looks, and merges them.
 
-- the pages the undone writes of a `ROLLBACK`, of a nested transaction's rollback or of a failed statement had taken from the session's run; a chained long value's pages a `DELETE` or a replacing `UPDATE` gave back, with the page such an `UPDATE` took unwritten; a rewritten definition's old continuation pages. The look sets these in the free map;
-- the pages held to close — a dropped index's or table's, a data page a `DELETE` emptied. They stay held; freeing them makes the next look due all the same.
+As it closes, a user also reads page 0 and tries the group-0 byte of each slot at `00 00` once (§8.7).
 
-When ACE looks:
-
-- **as a statement on its own begins** — a `SELECT` included, and SQL's `BEGIN TRANSACTION`, which is such a statement; not the OLE DB transaction API's begin — when pages have been given back since the last look: before the statement's first table lock, page 1 and the slot in a batch of the look's own;
-- **as an `INSERT`, `UPDATE` or `DELETE` on its own that gave pages back ends**: after the table's definition page, page 1 in the statement's batch (an `UPDATE` that reserved a run holds page 1 already, and only probes). A design change does not look as it ends: its pages are looked for as the next statement begins;
-- **as a statement on its own fails**, for the pages its undone writes took: granted, page 1 is written with the counts the failure keeps (§6). Refused, it asks once for each table the statement has open, the last after the definition pages of those counts;
-- **at a `COMMIT`**, when a look is due from before the transaction's own statements — a rollback's pages, an earlier statement's: after the definition pages, page 1 in the `COMMIT`'s batch. What the transaction's own statements gave back is not looked for by its `COMMIT`, which locks and writes no page 1 for it, and waits for the next look;
-- never as a statement inside a transaction begins or ends, and never at a `ROLLBACK`, which locks and writes nothing;
-- at close (below).
-
-**A look refused** — the probe refused, another user being connected; or the probe granted and page 1 held by another lock holder: 21 attempts, about 2.2 s (§7), and the probe let go — gives nothing back and raises nothing: the statement goes on and succeeds, its batch without page 1, and every page goes on waiting. The session asks again at each point it looks, and at more while a look stays refused: twice as a statement begins, again before each table it opened is closed, after it locks page 1 to reserve a run (twice), and before and after its definition page — so a `SELECT` of one table with page 1 held throughout makes four rounds of retries, 8.7 s. The first look granted sets the pages in the free map.
-
-**The close's calls**, in order:
-
-1. A session whose look is due looks: granted, the waiting pages are set in the free map. Refused, it looks once more — after MSysObjects' definition page, in a session that locks it. An idle session that knows of pages in the released map looks once: granted, it merges them; refused, it does nothing more.
-2. A session that has not been granted a look, and has a run of pages or held pages to give back, locks page 1 with no probe, one round of 21 attempts. Refused, it closes writing nothing of page 1: the pages it held, and what is left of its run, are in neither map, unusable until a compact; the last user's close after it reads pages 1 and 0 and writes nothing.
-3. Holding page 1, it probes once when it has a run to give back or its look was refused, and once more when it holds pages for close or its look was refused. The run goes to the free map whoever is connected. The last answer decides the rest: granted, every held and waiting page and every page of the released map goes to the free map and the released map is cleared; refused, the held and waiting pages are set in the released map and the pages already there stay.
-
-So a close alone with only a run locks page 1 and probes once; one after a `ROLLBACK` probes around page 1's lock and once more; one after a `DROP TABLE` in a session that reserved a run looks and probes twice more; beside another user a close with pages waiting makes four refused probes, two before page 1's lock and two after, and with only a run one. With page 1 held throughout by another lock holder: a close alone with pages waiting makes three rounds — two looks and the lock, 63 attempts — and one with only a run one round; granted page 1 in the third round, it probes twice and writes page 1 with the pages in the free map.
-
-**A close and the 5-second read.** A session decides whether it has a released map to merge from page 1 as it has it — read again only once its 5-second read (§5) has seen another user's slot move. An idle session that closes sooner than that after another user's close set pages in the released map does not look, and the pages stay in the released map for a later last user; one whose read has seen the slot move looks, and merges them.
-
-LibRed makes the probe the same way (`JetUserRegistration.TryLockOthers`, `PageChannel.WhileAlone`) and looks at the maps as ACE does (`PageAllocator.Look`): as a statement on its own begins (`PageChannel.LookBeforeStatement`, asked twice when refused), as one that gave pages back ends and at a `COMMIT` (`LookAtCommit`), as a statement on its own fails (`RollbackTransaction`), and at close, with the close's calls above (`PageAllocator.ReturnReleasedPages`, `CatalogRewrite.Close`); a `ROLLBACK` locks and writes nothing (`PageAllocator.RollBackTo`). A connection that is no Jet user takes no probe and counts as alone. Its deregistration makes no probe, and deletes the lock file as ACE does (§1). Where it differs: while a look stays refused it asks as a statement begins, as one that gave pages back ends and as one fails, and not at the further points ACE asks at inside the statement — so a `SELECT` with page 1 held makes two rounds of retries where ACE's makes four; its idle close decides from page 1 as it has it cached, which another user's close changes only through its 5-second read, as ACE's (§6); a write made through the Core API in a transaction with no savepoint is a statement on its own, whoever opened the transaction, and looks as that transaction commits.
-
-## 4. Page and table locks
+## 6. Lock kinds
 
 | Operation | Locks taken |
 | --- | --- |
 | Reading data or index pages | **none** — a `SELECT` reads a data page another user holds an exclusive lock on, and is not refused |
-| Reading a long value | for a **chained** value, the user's shared byte in region 2 on the chain's **first page** only; none on its other pages, on the page of a value stored on a single page, or for a value stored in its row |
-| `UPDATE` replacing a chained long value — any `UPDATE` whose `SET` names the column, `SET Notes = Notes` included | additionally: an exclusive region-2 lock on the old chain's first page; none on the new chain's first page when it is appended |
-| `DELETE` of a row with a chained long value | additionally: an exclusive region-2 lock on the chain's first page |
-| `INSERT` of a child row; `UPDATE` naming a child row's foreign-key column | additionally, for each relationship whose foreign key is not Null: the **parent** table's shared byte in region 4, then the user's **shared** byte in region 2 on **every page of the parent's index from the root down to the leaf** the seek of the referenced key reaches, then the region-4 byte released at once. The region-2 bytes are held to the end of the transaction (§5). A relationship declared `NO INDEX` takes the region-4 byte alone (below: *Foreign keys*) |
-| Opening a table for reading | shared byte in region 4 on the table's TDEF page (taken, released, taken again at statement start: a `SELECT`, `UPDATE` and `DELETE` open the table twice; an `INSERT` opens its table once, for writing) |
-| A query's open reader | that shared byte, from `ExecuteReader` until the reader is closed — whether no row, some or every row has been fetched, through the connection's later statements, and inside a transaction too, where it goes at the close, not at `COMMIT` (below: *A reader and a transaction*). For a query naming a long-value column, the shared byte on the first page of each chained value it names of the row the reader has fetched, while it stays on that row (below: *Long-value reads*); none for a query naming no long-value column. A reader that is never closed holds its locks until it is finalized. A query read to its end at once (`ExecuteScalar`) lets the table byte go at once |
-| Opening a table for writing | additionally: exclusive lock in region 6 on the TDEF page, shared byte in region 5, then the region-6 lock released at once |
-| Writing a page | exclusive lock in region 2 on that page — data, index, long-value, usage-map/global-map page 1 and TDEF pages alike |
-| Adding, removing or writing again an index entry (`INSERT`, `DELETE`, `UPDATE` naming a column of the index) | region 2 on every page of the index from the root down to the entry's leaf, each read under its lock: the root and the leaf exclusively, a node between them the user's shared byte; the pages above the leaf are not written unless the statement changes them |
-| `UPDATE` of a row | the row's data page and, for each index on a column the `SET` names, the entry's path — whether or not a value changes (below) |
-| `ALTER TABLE`, `CREATE INDEX` | first an **exclusive region-4** lock on the table's TDEF page |
-| `CREATE TABLE` | exclusive region-4 lock on the new table's TDEF page; `MSysComplexColumns` opened as a table for writing |
-| `DROP TABLE` | exclusive region-4 lock on the dropped table's TDEF page |
+| Opening a table for reading | the shared byte in region 4 on the table's TDEF page (§6.1) |
+| Opening a table for writing | additionally: the exclusive region-6 lock, the shared byte in region 5, then the region-6 lock released at once (§6.1) |
+| A design change | first the **exclusive region-4** window of the table (§6.1, §7.4) |
+| Writing a page | the exclusive region-2 lock on that page — data, index, long-value, usage-map, page 1, page 0 and TDEF pages alike (§6.2) |
+| Adding, removing or writing again an index entry | region 2 on every page of the index from the root down to the entry's leaf (§6.3) |
+| `INSERT` of a child row; `UPDATE` naming its foreign-key column | the parent's region-4 byte, and the shared byte on each page of the parent's index down to the leaf (§6.4) |
+| Reading a long value | for a **chained** value, the shared byte in region 2 on the chain's **first page** only (§6.5) |
+| `UPDATE` replacing, `DELETE` removing a chained long value | additionally the upgrade of that byte (§6.5) |
 
-`CREATE TABLE` and `DROP TABLE` also write-lock the catalog pages they change (the `MSysObjects` and `MSysACEs` TDEF pages, their index pages and data pages).
+### 6.1 Table locks (regions 4, 5 and 6)
 
-**A design change's locks.** Every design change of a table — `CREATE` and `DROP INDEX`, `ALTER TABLE` in each form, `CREATE` and `DROP TABLE` — takes the table's region-4 window exclusively in one call, the exclusive shape of §2 with no shared byte first, and no region-5 or region-6 lock of it; on its own the batch goes out inside the statement and every lock is let go before it returns, the region-4 window last. It locks the pages of the rows it writes first — the catalog row's, a table's data, index and usage-map pages — and the **definition pages last**: the table's, and those of the catalog tables it adds rows to or removes them from (MSysObjects', MSysACEs', MSysQueries', MSysRelationships'). In order, with `T` the table's definition page, `C` its catalog row's page, `M` the table's usage-map page, `O` MSysObjects' index pages, `A` MSysACEs' data and index pages, `R` MSysRelationships' data and index pages, `Q` MSysQueries', and 2, 3, 4, 5 the definition pages of MSysObjects, MSysACEs, MSysQueries and MSysRelationships (page 2 rewritten as below in a session that has written a system table):
+**Opening a table.** For reading: the shared byte in region 4 on the table's TDEF page — taken, released and taken
+again at statement start, so a `SELECT`, `UPDATE` and `DELETE` open the table **twice**. For writing: that, then
+the exclusive region-6 lock, the shared byte in region 5, and the region-6 lock released at once. An `INSERT` opens
+its table **once**, for writing. The table bytes of a statement on its own go as it returns (§8.2). ACE reads the
+table's TDEF page again under the read byte at every statement, whatever the commit slots say (§9.2).
+
+**A query's open reader** holds that shared byte from `ExecuteReader` until the reader is closed — whether no row,
+some or every row has been fetched, through the connection's later statements, and inside a transaction too, where
+it goes at the close, not at `COMMIT`. A reader that is never closed holds its locks until it is finalized. A query
+read to its end at once (`ExecuteScalar`) lets the table byte go at once.
+
+**One set of locks per table per connection.** A connection holds a table's locks while anything of it has the
+table open — a reader, or a transaction that wrote it — and lets them go, the region-4 byte and then the region-5
+byte, when the last of them goes. With a reader open on a table, an `UPDATE` of that table adds the table-write
+byte (under the momentary region-6 lock) and its page locks; a second `UPDATE`, or a second `SELECT`, of the table
+makes no table lock call. The `UPDATE`'s end — the statement's own, autocommit, or its transaction's `COMMIT` — lets
+go of the page locks only, and the reader's close then lets go of the region-4 byte and the region-5 byte. A
+`COMMIT` of a transaction that wrote nothing lets go of nothing, and one that wrote another table lets go of that
+table's locks.
+
+**A `ROLLBACK` closes every reader opened inside the transaction it rolls back**: their table bytes go at the
+rollback, with the transaction's own — the region-4 byte of a reader's table, and the region-5 byte when the
+transaction wrote it — the reader's next `Read` fails (over OLE DB with `E_UNEXPECTED`, *"Catastrophic failure"*),
+and its close lets go of nothing. A reader opened **before** the transaction began is left open by its rollback,
+reads on, and keeps the table's bytes — the region-5 byte of the rolled-back `UPDATE` included — to its close; so
+is a reader opened in an outer transaction by the rollback of a nested one.
+
+**Tables a transaction holds.** A table an explicit transaction has written — the target of its `UPDATE`, `INSERT`
+or `DELETE`, one that matched no row or changed nothing included — is held, its region-4 and region-5 bytes, until
+the outer transaction ends: after a statement on it that failed (a duplicate key, a null in a primary key), and
+after a nested transaction that wrote it was rolled back, another connection's `ALTER TABLE` is still refused with
+3211. A table a statement only read is not held past the statement: the source of an `INSERT … SELECT`, and a
+`SELECT`'s table once its reader is closed, are another connection's to alter at once.
+
+**A design change** takes the table's region-4 window exclusively in one call (§3) — its first lock of the table —
+and no region-5 or region-6 lock. On its own it lets everything go inside the statement, the region-4 window last;
+inside a transaction it holds the window until `COMMIT` or `ROLLBACK` — `ALTER TABLE … ADD COLUMN`, one that failed
+(3380) included, `CREATE INDEX`, one on a missing column (3409) included, `ADD CONSTRAINT … FOREIGN KEY` on both its
+tables, `CREATE TABLE … REFERENCES` on the referenced table, and every other design change of an existing table
+that fails (§7.4). Meanwhile another connection's `ALTER TABLE` is refused with 3211, and its `SELECT`, `UPDATE`,
+`DELETE` and `INSERT` of the table with **3008** after trying only their shared table-read byte — two rounds for
+the statements that open the table twice, one for the `INSERT`. A `DROP TABLE` of a table that does not exist
+(3376) holds nothing: another connection creates a table of that name meanwhile. A reader the connection opens on
+the table inside the transaction, after its design change, takes no lock: it joins the exclusive range the
+connection holds; at `COMMIT` with that reader still open the range is not released, and it is released, in one
+call, when the reader is closed, the connection never taking its shared byte.
+
+**A connection's own design change.** `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `DROP TABLE`, a DAO rename and
+a DAO `TableDef` change are refused **at once, with 3211 and no retries** — no lock call is made — when the
+connection itself has the table in use, on an exclusive open as on a shared one, so it is not a lock that refuses
+it:
+
+- a reader of its own is open on the table — nothing read yet, partly read, or read to its end — inside a
+  transaction or not, until the reader is closed; the connection's own `INSERT`, `UPDATE` and `SELECT` of the table
+  go ahead beside the reader, and so does a design change of another table. Through DAO: a recordset of the same
+  `Database` open on the table — read-only, snapshot or updatable — until it is closed;
+- its open transaction has written the table in an earlier statement: after an `UPDATE` (one matching no row
+  included), an `INSERT`, a `DELETE`, one that failed, and one made and rolled back in a nested transaction. A
+  foreign key's referenced table counts: after an `INSERT` into the parent, `CREATE TABLE … REFERENCES` it and
+  `ALTER TABLE … ADD CONSTRAINT … REFERENCES` it are refused, naming the parent. Through DAO: inside a workspace
+  transaction, after a recordset's `AddNew` and `Update` on the table, with the recordset still open or closed; it
+  goes ahead after `CommitTrans`, and inside a transaction in which the table was only read by a recordset since
+  closed.
+
+It is not refused after a `SELECT` whose reader is closed, when the table was only the source of an
+`INSERT … SELECT`, after an autocommit write, on a table the transaction created, or once the transaction has
+itself changed the table's design — it then writes the table and changes its design again freely.
+
+**A read-only user's** `SELECT`, open reader and long-value reads take exactly the locks a read-write user's take,
+with the same lifetimes. Its `UPDATE`, `DELETE` and `INSERT` open their target as a read-write user's do — the read
+byte (twice for an `UPDATE` and a `DELETE`), the region-6 lock and the region-5 byte — and then fail, with
+**3073**, **3086** and **3073**, letting the bytes go, inside a transaction at its end; beside another user's hold
+of the table's region-6 or region-5 window the `UPDATE` and the `DELETE` fail the same after one round, and beside
+its region-4 window with 3008 after two.
+
+### 6.2 Page write locks (region 2)
+
+A statement takes the exclusive region-2 lock on every existing page it writes — data, index, long-value,
+usage-map, page 1, page 0 and TDEF pages alike — and holds it until the batch that writes the page has ended with
+its slot write (§8): on its own, the waiting batch's write about 500 ms after it (§8.2); in an explicit transaction,
+`COMMIT` or `ROLLBACK`. A page the global map has just given the user — appended past the end of the file, or a
+free page inside it — is written with **no lock**, and another user's lock on it is not met.
+
+**Lock, read again, change.** After taking a page's exclusive write lock ACE reads that page from the file again
+before it changes it — page 1 (the global maps), a table's TDEF page, index pages and catalog data pages alike —
+and goes on from the page as read. Reads alone take no page lock.
+
+**A data page with room another user holds.** An `INSERT` does not wait for it: it puts the row on the next page of
+the table's free-space map that has room, in page order, and with every such page held on a page it appends,
+reserving a run of pages as an `INSERT` that fills the table's last page does. An `UPDATE` that grows a row out of
+its page moves the row the same way. Either goes ahead in the time it takes with nothing held (about 9 ms), with no
+error, its slot one higher, no AutoNumber lost; the held page's bit stays set in the free-space map
+([page-05](page-05-usage-maps.md)), and once the page is let go the next `INSERT` goes to it. A row's own page
+cannot be passed over: an `UPDATE` in place and a `DELETE` of a row whose data page another user holds are refused
+with 3218 after one round, writing nothing, the slot unchanged.
+
+**The TDEF page.** Every statement that changes a table's counts locks its definition page:
+
+- An `INSERT` into a table with an **AutoNumber** — the value drawn, or named explicitly above the counter or
+  below it — locks the TDEF page **first**, before any data, index or map page, and reads its counters under the
+  lock (§7.1). Held by another user, it is refused 21 times and fails with 3218, having written nothing. A
+  **random** AutoNumber (`DEFAULT GenUniqueID()`) is one such — its row takes a random value, and the counter at
+  `0x14` moves on by the increment for each id drawn all the same ([system-catalog](system-catalog.md)) — and so is
+  a table with a **complex column**, whose rows draw their complex id from the counter at `0x1C`. A table whose key
+  is a **replication id** — a `GUID` column filled by `GenGUID()`, as ADOX makes with `Jet OLEDB:AutoGenerate` —
+  draws from no counter: its `INSERT` locks the definition page last, tries it once and goes ahead, as a table with
+  no AutoNumber does.
+- Every other statement that changes the table's counts — a `DELETE` of a row, a `DELETE` with no `WHERE` that
+  empties the table at once, an `UPDATE` naming a column of an index whose total count is not 0 (the key changed or
+  set to the value it has), an `INSERT` into a table with no AutoNumber — locks it **once, last**, after its other
+  pages, and tries it **once**. Refused, it goes on and succeeds at once with its batch written without the TDEF
+  page (a `DELETE`'s row, index and long-value pages written and the chain given back; an emptying `DELETE`'s
+  usage-map page written, the row count left at the rows it had over none). The counts that statement changes are
+  then **never written**, and ACE keeps nothing of them for later: a `DELETE` leaves the row count one too high,
+  and each index's total with it; an `INSERT` one too low. Nothing puts it right — not the session's close, which
+  writes nothing, not a later statement, which counts on from the file's value, another user's included. The row
+  count is a hint: `SELECT COUNT(*)` counts the rows whatever the definition page says, and a compact
+  (`CompactDatabase`) writes the table's true count.
+- A statement with no count to change does not try the page: an `UPDATE` naming only columns with no index, or
+  only columns of indexes whose total reads 0, locks its data and index pages and not the TDEF page.
+- With the TDEF page free, a `DELETE` writes it with the statement's batch — or, when the statement spent its
+  retries on page 1 (§5.6), in a batch of its own about 500 ms after; an `UPDATE` that counts a key moved writes it
+  with the statement's waiting batch, between 0.3 and 1.8 s after it, with no later statement needed.
+- Inside an explicit transaction no statement locks a definition page for its counts: the `COMMIT` does (§8.4) —
+  but for an AutoNumber `INSERT`'s, which is written early (§8.3).
+
+**Page 1** (the global maps) is write-locked, and read under the lock, by every change to the global maps:
+reserving a run — an `INSERT`'s, an `INSERT … SELECT`'s part-way through its pages, an `UPDATE`'s replacing a chain,
+a `CREATE TABLE`'s first of all — and giving pages back at a look (§5.6) or at close. A page taken from the run the
+user already holds takes no lock, so page 1 is not locked on every `INSERT`, and is locked more often when two users
+insert at once than when one inserts alone. Each user appends into a run of its own: two users inserting at once
+append into separate runs, with unwritten pages between them. A run is reserved by a read-modify-write of page 1
+under its lock ([page-05 §9.1](page-05-usage-maps.md)).
+
+**Page 0** is locked by a statement that raises the format version (§7.4).
+
+### 6.3 Index paths
+
+A statement that adds, removes or writes again an index entry — an `INSERT`, a `DELETE`, an `UPDATE` naming one of
+the index's columns — locks **every page of that index from the root down to the leaf** the entry is on, each read
+under its lock, and holds them all as it holds the leaf: to the waiting batch's write, or to `COMMIT`.
+
+- The **root and the leaf are locked exclusively**; a **node between them takes the user's shared byte** — a
+  four-level index: the root exclusively, two nodes with the shared byte, the leaf exclusively, for an `INSERT`, a
+  `DELETE` and each end of an `UPDATE` moving the key. An index of one page — its root the leaf — has that page
+  alone.
+- The leaf is written; a page above it is written only when the statement changes it. A node it changes — a leaf
+  below it split, or the node itself — takes the exclusive lock on top of the shared byte (the upgrade of §3), the
+  new leaf or node locked before it.
+- The shared bytes are let go after the pages, as a foreign key's are (§6.4).
+- Another user's exclusive lock on a node refuses the `INSERT` and the `DELETE` after one round with **3624**
+  *"Could not read the record; currently locked by another user."*, the pages locked so far let go; beside another
+  user's shared byte on the node they go ahead. With another user holding the root of a two-level index, an
+  `UPDATE … SET A = A`, an `INSERT` and a `DELETE` of a row of the table are each refused with 3218 after one round,
+  and an `UPDATE` naming no column of that index goes ahead.
+
+### 6.4 Foreign keys
+
+**The child's check.** A child row's check of its parent is made at the relationship's index, as the row's key is
+about to go into it. For each relationship whose foreign key is not Null, the user takes the **parent's shared
+byte in region 4**, then its **shared byte in region 2 on every page of the parent's index from the root down to
+the leaf** the seek of the referenced key reaches, then lets the region-4 byte go at once.
+
+- **Where it comes.** An `INSERT` locks the row's data page and then takes its indexes in the table's index order;
+  at a relationship's index, before that index's own pages are locked, it makes the lookup; the table's definition
+  page comes last (a table with no AutoNumber). `INSERT INTO C (Id, Pid, Qid, …)`, `C`'s indexes its primary key, a
+  unique index and the two relationships': data page, primary key, unique index, [`P`'s table-read byte, the shared
+  bytes on the root and the leaf of `P`'s index, the table-read byte let go], the first relationship's index, [the
+  same for `Q`], the second relationship's index, the definition page. An `UPDATE` locks the row's data page and the
+  path of every index its `SET` names first, and then makes the lookups of the relationships it names, in index
+  order — only those: with two foreign keys, `SET Pid = 6` looks up `Pid`'s parent and takes nothing of the other's;
+  a `SET` naming no foreign-key column, and one setting the foreign key to Null, look up none; one setting it to the
+  value it has looks it up.
+- **Which pages.** The seek goes down as a seek of the key with the lowest row pointer does, and the bytes are on
+  the pages it goes down, not on the page the key is then found on: a parent key that is the first entry of the
+  leaf after the one the seek reaches is found, and that next leaf takes no byte; with the leaf the seek reaches
+  held exclusively by another user, the child's `INSERT` fails with 3624 though the key is on the next leaf. The
+  index's depth and kind change nothing: a four-level index has four pages locked, and a unique index that is not
+  the primary key is locked as a primary key is. A foreign key that is Null looks nothing up. A row whose **parent is
+  missing** has taken the bytes down to where the key would be before it is refused with **3201**, *"You cannot add
+  or change a record because a related record is required in table '…'."*.
+- **Repeats.** A statement checking several rows takes the parent's table-read byte, and lets it go, once for each
+  row, and the shared byte of a page once; a page's byte is taken once in a transaction. When the connection holds
+  the parent's table-read byte already — the statement reads the parent (`INSERT … SELECT … FROM P`), or the parent
+  is the table itself — no table-read call is made; and no call is made for a shared byte on a page the connection
+  holds exclusively: a self-referencing table's `INSERT` has put the row's own key into the primary key before the
+  relationship's turn, and takes nothing more.
+- **`FOREIGN KEY NO INDEX`** — which has an index on the child all the same — is checked under the parent's
+  table-read byte and **no page lock**: its `INSERT`, its `UPDATE` and a row it refuses (3201) take and let go of the
+  table-read byte, and with the root of the parent's index held exclusively by another user its `INSERT` goes ahead
+  at once.
+
+**Which rule refuses first.** A statement fails at the first index, in index order, that refuses its row: a
+duplicate primary key is refused (3022) before a missing parent is looked for, and a missing parent (3201) before a
+duplicate in a unique index that follows the relationship's; a `CHECK` (3316) and a value too long (3163) are
+refused before any index — an `INSERT`'s before its data page is locked, an `UPDATE`'s after it — and no parent is
+looked up.
+
+**How long the bytes are held.** To the end of the transaction, and through everything short of it:
+
+- On its own, a statement's go with its waiting batch (§8.2); an `INSERT` that fails — at the check, at a later
+  relationship, or after the check at a unique index that follows the relationship's — lets go of everything as it
+  fails, the bytes after the pages; an `UPDATE` that fails lets go of its pages as it fails and of the bytes about
+  500 ms after.
+- Inside an explicit transaction a statement that fails lets go of the pages it locked and **keeps the bytes**,
+  those of a lookup that found no parent included; the rollback of a nested transaction lets go of the pages that
+  transaction first locked and keeps the bytes its statements took, as it keeps their table locks; a nested
+  `COMMIT` lets go of nothing.
+- The outer `COMMIT` lets go of the pages written, then the bytes, newest first, then the table locks; the outer
+  `ROLLBACK` of the table locks, the pages, then the bytes.
+
+**Refused.** The parent's table-read byte, beside another user's design lock on the parent: one round, then
+**3008** with the table's name empty — *"The table '' is already opened exclusively by another user, or it is
+already open through the user interface and cannot be manipulated programmatically."* — an `INSERT`'s and an
+`UPDATE`'s alike. A shared byte, beside another user's exclusive lock on the page — the root or the leaf: one round,
+then **3624**.
+
+**What the bytes hold off.** Another user's `DELETE` or `INSERT` of a parent row locks every page of the parent's
+index from the root down exclusively (§6.3), so while a child's transaction holds the root's byte **every** such
+statement on the parent is refused, whichever leaf its key is on: the `DELETE` locks the parent's data page, is
+refused the root — one round — lets the data page go and fails with **3218**; an `INSERT` of a parent row the same;
+an `UPDATE` of the parent naming no column of that index, or only columns of another index, goes ahead. All go ahead
+once the child's transaction has ended. After the child's `COMMIT` the `DELETE` gets the index pages, opens the
+child table for writing, finds the related row and fails with **3200**. Beside an autocommit child `INSERT` the
+`DELETE` waits for the child's waiting batch (§8.2) and then fails the same. The other way round, a child `INSERT`
+beside another user's open transaction that has deleted a parent row is refused its shared byte on the root —
+whichever parent it references — and fails with **3624** after one round; once the `DELETE` has committed, a child
+of a parent left goes in.
+
+**The parent's side.** A statement that deletes a parent row, or names its referenced key in a `SET`, locks its own
+pages first — the row's data page and the paths of its index entries — and then opens **each child table for
+writing** (its region-4 byte, the momentary region-6 lock, the region-5 byte), in turn, one for each relationship
+whose key the statement removes or names, to look for the row's children; it takes no page lock there to look, and
+reads the child's index as cached (§9.3).
+
+- With no child found it goes on: a `DELETE` to its definition page, an `UPDATE` of the key to the new entry's
+  leaf. With a child found and no cascade it fails with **3200** *"The record cannot be deleted or changed because
+  table '…' includes related records."* at the first such table, the tables after it not opened — an `UPDATE` with
+  no cascade too, `SET Id = Id` of a row that has a child included (of a row with none it goes ahead).
+- The child tables' locks go with the statement on its own, and inside a transaction stay to its end, after a
+  statement that failed too.
+- A child table's lock refused ends the statement after one round, nothing written and the parent's pages let go —
+  a `DELETE` and an `UPDATE` of the key, with a cascade or none, a child there or not: beside another user's hold of
+  the child's region-4 or region-5 window with **3008**, and of its region-6 window with **3009**, the table's name
+  **empty** in both.
+- **A cascade** writes the children it finds, parent first and then down. A cascading `UPDATE` of a key
+  (`ON UPDATE CASCADE`, `SET Id = Id` and `SET Id = 100` alike) locks the parent's data page and index path, opens
+  the child for writing, and locks the child's data page and the path of the child's foreign-key index — no other
+  index of the child, no byte on the parent's index (the statement holds those pages exclusively) and no table-read
+  call for the parent; a child that is itself a parent has its own children's table opened and written the same. A
+  cascading `DELETE` locks the parent's data page and index paths, then the child's data page and every index of the
+  child, then the grandchild's, then the definition pages — the child's, the grandchild's, MSysObjects' in a session
+  that has written a system table, the table locks of both let go, and the parent's last. Several parent rows go
+  one after another, each followed by its own children before the next parent row's pages are locked.
+- An `UPDATE` of a parent naming no referenced key opens no child table.
+
+### 6.5 Long values
+
+**Reads.** A chained value is read under the user's shared byte on the chain's **first page**; none is taken on its
+other pages, on the page of a value stored on a single page, or for a value stored in its row. A read-only user
+takes the same byte, and another user's shared byte on the page stops no read. What takes it, and how long it is
+held:
+
+- A statement that reads the value itself — a predicate or an expression over the column (`WHERE Len(Notes) > 5`,
+  `WHERE Notes IS NOT NULL`), an `UPDATE` naming the column — for each row as it reads it; let go about 500 ms after
+  the statement, or at the connection's next statement — inside an explicit transaction too, not held to `COMMIT`
+  (§8.2).
+- **An OLE DB reader.** `ExecuteReader` fetches the first row: it takes the byte of each chained value of row 1
+  that the query names. `Read()` takes none and reads nothing of a long value. The first fetch of any column of a
+  row — a column that is not a long value too — takes the byte of every chained value of that row the query names,
+  each read under it. They are held while the reader stays on the row, through the connection's other statements,
+  and let go about 0.5 s after `Read()` moves to the next row, or after the reader is closed. A row no column of
+  which is fetched takes none. A query naming no long-value column takes none (`SELECT Id, V`), and one naming one
+  of two takes that one's.
+- **A DAO recordset**: §10.2.
+
+**A refused read** — another user holds the chain's first page exclusively — is one round, the lock taken within
+about 110 ms when it is let go meanwhile; then **3624** for **that value's read alone**, and no byte is left held. A
+statement that reads the value itself fails with 3624 after the one round. Over OLE DB the provider makes the read
+more than once: `Read()` returns at once; the first fetch of a column of the row makes it twice, about 4.4 s, and
+then returns the row's other columns — its other long value included — and leaves that column unavailable, each
+later fetch of it failing at once; `ExecuteReader`'s fetch of a first row whose value is held makes it once, about
+2.2 s, and succeeds. So `ExecuteScalar` of the value fails after three rounds back to back, 63 attempts, about
+6.5 s.
+
+**Writes.** An `UPDATE` naming a column that holds a chained value — set to text in the row, to another chain or to
+Null, `SET Notes = Notes` included — and a `DELETE` of a row holding one, lock the chain's first page exclusively as
+an **upgrade** (§3): the user's **shared byte first, then the bytes of the other users on top of it**, whether or
+not the statement read the value first.
+
+- **Order.** After the row's data page (and a `DELETE`'s index pages) and before the column's usage-map page, the
+  TDEF page and page 1.
+- **Release.** The upgrade and then the byte, about 500 ms after the statement: with the pages it wrote after a
+  statement on its own; inside an explicit transaction too, where the data and usage-map pages it wrote are held to
+  `COMMIT`.
+- The new chain's first page, appended, is not locked. An `UPDATE` naming no long-value column takes no lock on the
+  row's chains, reads none, and goes ahead beside either lock on a chain.
+- **Refused.** Against another user's **exclusive** lock on the first page the shared byte is refused, one round,
+  and no upgrade is tried: the `UPDATE` fails with **3624**; the `DELETE` waits the round, deletes the row and
+  leaves that chain, giving back the row's other chains as usual. Against another user's **shared byte** there the
+  user's own byte is granted and the upgrade refused, one round: the `UPDATE` replacing that chained value is
+  refused with **3202** *"Could not save; currently locked by another user."*; its `UPDATE` of a value on a single
+  page is refused with 3218, the page being one it writes; its `DELETE` of the row waits the round and then deletes
+  it, keeping its shared byte with the pages it wrote and leaving the chain where it is: its pages stay taken in the
+  global free map and owned in the column's long-value usage map, and their bytes are not touched — the file
+  differs from that of the same `DELETE` unrefused in those two maps' bits alone.
+- A `DELETE` with no `WHERE` takes no lock that another user's shared byte on a chain's first page refuses: it
+  succeeds at once beside one, and the chains' pages reach neither global map until the close, which sets them in
+  the free map.
+
+How an `UPDATE` writes a long value it names is in §7.2.
+
+## 7. Statements
+
+The order in which each statement takes the locks of §6.
+
+### 7.1 `INSERT`
+
+**Order.** After the table-open locks (regions 4, 6, 5), an `INSERT` into a table with an **AutoNumber** takes the
+table's **TDEF page write lock first**: it locks the TDEF page, reads it again, then locks the other pages it
+writes — the data page, then the indexes in index order (§6.4 for a relationship's). An `INSERT` into a table with
+**no AutoNumber** locks the TDEF page **last**, after the data and index pages and MSysObjects' definition page
+(§7.5). The TDEF page is written by every `INSERT` that gets it (its counters).
+
+**Several rows** (`INSERT … SELECT`) lock MSysObjects' definition page, and the definition page of a table with no
+AutoNumber, **once, after the last row's pages** — the table's usage-map page, its index pages, page 1 as a run is
+reserved part-way, then page 2, then the definition page; into a table with an AutoNumber the definition page first,
+and page 2 once, last. Inside an explicit transaction neither is locked by the statement: the `COMMIT` locks them
+(§8.4).
+
+**A table with a complex column** — the column not named — also has MSysComplexColumns opened for writing six
+times, let go each time, and the column's flat table once, held to the statement's end; no page of either is
+locked.
+
+**Two users inserting into one table at once.** Every `INSERT` succeeds, and the AutoNumber values are distinct and
+contiguous. The only lock ever refused is the table's TDEF page write lock — page 1, index pages and data pages are
+not — so the TDEF lock serialises inserts into a table. The holder lets the TDEF page go and takes it again within a
+millisecond for its next statement, so a waiting user can lose several rounds before it is granted. While both
+insert, a user whose `INSERT` has been refused once also tries the other user's group-0 byte — once after letting
+its page locks go and taking the TDEF lock, and then at the points of each later statement — and is refused each
+time: its look at the global maps for the pages the refused `INSERT`'s undone writes took (§5.6). A user with no
+pages given back makes none: an `UPDATE` refused a held data page makes its round on the page and tries no user
+byte.
+
+**A refused `INSERT`** — refused a page another user holds, once the retries are spent — still writes the table's
+TDEF page and its own commit slot before it fails, so the AutoNumber it drew is not issued again (§8.5).
+
+**A rolled-back `INSERT`.** Begin, one `INSERT` into an AutoNumber table, `ROLLBACK`: the file is left as it was but
+for the table's AutoNumber counter (`0x14` on the TDEF page, the id drawn) and the user's commit slot, one higher —
+the same whether the `ROLLBACK` follows at once or two seconds after the `INSERT`. The row count, page 1 and the
+table's other pages are as before.
+
+### 7.2 `UPDATE`
+
+**What it locks follows the columns its `SET` names, not the values that change.** For each row it matches, in the
+order it matches them:
+
+1. the row's data page;
+2. the long-value pages of a long-value column the `SET` names (below);
+3. for each index on a column the `SET` names — one column of a two-column index is enough — in the table's index
+   order, whatever order the `SET` has, the path to the row's entry (§6.3);
+4. where a key changes, the path to each entry's new place, after every old entry's path;
+5. the long-value column's usage-map page;
+6. the lookups of the relationships it names (§6.4).
+
+The TDEF page comes **once, last**, after every row's pages, when an index it names counts a key moved (below).
+It writes the data pages and those leaves with its batch, between two slot writes (one page: the page, then the
+slot), about 500 ms after a statement on its own and at `COMMIT` in a transaction — on an exclusive open too, with
+slot 0. An `UPDATE` that matches no row takes its table locks and nothing else, and writes nothing.
+
+So `UPDATE … SET V = V` of one row writes the row's data page and moves the slot by one though no byte of the page
+changes; `SET A = A` (an index on `A`) the data page and the leaf, as `SET A = 5` does; `SET Id = Id` the data page
+and the primary key's leaf; `SET V = 8, A = A` what `SET A = A` does. With another user holding the row's data page
+each is refused with 3218 after one round; holding the leaf of the index on `A` refuses those that name `A`,
+`A = A` included, and `SET V = V` goes ahead in about 2 ms; holding the primary key's leaf refuses `SET Id = Id`
+alone. A row absent from a `WITH IGNORE NULL` index — its key Null — has no page of that index locked when the
+`SET` names the column to its own value; set to a value, the leaf it goes on is locked and written. A calculated
+column that reads a column set changes none of this.
+
+**Counting.** An index on a column the `SET` names **counts a key moved** in the table's definition page, whether
+or not the key changed: its total one lower, its unique count held to no more than the total (`SET A = A` of one
+row takes an index on `A` at 1024 and 1024 to 1023 and 1023, of two rows to 1022). An index whose total reads 0 is
+left alone, and so is one the row was absent from. With every index named at total 0 the TDEF page is neither
+locked nor written. Which it is is read off the page as the file has it at the statement — ACE reads the TDEF page
+at every statement's table open — not kept from an earlier one.
+
+**A long-value column the `SET` names** is written again, `SET Notes = Notes` as `SET Notes = 'x'`: a chained
+value's first page takes the shared byte (the `SET`'s read of it) and then the upgrade (§6.5), a new chain is
+written and the old one given back, with page 1 and the column's usage-map page locked and written; a value on one
+page has that page locked exclusively and is written again as a new row of it, the map page locked and written with
+it; a value in its row, and a Null, write the data page alone. Beside another user's shared byte on a chain's first
+page `SET Notes = Notes` is refused with 3202 after one round, beside its exclusive lock there with 3624, and beside
+one holding the single page with 3218.
+
+**A relationship.** A child's foreign-key column the `SET` names is checked against its parent though it is set to
+the value it has (§6.4). A parent's referenced key the `SET` names is held to the relationship's rule the same
+(§6.4, *The parent's side*). A `SET` naming another column of the parent does none of this.
+
+**Through a join.** An `UPDATE` through a join locks and writes the rows of the table it sets as an `UPDATE` of that
+table alone does, and takes the other table's read byte only — when its `SET` reads no column of the other table.
+When it does (`UPDATE G INNER JOIN H … SET G.V = H.X`), the other table is opened for writing too (regions 6 and 5),
+and for each joined row its data page there is locked exclusively and read, the set table's row page locked, and
+the other table's page let go again inside the statement — in a transaction too, where the set table's page and both
+tables' region-4 and region-5 bytes stay to `COMMIT`; it is not written. Beside another user's hold of the other
+table's region-5 or region-6 window the statement waits one round and then **goes on and succeeds**, the other
+table open for reading and no page of it locked; beside its region-4 window it fails with 3008 naming that table
+after two rounds; beside another user's lock on the joined row's page there — exclusive, or one byte — with 3218
+after one round. Setting columns of both tables locks and writes both rows' pages.
+
+**A row moved out of its page.** An `UPDATE` that grows a row out of its page moves it as an `INSERT` places a row
+(§6.2), and writes the page holding the row's pointer with the page the row is on. An `UPDATE` of a relocated row
+also locks a second data page with room that it does not use, and the table's usage-map page, which it does not
+write.
+
+### 7.3 `DELETE`
+
+**Row by row**, one after another: the row's data page — a relocated row's pointer page, then the page it was moved
+to — and the table's usage-map page when the page's free-space bit changes; then the path of each index, in the
+table's index order; then the first page of each chained long value (the shared byte, then the upgrade, §6.5), the
+column's usage-map page, and the page of a long value stored on one page. A parent row's children are looked for
+and a cascade written as §6.4 says. Then, once, after the last row: MSysObjects' definition page (a session that has
+written a system table, §7.5) and the table's definition page — one row or many; and last, when the statement gives
+pages back — a chain's, or a data page it emptied — the look (§5.6). Emptied data pages are not given back by that
+statement's batch, which leaves page 1 unwritten; they go at close ([page-05 §9.1](page-05-usage-maps.md)).
+
+**With no `WHERE`**, a `DELETE` that empties the table at once writes the table's usage-map page and its definition
+page; it takes no lock another user's shared byte on a chain refuses (§6.5).
+
+### 7.4 Design changes
+
+**Every design change** of a table — `CREATE` and `DROP INDEX`, `ALTER TABLE` in each form, `CREATE` and `DROP
+TABLE`, DAO adding a calculated column to a table with rows — takes the table's region-4 window exclusively in one
+call (§3) with no shared byte first, and no region-5 or region-6 lock of it. `CREATE TABLE` takes it on the new
+table's TDEF page and opens `MSysComplexColumns` for writing; `ALTER TABLE … ADD CONSTRAINT` and `CREATE TABLE …
+REFERENCES` take it on the referenced table too. On its own the batch goes out inside the statement and every lock
+is let go before it returns, the region-4 window last.
+
+**Region-2 order.** It locks the pages of the rows it writes first — the catalog row's, a table's data, index and
+usage-map pages — and the **definition pages last**: the table's, and those of the catalog tables it adds rows to
+or removes them from (MSysObjects', MSysACEs', MSysQueries', MSysRelationships'). With `T` the table's definition
+page, `C` its catalog row's page, `M` the table's usage-map page, `O` MSysObjects' index pages, `A` MSysACEs' data
+and index pages, `R` MSysRelationships' data and index pages, `Q` MSysQueries', and 2, 3, 4, 5 the definition pages
+of MSysObjects, MSysACEs, MSysQueries and MSysRelationships (page 2 as §7.5 has it):
 
 | Statement | Region-2 locks, in order |
 | --- | --- |
@@ -259,375 +978,1021 @@ LibRed makes the probe the same way (`JetUserRegistration.TryLockOthers`, `PageC
 | `DROP VIEW`, `DROP PROCEDURE` | C, O, A, Q, 4, 2, 3 |
 | A rename (DAO's `TableDef.Name`) | C, O, T — T written with them, byte for byte as it was |
 
-The pages are let go in the reverse of the order they were locked — a catalog table's data page before its index pages, page 1 and page 0 first — then MSysComplexColumns' table locks, the region-4 windows last. The appended pages are written before the first slot write; what orders the existing pages between the two slot writes is not known (the same set goes out in a different order for `ADD` and for `DROP CONSTRAINT` of one relationship).
+The pages are let go in the reverse of the order they were locked — a catalog table's data page before its index
+pages, page 1 and page 0 first — then MSysComplexColumns' table locks, the region-4 windows last. The appended
+pages are written before the first slot write; what orders the existing pages between the two slot writes is not
+known (the same set goes out in a different order for `ADD` and for `DROP CONSTRAINT` of one relationship).
 
-**Inside a transaction** the statement takes the region-4 window and the row, index and usage-map pages above, and **no definition page** — not the table's, not a catalog table's; the `COMMIT` locks them, in an order that follows no rule found (`CREATE INDEX` 2, T; `ADD COLUMN` T; `DROP COLUMN` T, 2; `ALTER COLUMN` 2, T; `CREATE TABLE` 2, 3; `DROP TABLE` 3, 2; `ADD CONSTRAINT … FOREIGN KEY` 3, 2, T, the parent's, 5; `CREATE VIEW` 3, 2, 4; `DROP VIEW` 4, 2, 3). A `DROP INDEX`'s usage-map page is the `COMMIT`'s too; a `DROP TABLE`'s M and T are the statement's. A `ROLLBACK` lets the region-4 window go first, then the pages, and writes nothing. A later statement of the transaction on a table whose design it has changed takes no table lock of it: an `INSERT` after a `CREATE INDEX` on its table locks its data and index pages alone.
+**The table's first row.** Right after the region-4 window, `ALTER TABLE` in every form, `CREATE INDEX` and `DROP
+INDEX` — one that then fails too — take the user's shared region-2 byte on the first page of each chained long value
+of the table's **first row**: none for a table with no row, or whose first row's long values are in the row or on a
+single page, though a later row's is chained. Not `DROP TABLE`, and not for a relationship's parent. The byte is let
+go first, before the statement's pages (after the region-4 window when the statement fails; inside a transaction
+about 500 ms after the statement). An `ALTER COLUMN` that lays every row again takes no byte for the other rows'
+values.
 
-**The table's first row.** Right after the region-4 window, `ALTER TABLE` in every form, `CREATE INDEX` and `DROP INDEX` — one that then fails too — take the user's shared region-2 byte on the first page of each chained long value of the table's **first row**: none for a table with no row, or whose first row's long values are in the row or on a single page, though a later row's is chained. Not `DROP TABLE`, and not for a relationship's parent. The byte is let go first, before the statement's pages (after the region-4 window when the statement fails; inside a transaction about 500 ms after the statement). An `ALTER COLUMN` that lays every row again takes no byte for the other rows' values.
+**Inside a transaction** the statement takes the region-4 window and the row, index and usage-map pages above, and
+**no definition page** — not the table's, not a catalog table's; the `COMMIT` locks them, in an order that follows
+no rule found (`CREATE INDEX` 2, T; `ADD COLUMN` T; `DROP COLUMN` T, 2; `ALTER COLUMN` 2, T; `CREATE TABLE` 2, 3;
+`DROP TABLE` 3, 2; `ADD CONSTRAINT … FOREIGN KEY` 3, 2, T, the parent's, 5; `CREATE VIEW` 3, 2, 4; `DROP VIEW`
+4, 2, 3). A `DROP INDEX`'s usage-map page is the `COMMIT`'s too; a `DROP TABLE`'s M and T are the statement's. Every
+design change in a transaction writes nothing before `COMMIT`. A `ROLLBACK` lets the region-4 window go first, then
+the pages, and writes nothing; the counts of MSysObjects and MSysACEs the rolled-back statement keeps (a `CREATE
+TABLE`: MSysObjects' row count and index counts one higher, MSysACEs' two) are written with a later batch of pages 2
+and 3 — the next statement that rewrites page 2, or the close. A later statement of the transaction on a table whose
+design it has changed takes no table lock of it: an `INSERT` after a `CREATE INDEX` on its table locks its data and
+index pages alone.
 
-**A design change that fails**, inside a transaction, keeps the region-4 window of every existing table it named to the `COMMIT`: `ALTER COLUMN` (no such column, a relationship's column, a value that does not convert), `DROP COLUMN` (no such column, a column of an index), `DROP INDEX` and `DROP CONSTRAINT` (no such, a relationship's key), `ADD CONSTRAINT` (a primary key where one exists, a unique constraint over duplicates, a foreign key over rows with no parent — both tables' windows and MSysComplexColumns' table locks — or to a missing table), `DROP TABLE` of a referenced table, `ADD COLUMN` of an existing name, `CREATE INDEX` (a name taken, no such column, duplicates). A statement naming a missing table holds nothing; a `CREATE TABLE` or `CREATE VIEW` of a name in use lets go at the failure of what it took. The `COMMIT` then rewrites MSysObjects' definition page after a failed `ALTER COLUMN`, `DROP INDEX`, `ADD CONSTRAINT … PRIMARY KEY`, `CREATE INDEX` and `CREATE VIEW`, and writes nothing after a failed `DROP COLUMN`, `DROP CONSTRAINT`, `DROP TABLE` and `ADD COLUMN`. A failed `ADD CONSTRAINT … FOREIGN KEY` has written its catalog rows by then and leaves their counts on pages 2, 3 and 5, with both tables' definition pages written at the `COMMIT`; a unique index refused over duplicates and an `ALTER COLUMN` refused at a value have the table's definition page written at the `COMMIT` too.
+**A design change that fails**, inside a transaction, keeps the region-4 window of every existing table it named to
+the `COMMIT`: `ALTER COLUMN` (no such column, a relationship's column, a value that does not convert), `DROP COLUMN`
+(no such column, a column of an index), `DROP INDEX` and `DROP CONSTRAINT` (no such, a relationship's key), `ADD
+CONSTRAINT` (a primary key where one exists, a unique constraint over duplicates, a foreign key over rows with no
+parent — both tables' windows and MSysComplexColumns' table locks — or to a missing table), `DROP TABLE` of a
+referenced table, `ADD COLUMN` of an existing name, `CREATE INDEX` (a name taken, no such column, duplicates). A
+statement naming a missing table holds nothing; a `CREATE TABLE` or `CREATE VIEW` of a name in use lets go at the
+failure of what it took. The `COMMIT` then rewrites MSysObjects' definition page after a failed `ALTER COLUMN`,
+`DROP INDEX`, `ADD CONSTRAINT … PRIMARY KEY`, `CREATE INDEX` and `CREATE VIEW`, and writes nothing after a failed
+`DROP COLUMN`, `DROP CONSTRAINT`, `DROP TABLE` and `ADD COLUMN`. A failed `ADD CONSTRAINT … FOREIGN KEY` has written
+its catalog rows by then and leaves their counts on pages 2, 3 and 5, with both tables' definition pages written at
+the `COMMIT`; a unique index refused over duplicates and an `ALTER COLUMN` refused at a value have the table's
+definition page written at the `COMMIT` too.
 
-**A design change beside another user holding one of its pages** (the other user's byte in the page's region-2 window):
+**Beside another user holding one of its pages** (the other user's byte in the page's region-2 window):
 
-- *The table's definition page*, a statement on its own — `CREATE INDEX`, `ADD COLUMN`, `DROP COLUMN`, through OLE DB and through DAO's `Execute`: the page is tried 21 times, one round, about 2.2 s; then the statement lets go of everything it took, writes nothing, and **returns with no error**: the change is not made (the column is not there, the index can be created afterwards). DAO's `TableDef.Fields.Append` there fails with **3218** after about 10.9 s.
-- *The table's definition page at a `COMMIT`* (a `CREATE INDEX` in the transaction): 21 attempts, then the `COMMIT` fails with **3218** and the transaction stays open; once the page is let go a second `COMMIT` goes through.
-- *The catalog row's page*: a change that stores nothing in the row but its date (`CREATE INDEX`, an `ADD COLUMN` with no property) tries it 21 times, one round, and then **goes on without it** — the definition page, MSysObjects' definition page and the new pages are written, the catalog row's page is not — and succeeds. A change that stores a property in the row (`ADD COLUMN … DEFAULT`, `ADD COLUMN … NOT NULL`) fails with **3218** after two rounds, about 4.4 s, nothing changed.
-- *A catalog table's definition page* — MSysObjects' at a statement, MSysACEs' at the `COMMIT` of a `CREATE TABLE`: tried once; the statement or the `COMMIT` goes on at once, its batch without the page.
+- *The table's definition page*, a statement on its own — `CREATE INDEX`, `ADD COLUMN`, `DROP COLUMN`, through OLE
+  DB and through DAO's `Execute`: the page is tried for one round; then the statement lets go of everything it took,
+  writes nothing, and **returns with no error**: the change is not made (the column is not there, the index can be
+  created afterwards). DAO's `TableDef.Fields.Append` there fails with **3218** after about 10.9 s.
+- *The table's definition page at a `COMMIT`* (a `CREATE INDEX` in the transaction): one round, then the `COMMIT`
+  fails with **3218** and the transaction stays open; once the page is let go a second `COMMIT` goes through.
+- *The catalog row's page*: a change that stores nothing in the row but its date (`CREATE INDEX`, an `ADD COLUMN`
+  with no property) tries it for one round and then **goes on without it** — the definition page, MSysObjects'
+  definition page and the new pages are written, the catalog row's page is not — and succeeds. A change that stores
+  a property in the row (`ADD COLUMN … DEFAULT`, `ADD COLUMN … NOT NULL`) fails with **3218** after two rounds,
+  nothing changed.
+- *A catalog table's definition page* — MSysObjects' at a statement, MSysACEs' at the `COMMIT` of a `CREATE TABLE`:
+  tried once; the statement or the `COMMIT` goes on at once, its batch without the page.
 
-**Lock, read again, change.** After taking a page's exclusive write lock ACE reads that page from the file again before it changes it — page 1 (the global maps), a table's TDEF page, index pages and catalog data pages alike.
+**Raising the format version.** `CREATE TABLE` with a `BIGINT` column, `ALTER COLUMN` to `BIGINT` and `ADD COLUMN …
+BIGINT` — of a plain table and of a table with a `MEMO` column — each raise an ACE 12 file's version byte
+([page-00](page-00-database.md)) and lock **page 0** exclusively in region 2, reading it before and after taking the
+lock; page 0 is written in the statement's batch and let go inside the statement.
 
-**A statement that raises the format version.** `CREATE TABLE` with a `BIGINT` column, `ALTER COLUMN` to `BIGINT` and `ADD COLUMN … BIGINT` — of a plain table and of a table with a `MEMO` column — each raise an ACE 12 file's version byte ([page-00](page-00-database.md)) and lock page 0 exclusively in region 2, reading it before and after taking the lock; page 0 is written in the statement's batch and let go inside the statement. Right before page 0 each locks, in this order, a long-value page of MSysObjects' `LvProp` column and the page holding that column's usage-map records (and MSysObjects' own maps); page 0 comes before MSysObjects' definition page and before the table's own definition and data pages. Those two pages are the table's **version properties** being written ([system-catalog §11](system-catalog.md)): a table that gains a `BIGINT` or `DATETIME2` column declares the build it needs in three properties, each written on its own, the blob stored again and the one before freed — so they are locked by every such statement, one that raises nothing in a file already at the version included (then without page 0), and by none whose table already declares a build as high. The long-value page is written with the batch; the map page is locked, and written only when a bit of it changes. Inside a transaction the statement locks page 0 where it does on its own, writes it alone about 500 ms after, and lets it go. Before the three, `ALTER COLUMN` and `ADD COLUMN` lock the table's region-4 window exclusively and then the catalog row's page; `CREATE TABLE` locks page 1, the new table's region-4 window, the catalog pages it writes and `MSysComplexColumns`' table locks first. `ALTER COLUMN` and `ADD COLUMN` write page 0 first after the leading slot write, and let it go first, then the other pages in the reverse of the order they were locked, the region-4 window last; `CREATE TABLE` writes it after two of the pages it locked before it, and lets go of page 1 and then page 0 first. An `ADD COLUMN … BIGINT` of a table with a `MEMO` column in an ACE 12 file locks MSysObjects' definition page by the rule of the file as the statement found it: after page 0 and before the table's definition page (below).
+- Right before page 0 each locks, in this order, a long-value page of MSysObjects' `LvProp` column and the page
+  holding that column's usage-map records (and MSysObjects' own maps). Those two pages are the table's **version
+  properties** being written ([system-catalog §11](system-catalog.md)): a table that gains a `BIGINT` or `DATETIME2`
+  column declares the build it needs in three properties, each written on its own, the blob stored again and the
+  one before freed — so they are locked by every such statement, one that raises nothing in a file already at the
+  version included (then without page 0), and by none whose table already declares a build as high. The long-value
+  page is written with the batch; the map page is locked, and written only when a bit of it changes.
+- Page 0 comes before MSysObjects' definition page and before the table's own definition and data pages. Before the
+  three, `ALTER COLUMN` and `ADD COLUMN` lock the table's region-4 window and then the catalog row's page; `CREATE
+  TABLE` locks page 1, the new table's region-4 window, the catalog pages it writes and `MSysComplexColumns`' table
+  locks first.
+- `ALTER COLUMN` and `ADD COLUMN` write page 0 first after the leading slot write, and let it go first, then the
+  other pages in the reverse of the order they were locked, the region-4 window last; `CREATE TABLE` writes it after
+  two of the pages it locked before it, and lets go of page 1 and then page 0 first.
+- Inside a transaction the statement locks page 0 where it does on its own, writes it alone about 500 ms after, and
+  lets it go.
+- An `ADD COLUMN … BIGINT` of a table with a `MEMO` column in an ACE 12 file locks MSysObjects' definition page by
+  the rule of the file as the statement found it: after page 0 and before the table's definition page (§7.5).
 
-**An `INSERT`'s order.** After the table-open locks (regions 4, 6, 5 above), an `INSERT` into a table with an AutoNumber takes the table's **TDEF page write lock first**, before any data, index or map page: it locks the TDEF page, reads it again, then locks the other pages it writes. An `INSERT` into a table with no AutoNumber locks it **last**, after the data and index pages and MSysObjects' definition page. The TDEF page is written on every `INSERT` (its counters) that gets it. An `INSERT` of several rows (`INSERT … SELECT`) locks MSysObjects' definition page, and the definition page of a table with no AutoNumber, **once, after the last row's pages** — forty rows over five new data pages: the table's usage-map page, its index pages, page 1 as a run is reserved part-way, then page 2, then the definition page; into a table with an AutoNumber the definition page first, and page 2 once, last. Inside an explicit transaction neither is locked by the statement: the `COMMIT` locks them (below, and §5). An `INSERT` into a table with a complex column — the column not named — also opens MSysComplexColumns for writing six times, letting it go each time, and the column's flat table once, held to the statement's end, and locks no page of either; what LibRed takes there is not compared.
+**Another user's `CREATE INDEX`.** A user reading a table after another user's `CREATE INDEX` on it is refused with
+**3159** until its poll (§9.2).
 
-**A row-by-row `DELETE`'s order.** For each row, one after another: the row's data page — a relocated row's pointer page, then the page it was moved to — and the table's usage-map page when the page's free-space bit changes; then the path of each index, in the table's index order; then the first page of each chained long value (the shared byte, then the upgrade), the column's usage-map page, and the page of a long value stored on one page. Then, once, after the last row: MSysObjects' definition page (a session that has written a system table) and the table's definition page; and last, when the statement gives pages back — a chain's, or a data page it emptied — the probe of the other users' group-0 bytes, page 1 locked and read, and the probe let go. Emptied data pages are not given back by that statement's batch, which leaves page 1 unwritten; they go at close.
+### 7.5 MSysObjects' definition page once a session has written a system table
 
-**The TDEF page held by another user.** An `INSERT` into a table with an AutoNumber — the value drawn, or named explicitly above the counter or below it — is refused it 21 times (about 2.2 s) and fails with 3218, having written nothing. A **random** AutoNumber (`DEFAULT GenUniqueID()`) is one such — its row takes a random value, and the counter at `0x14` moves on by the increment for each id drawn all the same ([system-catalog](system-catalog.md)) — and so is a table with a **complex column**, whose rows draw their complex id from the counter at `0x1C`: each locks the definition page first and is refused the same. A table whose key is a **replication id** — a `GUID` column filled by `GenGUID()`, as ADOX makes with `Jet OLEDB:AutoGenerate` — draws from no counter: its `INSERT` locks the definition page last, tries it once and goes ahead, as a table with no AutoNumber does. Every other statement that changes the table's counts tries it **once**, as its last page lock, and refused goes on and succeeds at once with its batch written without the TDEF page: a `DELETE` of a row (its row, index and long-value pages written, the chain given back), a `DELETE` with no `WHERE` that empties the table at once (its usage-map page written, the row count left at the rows it had over none), an `UPDATE` naming a column of an index whose total count is not 0 — the key changed or set to the value it has — and an `INSERT` into a table with no AutoNumber (the row written). A statement with no count to change does not try the page: an `UPDATE` naming only columns with no index, or only columns of indexes whose total reads 0, locks its data and index pages and not the TDEF page. The counts that statement changes are then never written, and ACE keeps nothing of them for later: a `DELETE` leaves the row count one too high, and each index's total with it; an `INSERT` one too low. After a refused `DELETE` and the hold let go, the same session's next statements counted from the file's values — an `UPDATE` moving a `TEXT` key took that index's total 196 to 195, a `DELETE` the row count 205 to 204 and the total to 194, an `INSERT` the row count back to 205 — over 203, then 202, then 203 rows: one row, and one index entry, too many throughout. With the TDEF page free, an `UPDATE` that counts a key moved writes the page with the statement's deferred batch, between 0.3 and 1.8 s after it, with no later statement needed. The row count is a hint: `SELECT COUNT(*)` counts the rows and returns their number whatever the definition page says, and a compact (`CompactDatabase`) writes the table's true count. Nothing puts it right — not the session's close (it writes nothing), not a later statement, which counts on from the file's value (a later `DELETE` of another user took 207 to 206 with 205 rows left). With the TDEF page free, a `DELETE` locks it last too and writes it with the statement's batch — or, when the statement spent its retries on page 1 (§3), in a batch of its own about 500 ms after. **Page 1** is write-locked only when the `INSERT` reserves a new run of pages — not on every `INSERT`, and more often when two users insert at once than when one inserts alone. Each user appends into a run of its own: two users inserting at once append into separate runs, with unwritten pages between them.
+A session that has added or removed a row of a system table — `CREATE TABLE` (one rolled back too), `DROP TABLE`,
+`CREATE VIEW`, `CREATE PROCEDURE`, `DROP VIEW`, `SELECT … INTO`, `ALTER TABLE … ADD CONSTRAINT` or `DROP
+CONSTRAINT` (a foreign key, a `CHECK`) — treats MSysObjects' definition page (page 0's catalog pointer: page 2 in a
+file ACE creates) differently for the rest of its life. A session that has not does not: one whose `CREATE TABLE`
+failed (3010), or that has only run `CREATE INDEX`, `DROP INDEX`, `ALTER TABLE … ADD COLUMN` (with a `DEFAULT`, or of
+type `BIT`, too), `ALTER COLUMN`, `DROP COLUMN`, an `EXECUTE` of a stored `INSERT`, and `INSERT`, `UPDATE` and
+`DELETE` statements; nor is a session by what an earlier session did. From then on:
 
-**A data page with room another user holds.** An `INSERT` does not wait for it: it puts the row on the next page of the table's free-space map that has room, in page order, and with every such page held on a page it appends, reserving a run of pages as an `INSERT` that fills the table's last page does. An `UPDATE` that grows a row out of its page moves the row the same way. Either goes ahead in the time it takes with nothing held (about 9 ms), with no error, its slot one higher, no AutoNumber lost; the held page's bit stays set in the free-space map ([page-05](page-05-usage-maps.md)), and once the page is let go the next `INSERT` goes to it. A row's own page cannot be passed over: an `UPDATE` in place and a `DELETE` of a row whose data page another user holds are refused with 3218 after one round of retries (about 2.2 s), writing nothing, the slot unchanged (§7).
+**Statements on their own** take the exclusive page lock on page 2, read it and write it in their batch, **though no
+byte of it changes**, when they:
 
-**An index entry's path.** A statement that adds, removes or writes again an index entry — an `INSERT`, a `DELETE`, an `UPDATE` naming one of the index's columns — locks **every page of that index from the root down to the leaf** the entry is on, each read under its lock, and holds them all as it holds the leaf (§5): to the deferred write, or to `COMMIT`. The **root and the leaf are locked exclusively**; a **node between them takes the user's shared byte** — a four-level index: the root exclusively, two nodes with the shared byte, the leaf exclusively, for an `INSERT`, a `DELETE` and each end of an `UPDATE` moving the key. The leaf is written; a page above it is written only when the statement changes it, and a node it changes — a leaf below it split, or the node itself — takes the exclusive lock on top of the shared byte (the upgrade of §2), the new leaf or node locked before it. The shared bytes are let go after the pages, as a foreign key's are. Another user's exclusive lock on a node refuses the `INSERT` and the `DELETE` after one round (about 2.2 s) with **3624**, *"Could not read the record; currently locked by another user."*, the pages locked so far let go; beside another user's shared byte on the node they go ahead. With another user holding the root of a two-level index, an `UPDATE … SET A = A`, an `INSERT` and a `DELETE` of a row of the table are each refused with 3218 after one round (about 2.2 s), and an `UPDATE` naming no column of that index goes ahead. An index of one page — its root the leaf — has that page alone.
+- add or remove a row — an `INSERT` of one row or more, from `VALUES` or a `SELECT`, a `SELECT … INTO`, an `EXECUTE`
+  of an action query; a `DELETE` going row by row, one with a `WHERE` or one with none on a table that is a
+  relationship's parent or has a `CHECK`;
+- update through a join (writing one of its tables or both), or cascade to another table and write a child row;
+- make a catalog design change — `CREATE`/`DROP` of a table, view, procedure or index, `ADD`/`DROP CONSTRAINT`,
+  `ALTER COLUMN`, `DROP COLUMN`, and an `ADD COLUMN` with a `DEFAULT` or `NOT NULL`, or as the version rule below has
+  it — one that changes nothing, an `ALTER COLUMN` to the column's own type, too: no page differs after it but the
+  slot is one higher, where the same statement in a session that has written no system table writes nothing.
 
-**An `UPDATE`'s pages.** What an `UPDATE` locks and writes follows the columns its `SET` names, not the values that change. For each row it matches, in the order it matches them, it locks the row's data page; then, for each index on a column the `SET` names — one column of a two-column index is enough — in the table's index order, whatever order the `SET` has, the path to the row's entry (above); then, where a key changes, the path to each entry's new place, after every old entry's path. It writes the data pages and those leaves with its batch, between two slot writes (one page: the page, then the slot), about 500 ms after an autocommit statement and at `COMMIT` in a transaction — on an exclusive open too, with slot 0. So `UPDATE … SET V = V` of one row writes the row's data page and moves the slot by one though no byte of the page changes; `SET A = A` (an index on `A`) the data page and the leaf, as `SET A = 5` does; `SET Id = Id` the data page and the primary key's leaf; `SET V = 8, A = A` what `SET A = A` does. With another user holding the row's data page each is refused with 3218 after one round; holding the leaf of the index on `A` refuses those that name `A`, `A = A` included, and `SET V = V` goes ahead in about 2 ms; holding the primary key's leaf refuses `SET Id = Id` alone. A row absent from a `WITH IGNORE NULL` index — its key Null — has no page of that index locked when the `SET` names the column to its own value; set to a value, the leaf it goes on is locked and written. A calculated column that reads a column set changes none of this. An `UPDATE` that matches no row takes its table locks and nothing else, and writes nothing.
+Not: an `INSERT` or a `DELETE` that touches no row, an `INSERT` refused at a unique index, an `UPDATE` in place (its
+primary key changed included), an `UPDATE` that reads another table — in a subquery (`… WHERE Id IN (SELECT Id FROM
+U)`), or the parent its foreign key's check reads — which takes that table's read byte only, an `UPDATE` of a
+referenced key that finds no child (with no cascade and with `ON UPDATE CASCADE` alike), an `UPDATE` through a join
+and an `INSERT … SELECT` matching no row, a `DELETE` with no `WHERE` of a table with no relationship or `CHECK`, and
+an `ADD COLUMN` with no `DEFAULT` and no `NOT NULL` that the version rule does not select, whatever it adds (`BIT`,
+`BYTE`, `TEXT`, `DOUBLE`, `LONG`, `MEMO`, `LONGBINARY`). An `UPDATE` through a join takes the same table locks as one
+with a subquery — the written table's read byte, region 6 and region 5, the other table's read byte — so it is the
+join itself that rewrites, not a lock.
 
-An index on a column the `SET` names **counts a key moved** in the table's definition page, whether or not the key changed: its total one lower, its unique count held to no more than the total (`SET A = A` of one row takes an index on `A` at 1024 and 1024 to 1023 and 1023, of two rows to 1022). An index whose total reads 0 is left alone, and so is one the row was absent from. The TDEF page is locked **once, last**, after every row's pages, and written with the batch; with every index named at total 0 it is neither locked nor written. Which it is is read off the page as the file has it at the statement — ACE reads the TDEF page at every statement's table open — not kept from an earlier one.
+**Where it falls.** An `INSERT` locks it after the table's data and index pages; the write and the unlock come with
+the statement's waiting batch. An `UPDATE` through a join locks it after the rows' data, index, map and page-1
+locks, just before its last lock of the TDEF page; a cascading `UPDATE`, and one through a join setting columns of
+both tables, after both tables' data and index pages, its last lock — a cascading `UPDATE` after the first parent
+row's children are written and before the next parent row. A `DELETE` going row by row locks it once, after every
+row's data and index pages and the locks of the table a relationship reaches, just before its one lock of the
+table's TDEF page. A design change locks the table's catalog row's page before its definition page (`ADD`, `ALTER`
+and `DROP COLUMN`, `CREATE` and `DROP INDEX`), and page 2 after the definition page, last (`CREATE` and `DROP
+INDEX`, `DROP COLUMN`, `ADD COLUMN … NOT NULL`, an `ALTER COLUMN` of a table with no `MEMO` column, an `ADD COLUMN`
+in a version-3 file) — but an `ADD COLUMN` or an `ALTER COLUMN` of a table that has a `MEMO` column in a version-2
+file locks it after the catalog row's page (and an `ALTER COLUMN`'s data pages) and before the definition page; it
+writes and lets it go inside the statement.
 
-A **long-value column** the `SET` names is written again, `SET Notes = Notes` as `SET Notes = 'x'`: a chained value's first page takes the user's shared byte (the `SET`'s read of it) and then the upgrade, a new chain is written and the old one given back, with page 1 and the column's usage-map page locked and written; a value on one page has that page locked exclusively and is written again as a new row of it, the map page locked and written with it; a value in its row, and a Null, write the data page alone. The long-value pages are locked after the data page and before the index paths, the map page after them, the TDEF page last. Beside another user's shared byte on a chain's first page `SET Notes = Notes` is refused with 3202 after one round, beside its exclusive lock there with 3624 after one round, and beside one holding the single page with 3218; an `UPDATE` naming no long-value column reads none, and goes ahead beside either lock on the chain.
+**The version rule.** Whether an `ADD COLUMN` that stores no property rewrites page 2 depends on the file's format
+version (page 0, offset `0x14`) once the statement has raised it, whatever column is added — an `ADD COLUMN …
+BIGINT` of a table with no `MEMO` column in a version-2 file raises the byte to 5 and locks page 2 last and writes it:
 
-**An `UPDATE` and a relationship.** A child row's foreign-key column the `SET` names is checked against its parent though it is set to the value it has: after the child's data page and the paths of every index the `SET` names, the parent's lookup (below: *Foreign keys*). Only the relationships whose columns the `SET` names are checked: with two foreign keys, `SET Pid = 6` looks up `Pid`'s parent and takes nothing of the other's; a `SET` naming no foreign-key column, and one setting the foreign key to Null, look up none. A parent row's referenced key the `SET` names is held to the relationship's rule the same: with no cascade, `SET Id = Id` of a row that has a child is refused with 3200, *"The record cannot be deleted or changed because table '…' includes related records."* (of a row with none it goes ahead); with `ON UPDATE CASCADE`, `SET Id = Id` and `SET Id = 100` alike lock and write the parent's data page and primary-key leaf and then each child row's data page and the leaf of the child's foreign-key index. A `SET` naming another column of the parent does none of this.
+| Version byte | File | Plain table | OLE-only table | Table with a `MEMO` column |
+|---|---|---|---|---|
+| 1 | Jet 4 `.mdb` | no | no | no |
+| 2 | ACE 12 `.accdb` | no | no | yes |
+| 3, 5, 6 | ACE 14, 16, 17 (a file raised by a calculated, `BIGINT` or `DATETIME2` column) | yes | yes | yes |
 
-**An `UPDATE` through a join** locks and writes the rows of the table it sets as an `UPDATE` of that table alone does, and takes the other table's read byte only — when its `SET` reads no column of the other table. When it does (`UPDATE G INNER JOIN H … SET G.V = H.X`), the other table is opened for writing too (regions 6 and 5), and for each joined row its data page there is locked exclusively and read, the set table's row page locked, and the other table's page let go again inside the statement — in a transaction too, where the set table's page and both tables' region-4 and region-5 bytes stay to `COMMIT`; it is not written. Beside another user's hold of the other table's region-5 or region-6 window the statement waits one round and then **goes on and succeeds**, the other table open for reading and no page of it locked; beside its region-4 window it fails with 3008 naming that table after two rounds; beside another user's lock on the joined row's page there — exclusive, or one byte — with **3218** after one round. Setting columns of both tables locks and writes both rows' pages.
+In a version-2 file a table with only `TEXT` columns, one with an OLE column beside a `TEXT` column, and one that
+once had a `MEMO`, OLE or `LONG` column dropped do not rewrite it; adding the first `MEMO` to a table does not, and
+once it has gained one the next `ADD COLUMN` does, while another table's `ADD COLUMN` after a `MEMO` table's is
+unaffected. In a version-3 file every table rewrites it, a table just created, a calculated-column table, a
+hyperlink column's table, a `MEMO WITH COMPRESSION` and a table whose `MEMO` was dropped included. Rows, a primary
+key, a prior `ALTER COLUMN`, an existing column with a `DEFAULT`, and whether the table was created in the session
+are not factors. A column that stores a property (`NOT NULL`, `DEFAULT`) rewrites it in a version-2 file and in a
+version-1 (Jet 4) file alike; in the Jet 4 file, on a table with no `MEMO` column, a plain `ADD COLUMN … LONG` does
+not, and `CREATE INDEX`, `DROP COLUMN`, an `INSERT` and the close do. In a version-2 file the lock falls after the
+catalog row's data page is locked and read, before the table's TDEF page is write-locked — an `ADD COLUMN … BIGINT`
+of a `MEMO` table that raises the file to 5 included; in a version-3 file after the TDEF page, a `MEMO` table's
+included; either way the batch writes page 2, the catalog row's page and the TDEF page. The catalog row of a table
+with a `MEMO` column changes in `DateUpdate` alone across the statement, as that of a table with none does, and its
+`LvProp` blob is unchanged, so the rewrite is not a property write. Why the format version and a `MEMO` column decide
+it is not known.
 
-**Two users inserting into one table at once.** Every `INSERT` succeeds, and the AutoNumber values are distinct and contiguous. The only lock ever refused is the table's TDEF page write lock — page 1, index pages and data pages are not — so the TDEF lock serialises inserts into a table. A refused attempt is retried about 110 ms apart (§7). The holder lets the TDEF page go and takes it again within a millisecond for its next statement, so a waiting user can lose several rounds before it is granted. While both insert, a user whose `INSERT` has been refused once also tries the other user's group-0 user byte (§3) — once after letting its page locks go and taking the TDEF lock, and then at the points of each later statement — and is refused each time: its look at the global maps for the pages the refused `INSERT`'s undone writes took (§3), refused while the other user is connected. A user with no pages given back makes none: an `UPDATE` refused a held data page makes its 21 attempts on the page and tries no user byte.
+**Inside an explicit transaction** the statements do not lock it; the `COMMIT` locks, reads and writes it with the
+transaction's other pages, and lets it go with them — after **any** statement that opened a table, not only those
+above: an `UPDATE` in place, of a key, with a subquery, through a join, of a child's foreign key; an `INSERT`, one
+refused at a unique index or by a missing parent too; a `DELETE`, one matching no row or refused by a relationship
+too; a `SELECT` alone. Where the transaction wrote nothing else the `COMMIT`'s batch is page 2 and then the slot. A
+`COMMIT` with no statement run in the transaction, and a `ROLLBACK`, do neither.
 
-**A refused `INSERT`** — one refused a page another user holds, once the retries are spent — still writes the table's TDEF page and its own commit slot before it fails, so the AutoNumber it drew is not issued again.
+**The close** locks page 3 (MSysACEs' definition page, page 0's ACEs pointer), page 2 and page 1 in that order,
+reading each, probes the other users' group-0 bytes (§5.5), and writes pages 1, 2 and 3 in one batch between two
+slot writes. Its slot moves by one though nothing else changed, so another user sees a commit. Pages 2 and 3 are
+written unchanged; page 1 carries the bits of the session's unused shared-reservation pages back into the free map
+([page-05](page-05-usage-maps.md)), its only change, so a session that has created a table changes it. A session
+with nothing to give back — a `CREATE VIEW` alone; a `CREATE VIEW`, an `UPDATE` and a `DROP VIEW` — locks pages 3
+and 2 only, with no lock of page 1 and no probe, and writes pages 2 and 3 between the two slot writes. A session that
+never wrote a system table writes neither page 2 nor page 3 at close: one that only read, updated rows in place or
+inserted into pages it had makes the two unlocks of §5.7 and nothing else, its slot unmoved; one that reserved a run
+locks page 1, probes, and writes page 1 and then the slot.
 
-**A rolled-back `INSERT`.** Begin, one `INSERT` into an AutoNumber table, `ROLLBACK`: the file is left as it was but for the table's AutoNumber counter (`0x14` on the TDEF page, the id drawn) and the user's commit slot, one higher — the same whether the `ROLLBACK` follows at once or two seconds after the `INSERT`. The row count, page 1 and the table's other pages are as before. LibRed leaves the same bytes.
+**Another user holding page 2** — its shared byte, or the whole window — refuses none of this: the statement, the
+`COMMIT` and the close go on at once (in under 3 ms, so without the retries of §4) and with no error, and the batch
+goes out without page 2. An `INSERT` tries page 2 once, is refused, and writes its batch without it; nothing of it
+is kept for later — the session's next `UPDATE` in place writes its data page alone, and its next `INSERT` locks page
+2 as any does. The close tries page 2 once and, refused, writes pages 1 and 3 without it. Page 1 held at close, by
+contrast, is tried for one round with no probe, after which the close writes pages 2 and 3 without it; a session that
+wrote no system table and has a run to give back tries page 1 the same one round and then writes nothing.
 
-**Another user's `CREATE INDEX`.** A user reading a table after another user's `CREATE INDEX` on it is refused with **3159** *"Not a valid bookmark."*: it takes its table-read byte, reads only the table's TDEF page again, and fails; it fails so until its periodic 5-second refresh. That holds between two ACE processes, so it is ACE's own behaviour, not a reaction to anything LibRed writes.
+## 8. Writing pages
 
-**Tables a transaction holds.** A table an explicit transaction has written — the target of its `UPDATE`, `INSERT` or `DELETE`, one that matched no row or changed nothing included — is held, its region-4 and region-5 bytes, until the outer transaction ends: after a statement on it that failed (a duplicate key, a null in a primary key), and after a nested transaction that wrote it was rolled back, another connection's `ALTER TABLE` is still refused with 3211. A table a statement only read is not held past the statement: the source of an `INSERT … SELECT`, and a `SELECT`'s table once its reader is closed, are another connection's to alter at once. A design change inside a transaction — `ALTER TABLE … ADD COLUMN`, one that failed (3380) included, `CREATE INDEX`, one on a missing column (3409) included, `ADD CONSTRAINT … FOREIGN KEY` on both its tables, `CREATE TABLE … REFERENCES` on the referenced table — holds its exclusive region-4 lock until `COMMIT`: another connection's `ALTER TABLE` is refused with 3211, and its `SELECT`, `UPDATE`, `DELETE` and `INSERT` of the table with **3008** (§7). A `DROP TABLE` of a table that does not exist (3376) holds nothing: another connection creates a table of that name meanwhile. An `ALTER TABLE … ADD COLUMN` in an open transaction holds, besides the TDEF page's region-4 exclusive lock, the write lock on the catalog page it changed; at `COMMIT` it locks the TDEF page in region 2 for the write, and lets everything go. The other user's statements meanwhile try only their shared table-read byte on the TDEF page, and nothing else: a `SELECT`, `UPDATE` and `DELETE` 42 times (about 4.3 s), an `INSERT` 21 times (about 2.2 s), then 3008 — the statements that open the table twice two rounds, the one that opens it once one (above). A reader the connection opens on the table inside the transaction, after its design change, takes no lock: it joins the exclusive range the connection holds. At `COMMIT` with that reader still open the range is not released; it is released, in one call, when the reader is closed, and the connection never takes its shared byte. LibRed does the same: the table-read exclusive range is kept whole while a reader of the connection that joined it remains, and let go when the last one does.
+### 8.1 Commit slots and batches
 
-**A reader and a transaction.** A connection has one set of table locks per table, held while anything of it has the table open — a reader, or a transaction that wrote it — and let go, the region-4 byte and then the region-5 byte, when the last of them goes. With a reader open on a table, an `UPDATE` of that table adds the table-write byte (under the momentary region-6 lock) and its page locks; a second `UPDATE`, or a second `SELECT`, of the table makes no table lock call. The `UPDATE`'s end — the statement's own, autocommit, or its transaction's `COMMIT` — lets go of the page locks only, and the reader's close then lets go of the region-4 byte and the region-5 byte. A `COMMIT` of a transaction that wrote nothing lets go of nothing, and one that wrote another table lets go of that table's locks. A **`ROLLBACK` closes every reader opened inside the transaction it rolls back**: their table bytes go at the rollback, with the transaction's own — the region-4 byte of a reader's table, and the region-5 byte when the transaction wrote it — the reader's next `Read` fails (over OLE DB with `E_UNEXPECTED`, *"Catastrophic failure"*), and its close lets go of nothing. A reader opened **before** the transaction began is left open by its rollback, reads on, and keeps the table's bytes — the region-5 byte of the rolled-back `UPDATE` included — to its close; so is a reader opened in an outer transaction by the rollback of a nested one.
+A user writes only **its own** 2-byte slot ([page-00 §2.2](page-00-database.md#22-the-user-commit-byte-table-0xe00-0xfff)):
+`0xE00 + 2n` when shared user `n`, `0xE00` when exclusive. Each batch of page writes reaches the file in one of two
+shapes, by how many *existing* pages it holds:
 
-**Foreign keys.** A child row's check of its parent (the table above) is made at the relationship's index, as the row's key is about to go into it. An `INSERT` locks the row's data page and then takes its indexes in the table's index order; at a relationship's index, before that index's own pages are locked, it takes the parent's table-read byte, its shared byte on each page of the parent's index down to the leaf the seek reaches, and lets the table-read byte go; the table's definition page comes last (a table with no AutoNumber). `INSERT INTO C (Id, Pid, Qid, …)`, `C`'s indexes its primary key, a unique index and the two relationships': data page, primary key, unique index, [`P`'s table-read byte, the shared bytes on the root and the leaf of `P`'s index, the table-read byte let go], the first relationship's index, [the same for `Q`], the second relationship's index, the definition page. An `UPDATE` locks the row's data page and the path of every index its `SET` names first, and then makes the lookups of the relationships named, in index order. A statement checking several rows takes the parent's table-read byte, and lets it go, once for each row, and the shared byte of a page once. When the connection holds the parent's table-read byte already — the statement reads the parent (`INSERT … SELECT … FROM P`), or the parent is the table itself — no table-read call is made; and no call is made for a shared byte on a page the connection holds exclusively: a self-referencing table's `INSERT` has put the row's own key into the primary key before the relationship's turn, and takes nothing more.
+- **One existing page:** the page, then the slot (counter + 1). `00 00` never appears.
+- **Two or more existing pages:** the slot (`00 00`), the pages, the slot (counter + 1). The slot reads `00 00` for
+  exactly as long as the pages are being written — the white paper's "mid-write to disk" state. The existing pages
+  are not written in ascending order (an `INSERT`: data page 285, definition page 283, index page 286; a `CREATE
+  TABLE`: 311, 323, 1, 2, 3, 7, 8, 10); what orders them is not known.
 
-The seek goes down as a seek of the key with the lowest row pointer does, and the bytes are on the pages it goes down, not on the page the key is then found on: a parent key that is the first entry of the leaf after the one the seek reaches is found, and that next leaf takes no byte; with the leaf the seek reaches held exclusively by another user, the child's `INSERT` fails with 3624 though the key is on the next leaf. The index's depth and kind change nothing: a four-level index has four pages locked, and a unique index that is not the primary key is locked as a primary key is. A foreign key that is Null looks nothing up. A row whose **parent is missing** has taken the bytes down to where the key would be before it is refused with **3201**, *"You cannot add or change a record because a related record is required in table '…'."*.
+**New pages** — taken from the free map or from a run the user reserved, past the end of the file or inside it —
+are written first, before the leading slot write: **one byte, `00`, at the last byte of the highest new page**,
+then each new page in full, ascending. The one-byte write is made wherever the file ends — past its end it is what
+grows the file; inside the file (a reused free page; a page of the user's run that another user's append has since
+grown the file past) it is made all the same. A batch written by a `COMMIT`, or by a design change (`CREATE TABLE`,
+`CREATE INDEX`) inside its statement, makes the one-byte write **twice**; a batch written after a statement on its
+own returned, pushed out by the next statement, or at close, once. No page is written only to fill the file: a user
+appending past another user's reserved, unwritten pages writes its own pages and leaves those to the file system's
+zeros.
 
-A relationship declared **`FOREIGN KEY NO INDEX`** — which has an index on the child all the same — is checked under the parent's table-read byte and **no page lock**: its `INSERT`, its `UPDATE` and a row it refuses (3201) take and let go of the table-read byte, and with the root of the parent's index held exclusively by another user its `INSERT` goes ahead at once.
+**The closing write.** Every batch ends with a slot write storing the user's commit counter plus one
+(little-endian 16-bit); the batch's page locks are released after it. This holds for a lone statement, an explicit
+transaction's commit and closing the connection (a one-page batch: counter + 1 only).
 
-**How long the bytes are held.** To the end of the transaction, and through everything short of it. On its own, a statement's go with its deferred write (§5); an `INSERT` that fails — at the check, at a later relationship, or after the check at a unique index that follows the relationship's — lets go of everything as it fails, the bytes after the pages, and an `UPDATE` that fails of its pages as it fails and of the bytes about 500 ms after. Inside an explicit transaction a statement that fails lets go of the pages it locked and **keeps the bytes**, those of a lookup that found no parent included; the rollback of a nested transaction lets go of the pages that transaction first locked and keeps the bytes its statements took, as it keeps their table locks; a nested `COMMIT` lets go of nothing. The outer `COMMIT` lets go of the pages written, then the bytes, newest first, then the table locks; the outer `ROLLBACK` of the table locks, the pages, then the bytes. A page's byte is taken once in a transaction. A statement fails at the first index, in index order, that refuses its row: a duplicate primary key is refused (3022) before a missing parent is looked for, and a missing parent (3201) before a duplicate in a unique index that follows the relationship's; a `CHECK` (3316) and a value too long (3163) are refused before any index — an `INSERT`'s before its data page is locked, an `UPDATE`'s after it — and no parent is looked up.
+- The counter rises by exactly one per batch; the other users' slots and slot 0 are untouched. After `FF FF` comes
+  `00 01`: `FE FF`, `FF FF`, `00 01`, `01 01`.
+- **The counter is the user's own**, taken from its slot as it connects and kept in memory: a slot overwritten from
+  outside while its user is connected (`34 12`, `00 00`, `FF FF`) is written next with that user's own count plus
+  one.
+- **The exclusive holder writes slot 0 by the same rules** — page then counter + 1 for one existing page,
+  `00 00` … counter + 1 round two or more, new pages first. Slot 1 is untouched. `CREATE TABLE` followed by three
+  `INSERT`s is five batches: the statement's, one for each `INSERT`, and the close's (§7.5). An exclusive open that
+  finds slot 0 below `00 01` other than `00 00` and `01 00` (`05 00`) writes its first one-page batch's page and no
+  slot, and its next statement fails with *"Invalid argument."* (3001); from `FF 00` it counts on to `00 01`.
+- A control session (open, `SELECT`, close) writes nothing.
 
-**Refused.** The parent's table-read byte, beside another user's design lock on the parent: one round, then **3008** with the table's name empty — *"The table '' is already opened exclusively by another user, or it is already open through the user interface and cannot be manipulated programmatically."* — an `INSERT`'s and an `UPDATE`'s alike. A shared byte, beside another user's exclusive lock on the page — the root or the leaf: one round, then **3624**.
+### 8.2 The waiting batch
 
-**What the bytes hold off.** Another user's `DELETE` or `INSERT` of a parent row locks every page of the parent's index from the root down exclusively (above: *An index entry's path*), so while a child's transaction holds the root's byte **every** such statement on the parent is refused, whichever leaf its key is on: the `DELETE` locks the parent's data page, is refused the root — 21 attempts — lets the data page go and fails with **3218**; an `INSERT` of a parent row the same; an `UPDATE` of the parent naming no column of that index, or only columns of another index, goes ahead. All go ahead once the child's transaction has ended. After the child's `COMMIT` the `DELETE` gets the index pages, opens the child table for writing (its region-4, region-6 and region-5 locks), finds the related row and fails with **3200** (§7). Beside an autocommit child `INSERT` the `DELETE` waits for the child's deferred write (§5) and then fails the same. The other way round, a child `INSERT` beside another user's open transaction that has deleted a parent row is refused its shared byte on the root — whichever parent it references — and fails with **3624** after about 2.2 s, one round of retries; once the `DELETE` has committed, a child of a parent left goes in.
+A statement on its own — ACE's implicit transaction — ends with its pages unwritten and their write locks held: what
+it changed **waits to be written**, and ACE writes it as one batch (§8.1), on a thread of its own, and lets the
+locks go:
 
-**The parent's side.** A statement that deletes a parent row, or names its referenced key in a `SET`, locks its own pages first — the row's data page and the paths of its index entries — and then opens **each child table for writing** (its region-4 byte, the momentary region-6 lock, the region-5 byte), in turn, one for each relationship whose key the statement removes or names, to look for the row's children; it takes no page lock there to look. With no child found it goes on: a `DELETE` to its definition page, an `UPDATE` of the key to the new entry's leaf. With a child found and no cascade it fails with 3200 at the first such table, the tables after it not opened. The child tables' locks go with the statement on its own, and inside a transaction stay to its end, after a statement that failed too. A child table's lock refused ends the statement after one round, nothing written and the parent's pages let go — a `DELETE` and an `UPDATE` of the key, with a cascade or none, a child there or not: beside another user's hold of the child's region-4 window or its region-5 window with **3008**, and of its region-6 window with **3009** (§7), the table's name **empty** in both. A cascade writes the children it finds, parent first and then down: a cascading `UPDATE` of a key locks the parent's data page and index path, opens the child for writing, and locks the child's data page and the path of the child's foreign-key index — no other index of the child, no byte on the parent's index (the statement holds those pages exclusively) and no table-read call for the parent; a child that is itself a parent has its own children's table opened and written the same. A cascading `DELETE` locks the parent's data page and index paths, then the child's data page and every index of the child, then the grandchild's, then the definition pages — the child's, the grandchild's, MSysObjects' in a session that has written a system table, the table locks of both let go, and the parent's last. Several parent rows go one after another, each followed by its own children before the next parent row's pages are locked. An `UPDATE` of a parent naming no referenced key opens no child table.
+- when the **wait is over**: 505 to 518 ms after the statement returned, by default. The wait is the engine setting
+  `FlushTransactionTimeout` (500 ms; as the session property `Jet OLEDB:Flush Transaction Timeout` set to 1500, the
+  batch goes out about 1511 ms after); with that 0 it is `SharedAsyncDelay` (50 ms: about 60 ms after; set to 1000,
+  about 1013 ms after). With `ImplicitCommitSync` on (`Jet OLEDB:Implicit Commit Sync`) nothing waits: the page and
+  the slot are written inside the statement, before its table locks go. An exclusive connection waits the same
+  500 ms;
+- or sooner, as **the connection's next statement on its own begins** — of any kind: an `UPDATE`, a `SELECT`, a
+  `SELECT` of no table, one of a missing table that then fails, a reader opened, a design change, SQL's `BEGIN
+  TRANSACTION` — before that statement takes its first lock, in a batch of its own;
+- or at the connection's **`COMMIT`**, in the `COMMIT`'s own batch with the transaction's pages (one pair of slot
+  writes), an empty transaction's `COMMIT` included; at its **`ROLLBACK`**, after the transaction's own locks have
+  gone; and at its **close**, before its user bytes go.
 
-**What LibRed does with foreign keys.** The same, for a registered user. The row's check of a relationship is the caller's — the engine's, passed to `Table.Insert` and `Table.Update` as their `reference` — and Core runs it where ACE makes the lookup: an `INSERT` gives its key to the indexes in the table's index order (`RowInserter.UpdateIndexes`), and at each index first runs the check of every relationship whose key that index stores (the logical indexes over it that are a relationship's outgoing end; `RowInserter.CheckReferences` → `PageChannel.CheckReference`), then asks a unique index for a duplicate, then adds the entry, locking that index's path; the definition page of a table with no AutoNumber is locked after the indexes. An `UPDATE` (`Table.Update`) locks the row's page and the path of every index on a column set, and then, at each such index in order, runs its relationships' checks before it moves the entry — so only the relationships with a column set are checked. The parent is opened with no lock (`JetDatabase.OpenReferenced`), and the seek of its key in a check (`Table.SeekRowsWithIds`) takes the parent's region-4 byte for the seek alone (`TableUse.Reference`: one more holder of the byte, so no lock call when the connection holds it already) and the user's shared byte on each page the seek goes down, before the page is read (`IndexTree.Seek`; `ConnectionLocks.LockPage`, the purpose `ReferencedKey`) — none for a `NO INDEX` relationship (the logical index's type). The bytes belong to the transaction — an explicit one's to its `COMMIT` or `ROLLBACK`; a lone statement's go with what the connection has waiting to be written (§5), as ACE's go with the deferred write, an `INSERT`'s that failed at once — are taken once per page in it, are kept through a statement that fails and the rollback of a savepoint or a nested transaction, and are let go newest first before the table locks. Refused, a byte is retried 21 times and fails with ACE's 3624, and the parent's region-4 byte with ACE's 3008 and its empty name; one newly taken reads its page from the file — the parent's index page, and for the region-4 byte the parent's TDEF page — and the statement goes on from it. A page the connection holds exclusively takes no byte, and its own write of a page it holds a byte on goes ahead on top of the byte, as an upgrade (§2). A row refused for a missing parent is refused at the relationship's index with the keys it gave the indexes ahead counted (§7), and one with a duplicate key at the unique index it meets first, so an `INSERT` failing two rules reports the one ACE reports. A reference held under these bytes — or looked up under the read byte alone, a `NO INDEX` relationship's — is not checked again at `COMMIT`, which reads no parent, as ACE's reads none. So another user's `DELETE` or `INSERT` of a parent row is refused by the page write locks above with 3218, and after the `COMMIT` the `DELETE` fails with ACE's 3200 text. On the parent's side the engine says that a table's rows are about to be looked for as a parent row's children (`Table.BeginChildSearch`, from its `FindChildRows`; the relationship's tables are opened with no lock, `JetDatabase.OpenReferenced`), and Core opens that table for writing as ACE does (`TableUse.Children`): its region-4 byte, the momentary region-6 lock and its region-5 byte, the transaction's — a lone statement's to its end, in an explicit transaction to `COMMIT` or `ROLLBACK`, after a statement that found no child or was refused too — and a refused one ends the statement after one round with ACE's 3008 or 3009 and the empty name. A table opened so and not written does not count as a table the statement wrote (the rewrite of MSysObjects' definition page, below). A cascade's child rows are written as an `UPDATE` or `DELETE` of them writes them, after the parent row's own write, as ACE's goes parent first — a `DELETE` refused by a relationship has removed the parent row by then, and the statement's rollback puts it back. Not as ACE's: an `UPDATE` of a referenced key looks for the children after the row's new index entry is placed, where ACE looks before it.
+It is **not** written by the OLE DB API's `BeginTransaction`, by a statement inside a transaction (the batch goes
+out when its wait is over, the transaction still open), by a nested transaction's rollback, or by another connection
+of the process, which has a wait of its own.
 
-A connection that is no Jet user — exclusive, off Windows — takes no byte: there the engine records each reference a transaction relied on (`PageChannel.DependOn`), and the transaction's commit checks the parent again instead, refusing itself when another connection has deleted it; so does a registered user's for a reference its check could not seek through an index, and for the children a parent's `DELETE` or key change looked for and did not find. Measured against ACE 16: ACE's parent `DELETE` beside LibRed's child `INSERT` in a transaction fails with 3218 after about 2.2 s, and with 3200 after LibRed's `COMMIT`; LibRed's parent `DELETE` beside ACE's child `INSERT` in a transaction the same.
+**The wait starts again** each time a page joins what waits: an autocommit `UPDATE`, and a transaction's `INSERT`
+whose early write (§8.3) joins it while it waits, go out as one batch about 500 ms after the `INSERT`. A statement
+that adds no page — a transaction's `UPDATE`, whose pages are held to `COMMIT`, or an `INSERT` drawing from a
+definition page that already waits — does not start it again, and a lock that only waits to be let go (below)
+starts it when nothing waits and never again.
 
-**A connection's own design change.** `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `DROP TABLE`, a DAO rename and a DAO `TableDef` change are refused **at once, with 3211 and no retries** — no lock call is made — when the connection itself has the table in use — on an exclusive open as on a shared one, so it is not a lock that refuses it:
+**A transaction that changes a page which waits** — an autocommit `UPDATE` of a row, then a transaction's `UPDATE`
+of another row of the page — makes no lock call for it, and when the wait is over the page is written **as the
+statement on its own left it**, without the transaction's change; its lock stays, the transaction's now, to
+`COMMIT` or `ROLLBACK`.
 
-- a reader of its own is open on the table — nothing read yet, partly read, or read to its end — inside a transaction or not, until the reader is closed; the connection's own `INSERT`, `UPDATE` and `SELECT` of the table go ahead beside the reader, and so does a design change of another table. Through DAO: a recordset of the same `Database` open on the table — a read-only table-type recordset, a snapshot or an updatable one — until it is closed;
-- its open transaction has written the table in an earlier statement: after an `UPDATE` (one matching no row included), an `INSERT`, a `DELETE`, one that failed, and one made and rolled back in a nested transaction. A foreign key's referenced table counts: after an `INSERT` into the parent, `CREATE TABLE … REFERENCES` it and `ALTER TABLE … ADD CONSTRAINT … REFERENCES` it are refused, naming the parent. Through DAO: inside a workspace transaction, after a recordset's `AddNew` and `Update` on the table, with the recordset still open or closed; it goes ahead after `CommitTrans`, and inside a transaction in which the table was only read by a recordset since closed.
+**What waits with it.** The long-value locks of a statement — the shared byte a read took on a chain's first page,
+an `UPDATE`'s or `DELETE`'s shared byte and upgrade on the old chain's — in a transaction too, where `COMMIT` and
+`ROLLBACK` let them go at once when they come first; the byte of the row an open reader has moved off or closed on;
+a foreign key's shared bytes of a statement on its own, an `UPDATE` that failed included (its pages go at once, the
+byte about 500 ms after) but not an `INSERT` that failed (at once); and the early write of a transaction (§8.3). The
+table bytes never wait: they go as the statement returns.
 
-It is not refused after a `SELECT` whose reader is closed, when the table was only the source of an `INSERT … SELECT`, after an autocommit write, on a table the transaction created, or once the transaction has itself changed the table's design — it then writes the table and changes its design again freely.
+**A large statement on its own** does not wait to its end: an `UPDATE` or an `INSERT … SELECT` of many pages writes
+several batches while it runs, each locked, written between its slot writes and let go, and only the last about
+500 ms after it returns. Inside a transaction nothing is written before `COMMIT`.
 
-**Row-level locking mode** (`Jet OLEDB:Database Locking Mode=1` on both users) changes none of these shapes for SQL `UPDATE` / `INSERT`: the whole page is locked exclusively and another user's `UPDATE` of a different row on the same page is refused. A recordset's edit of a row locks one byte of the page's window for the row instead (§3).
+**Not every wait ends.** Some statements' batches are not written when their wait is over: they stay, locks held,
+until the connection's next statement, `COMMIT` or close writes them — another user refused 3218 meanwhile. Only a
+statement begun less than a second after the connection's last deferred write went out can stay — about half of
+those do — and one begun a second or more after it does not. No call ACE makes differs before one that stays, and it
+does not depend on another user's commit, on the poll, or on which thread writes: what decides it is not known.
 
-**Long-value reads.** A chained value is read under the user's shared byte on the chain's first page; a read-only user takes the same byte, and another user's shared byte on the page stops no read. What takes it, and how long it is held:
+**A kill while a batch waits** has written nothing of it: the statement is lost, the file is not left suspect, and
+later opens succeed.
 
-- A statement that reads the value itself — a predicate or an expression over the column (`WHERE Len(Notes) > 5`, `WHERE Notes IS NOT NULL`), an `UPDATE` naming the column — for each row as it reads it; let go about 500 ms after the statement, or at the connection's next statement (§5).
-- **An OLE DB reader.** `ExecuteReader` fetches the first row: it takes the byte of each chained value of row 1 that the query names. `Read()` takes none and reads nothing of a long value. The first fetch of any column of a row — a column that is not a long value too — takes the byte of every chained value of that row the query names, each read under it. They are held while the reader stays on the row, through the connection's other statements, and let go about 0.5 s after `Read()` moves to the next row, or after the reader is closed. A row no column of which is fetched takes none. A query naming no long-value column takes none (`SELECT Id, V`), and one naming one of two takes that one's.
-- **A DAO recordset.** A Memo field's read takes the byte, held while the recordset stays on the row and let go after `MoveNext` or `Close` (deferred as above). A snapshot, a forward-only and an updatable table-type recordset take the first row's at `OpenRecordset`; a read-only table-type recordset takes none until a field is read.
-
-**A refused long-value read** — another user holds the chain's first page exclusively — is one round: 21 attempts of the shared byte about 108 ms apart (§7), about 2.2 s, the lock taken within about 110 ms when it is let go meanwhile; then **3624**, *"Could not read the record; currently locked by another user."*, for **that value's read alone**, and no byte is left held. A DAO recordset moves to the row at once and reads its other fields; each read of the field fails after one round, every time it is read; the row's other long value reads; `MoveNext` and the next row's field read as usual. A statement that reads the value itself fails with 3624 after the one round. Over OLE DB the provider makes the read more than once: `Read()` returns at once; the first fetch of a column of the row makes it twice, about 4.4 s, and then returns the row's other columns — its other long value included — and leaves that column unavailable, each later fetch of it failing at once; `ExecuteReader`'s fetch of a first row whose value is held makes it once, about 2.2 s, and succeeds. So `ExecuteScalar` of the value fails after three rounds back to back, 63 attempts, about 6.5 s.
-
-**Long-value writes.** An `UPDATE` naming a column that holds a chained value — set to text in the row, to another chain or to Null — and a `DELETE` of a row holding one, lock the chain's first page exclusively as an upgrade (§2): the user's **shared byte first, then the bytes of the other users on top of it**, after the row's data page (and a `DELETE`'s index pages) and before the column's usage-map page, the TDEF page and page 1; they let go of the upgrade and then the byte about 500 ms after the statement: with the pages it wrote after an autocommit statement; inside an explicit transaction too, where the data and usage-map pages it wrote are held to `COMMIT`. The new chain's first page, appended, is not locked. An `UPDATE` naming no long-value column takes no lock on the row's chains and reads none. Against another user's **exclusive** lock on the first page the shared byte is refused, 21 attempts, and no upgrade is tried: the `UPDATE` fails with **3624** after about 2.2 s; the `DELETE` waits the round, deletes the row and leaves that chain, giving back the row's other chains as usual. Against another user's **shared byte** there the user's own byte is granted and the upgrade refused, 21 attempts: ACE's `UPDATE` replacing that chained value is refused after about 2.2 s with **3202** *"Could not save; currently locked by another user."*; its `UPDATE` of a value on a single page is refused with 3218, the page being one it writes; its `DELETE` of the row waits about 2.2 s and then deletes it, keeping its shared byte with the pages it wrote and leaving the chain where it is: its pages stay taken in the global free map and owned in the column's long-value usage map, and their bytes are not touched — the file differs from that of the same `DELETE` unrefused in those two maps' bits alone. A `DELETE` with no `WHERE` takes no lock that another user's shared byte on a chain's first page refuses: it succeeds at once beside one, and the chains' pages reach neither global map until the close, which sets them in the free map.
-
-**What LibRed does with long-value reads.** A registered user, read-only included, reads a chained long value under its shared byte on the chain's first page (`ConnectionLocks.ReadLongValue`), and takes none for a value on a single page or in its row. Inside a statement — the outermost scope, in an explicit transaction too — the byte is held through the statement and let go with what the connection has waiting to be written (§5): about 500 ms after the statement, or sooner at its next statement on its own, its `COMMIT`, its `ROLLBACK` or its close, as ACE's is (`PageChannel.UnlockLater`); the chain's first page is read from the file as the byte is newly taken, and its later pages as cached until the poll, as ACE reads them (§6). Outside every scope the value is read for a row, and the byte is that row's: a result's reading holds it until it moves to its next row or is disposed, through the connection's other statements, as ACE's reader holds the bytes of the row it has fetched, and it then goes with what the connection has waiting, as ACE's goes about 0.5 s after the move or the close; an enumeration of a table through the Core API the same, and a single row read through it until the read returns, as a DAO recordset holds a field's byte while it stays on the row (`ConnectionLocks.KeepForRow`; `OpenResult.NextRow`, which costs a registered user's row with no such byte one field read, and a connection that is no Jet user nothing). A row carries its values, so a row read from a result is ACE's `Read` and the fetch of its columns together: the bytes of every chained value the query reads of it are taken as the row is read. A value read by a query that sorts, groups or joins before it returns rows is read as the query reads its table, and its byte goes as the result next moves — where ACE's reader takes each row's as it fetches it. A byte newly taken outside every scope reads the first page from the file the same. A refused byte is retried as ACE retries it, attempts 100 ms apart, and then fails the read with ACE's 3624: after one round, 21 attempts, for a value a statement reads and for one read through the Core API, as a statement's and a recordset's field read are (`JetLockPurpose.LongValueRead`); for a row of a statement's result read after the statement returned, after three rounds for the result's first row and two for a later one, as ACE's reader makes one round as it opens on its first row and two as it fetches a row (`JetLockPurpose.LongValueFirstRow`, `LongValueLaterRow`). A row carries its values, so it is the read of the row that fails, and the reading of the result ends there — where ACE returns the row and fails that column alone, and reads on. An `UPDATE` replacing a chained value, and a `DELETE` removing one (`ConnectionLocks.LockPage`), take the shared byte on the old chain's first page and then the exclusive lock on top of it — ACE's upgrade — before reading the chain and giving it back, held for the statement and let go with what the connection has waiting — about 500 ms after the statement — the upgrade and then the byte, inside an explicit transaction too, where the data page is held to `COMMIT`; through the Core API outside a statement the same, as DAO's goes with the deferred write after `Update` — not to the end of its transaction, so another connection reading the value beside the open transaction reads the committed chain once the lock has gone. Refused the shared byte after its 21 attempts, the `UPDATE` fails with ACE's 3624, and refused the upgrade, with ACE's 3202; the `DELETE` refused either deletes the row and leaves the chain allocated and the column's, keeping the shared byte it got with the statement's other locks, as ACE does: byte for byte the file ACE's refused `DELETE` leaves. An `UPDATE` reads the long values its `SET` names and no other, and a `DELETE` none (`Table.ReadToWrite`, which the engine's read of the rows it is to write goes by), so beside another user's lock on a chain an `UPDATE` of another column goes ahead at once — where the table has no `CHECK`, no calculated column and no index on the long-value column, and the column may be Null; otherwise LibRed reads the value to hold the row to those rules, which ACE is not measured to do. Measured against ACE 16: LibRed's read of a chained memo just after ACE's `UPDATE` of it in an open transaction waits for ACE to let the old chain's first page go and reads the committed value; ACE's `UPDATE` of a chained memo LibRed is reading in a statement is refused with 3202, and goes ahead once LibRed has let its byte go; LibRed's `UPDATE` of a chained memo ACE has just read waits for ACE's read byte to go, and goes ahead.
-
-**What LibRed does with page locks.** A registered user (§3) that is not read-only takes the exclusive region-2 lock above on every page it writes that is already in the file — data, index, long-value, usage-map, TDEF and page 0 alike — and none on a page the global map has just given it, past the end of the file or inside it (`PageChannel.LockForWrite`): ACE writes such a page with no lock, and another user's lock on it is not met (measured: an `INSERT`'s chain written onto the pages a `DELETE` had freed, the first of them held by another handle throughout). It locks every index page from the root down to the leaf an entry is on before it adds, removes or writes the entry again, each before it reads it (`IndexTree.Descend`): the root and the leaf exclusively (`PageChannel.LockOnTheWay` — a root above the leaf joins the transaction as the file has it, so it is held and let go as a page it wrote is and no batch writes it), a node between them with the user's shared byte (`JetLockPurpose.IndexNode`, the transaction's, as a referenced key's byte is), on top of which a write of the node takes the exclusive lock; a node's byte refused is ACE's 3624 after one round. An `UPDATE` of a row moved out of its page writes the page holding its pointer with the page the row is on, as ACE's does. An `UPDATE` locks and writes what ACE's does (above), for each row it matches, by the columns its `SET` names — which the engine passes to `Table.Update` as the columns set, with every matched row, its values changed or not, and which a caller of the Core API passes the same way: the row's data page, locked first and written though the row comes out as it was (`RowInserter.Update`, a `WritePage` that says the page is written whatever it holds), a long-value column set written again, then each index on a column set, in index order — the path to the row's entry locked and its leaf written as it is (`IndexTree.RewriteEntry`), and after every such index the entries whose keys changed moved — and a key counted as moved in each, on the definition page as the statement ends (below). So a statement setting a row to the values it holds writes its pages and moves its slot by one, on an exclusive open and off Windows too, and after the same `UPDATE`s the file is byte for byte ACE's. A referenced key set, changed or not, is held to its relationship's rule, and a foreign-key column set is checked, by the engine, as ACE holds them (above). Not as ACE's: an `UPDATE` through a join whose `SET` reads the other table takes that table's read byte alone, where ACE opens it for writing and locks each joined row's page there for the moment it reads it. ACE locks page 0 so too, as a statement raising the format version does (below). LibRed writes the table's version properties as ACE does (`SchemaEditor.DeclareMinimumVersion`) and locks page 0 after the pages they take, where ACE locks it (`PageChannel.RaiseFormatVersion` leaves the lock to the caller, or to the commit): after the same statements — `CREATE TABLE`, `ADD COLUMN` and `ALTER COLUMN` with a `BIGINT` or `DATETIME2` column, of a plain table and of one with a `MEMO` — the file is byte for byte ACE's, and an `ADD COLUMN`'s and an `ALTER COLUMN`'s locks are ACE's in ACE's order. Inside a transaction LibRed writes page 0 with the `COMMIT`, not about 500 ms after the statement, and does not lock MSysObjects' usage-map page there. Inside a transaction the lock is taken when the page is first written, before its committed image is read as the commit's baseline, and held until the commit's batch has ended with its slot write — for a statement on its own, whose commit is left waiting to be written, until that batch is written (§5) — or until the transaction, or the savepoint frame that first wrote the page, is rolled back. A page written with no transaction open is locked and released within its one-page batch. Each connection is a user, with a lock-file handle of its own, so a page one connection of a process holds refuses another connection of the same process as it refuses another process: at the statement, after the retries, with 3218 — and no longer at `COMMIT`. The commit-time comparison of each page with the image it was derived from stays, as the check between connections that take no locks (off Windows, or with no lock file). A refused lock is retried as §7 describes, and then refused with ACE's 3218 text — but for the data page with room a row is to go on (`RowInserter.FindPageWithRoom`, an `INSERT`'s and a moved row's): that is tried once (`JetLockPurpose.RowPlacement`), and refused, passed over with its free-space bit left set for the next page with room or an appended one, as ACE's is (above). A page is read from the file as its lock is newly taken (`PageChannel.ReadUnderLock`), whatever the connection had cached of it and whatever the commit slots say, and the write is derived from the page as read, as ACE's is (§6): every writer locks a page before it reads the bytes it changes — a usage map's bit, a long-value page's rows, an index leaf's neighbour, a counter kept through a rollback — or, where ACE takes no lock on a page it leaves as it is, looks first and then locks and reads again before it changes it. A row an `UPDATE` or `DELETE` read before its page was locked is read again under the lock when the page so read is not the one the connection had (`Table.LockRow`), and the engine evaluates the statement's `WHERE` and `SET` on the row as read: one that no longer matches an `UPDATE` is passed over, its page let go and nothing counted, and a `DELETE` deletes the row as it now is; one another user deleted fails an `UPDATE` with ACE's 3197 and is counted by a `DELETE`, which writes nothing for it. No statement is run again. Measured against ACE 16: each refuses the other's page with 3218, goes ahead once the other lets go, and neither loses the other's change on that page.
-
-**MSysObjects' definition page once a session has written a system table.** A session that has added or removed a row of a system table — `CREATE TABLE` (one rolled back too), `DROP TABLE`, `CREATE VIEW`, `CREATE PROCEDURE`, `DROP VIEW`, `SELECT … INTO`, `ALTER TABLE … ADD CONSTRAINT` or `DROP CONSTRAINT` (a foreign key, a `CHECK`) — treats MSysObjects' definition page (page 0's catalog pointer: page 2 in a file ACE creates) differently for the rest of its life. A session that has not does not: one whose `CREATE TABLE` failed (3010), or that has only run `CREATE INDEX`, `DROP INDEX`, `ALTER TABLE … ADD COLUMN` (with a `DEFAULT`, or of type `BIT`, too), `ALTER COLUMN`, `DROP COLUMN`, an `EXECUTE` of a stored `INSERT`, and `INSERT`, `UPDATE` and `DELETE` statements; nor is a session by what an earlier session did. From then on:
-
-- A statement that adds or removes a row — an `INSERT` of one row or more, from `VALUES` or a `SELECT`, a `SELECT … INTO`, an `EXECUTE` of an action query; a `DELETE` going row by row, one with a `WHERE` or one with none on a table that is a relationship's parent or has a `CHECK` — an `UPDATE` through a join (writing one of its tables or both) or cascading to another table, and every catalog design change (`CREATE`/`DROP` of a table, view, procedure or index, `ADD`/`DROP CONSTRAINT`, `ALTER COLUMN`, `DROP COLUMN`, and an `ADD COLUMN` with a `DEFAULT` or `NOT NULL`, or to a table that has a `MEMO` column in an ACE 12 file or is in an ACE 14 or later file; below), takes the exclusive page lock on page 2, reads it and writes it in its batch, **though no byte of it changes**. An `INSERT` locks it after the table's data and index pages; the write and the unlock come with the statement's deferred batch (§5). An `UPDATE` through a join locks it after the rows' data, index, map and page-1 locks, just before its last lock of the TDEF page; a cascading `UPDATE`, and one through a join setting columns of both tables, after both tables' data and index pages, its last lock. A `DELETE` going row by row locks it once, after every row's data and index pages and the locks of the table a relationship reaches, just before its one lock of the table's TDEF page — one row or many. A design change locks the table's catalog row's page before its definition page (`ADD`, `ALTER` and `DROP COLUMN`, `CREATE` and `DROP INDEX`), and page 2 after the definition page, last (`CREATE` and `DROP INDEX`, `DROP COLUMN`, `ADD COLUMN … NOT NULL`, an `ALTER COLUMN` of a table with no `MEMO` column, an `ADD COLUMN` in a version-3 file) — but an `ADD COLUMN` or an `ALTER COLUMN` of a table that has a `MEMO` column in a version-2 file locks it after the catalog row's page (and an `ALTER COLUMN`'s data pages) and before the definition page; it writes and lets it go inside the statement — one that changes nothing, an `ALTER COLUMN` to the column's own type, too: no page differs after it but the slot is one higher, where the same statement in a session that has written no system table writes nothing. Not: an `INSERT` or a `DELETE` that touches no row, an `INSERT` refused at a unique index, an `UPDATE` in place (its primary key changed included), an `UPDATE` that reads another table — in a subquery (`… WHERE Id IN (SELECT Id FROM U)`), or the parent its foreign key's check reads — which takes that table's read byte only, a `DELETE` with no `WHERE` of a table with no relationship or `CHECK`, and an `ADD COLUMN` with no `DEFAULT` and no `NOT NULL` that the version rule below does not select (a Jet 4 file's, an ACE 12 file's table with no `MEMO` column), whatever it adds (`BIT`, `BYTE`, `TEXT`, `DOUBLE`, `LONG`, `MEMO`, `LONGBINARY`). An `UPDATE` through a join takes the same table locks as one with a subquery — the written table's read byte, region 6 and region 5, the other table's read byte — so it is the join itself that rewrites, not a lock.
-  - **Whether an `ADD COLUMN` that stores no property rewrites page 2 depends on the file's format version** (page 0, offset 0x14), whatever column is added — the version the file has once the statement has raised it: an `ADD COLUMN … BIGINT` of a table with no `MEMO` column in a version-2 file raises the byte to 5 and locks page 2 last and writes it, as the version-5 row below has it:
-
-    | Version byte | File | Plain table | OLE-only table | Table with a `MEMO` column |
-    |---|---|---|---|---|
-    | 1 | Jet 4 `.mdb` | no | no | no |
-    | 2 | ACE 12 `.accdb` | no | no | yes |
-    | 3, 5, 6 | ACE 14, 16, 17 (a file raised by a calculated, `BIGINT` or `DATETIME2` column) | yes | yes | yes |
-
-    In a version-2 file a table with only `TEXT` columns, one with an OLE column beside a `TEXT` column, and one that once had a `MEMO`, OLE or `LONG` column dropped do not rewrite it; adding the first `MEMO` to a table does not, and once it has gained one the next `ADD COLUMN` does, while another table's `ADD COLUMN` after a `MEMO` table's is unaffected. In a version-3 file every table rewrites it, a table just created, a calculated-column table, a hyperlink column's table, a `MEMO WITH COMPRESSION` and a table whose `MEMO` was dropped included. Rows, a primary key, a prior `ALTER COLUMN`, an existing column with a `DEFAULT`, and whether the table was created in the session are not factors. A column that stores a property (`NOT NULL`, `DEFAULT`) rewrites it in a version-2 file and in a version-1 (Jet 4) file alike; in the Jet 4 file, on a table with no `MEMO` column, a plain `ADD COLUMN … LONG` did not, and `CREATE INDEX`, `DROP COLUMN`, an `INSERT` and the close did. In a version-2 file the lock falls after the catalog row's data page is locked and read, before the table's TDEF page is write-locked — an `ADD COLUMN … BIGINT` of a `MEMO` table that raises the file to 5 included; in a version-3 file after the TDEF page, a `MEMO` table's included; either way the batch writes page 2, the catalog row's page and the TDEF page. The catalog row (`MSysObjects`) of a table with a `MEMO` column changes in `DateUpdate` alone across the statement, as that of a table with none does, and its `LvProp` blob is unchanged, so the rewrite is not a property write. Why the format version and a `MEMO` column decide it is not known.
-- Inside an explicit transaction the statements do not lock it; the `COMMIT` locks, reads and writes it with the transaction's other pages, and lets it go with them — after **any** statement that opened a table, not only those above: an `UPDATE` in place, of a key, with a subquery, through a join, of a child's foreign key; an `INSERT`, one refused at a unique index or by a missing parent too; a `DELETE`, one matching no row or refused by a relationship too; a `SELECT` alone. Where the transaction wrote nothing else the `COMMIT`'s batch is page 2 and then the slot. A `COMMIT` with no statement run in the transaction, and a `ROLLBACK`, do neither.
-- Which statement on its own rewrites it follows what it writes, not what it opens: an `UPDATE` of a referenced key that finds no child — a relationship with no cascade and one with `ON UPDATE CASCADE` alike — an `UPDATE` through a join and an `INSERT … SELECT` matching no row do not; a cascading `UPDATE` that writes a child row does, locking it after the first parent row's children are written and before the next parent row.
-- The **close** locks page 3 (MSysACEs' definition page, page 0's ACEs pointer), page 2 and page 1 in that order, reading each, probes the other users' group-0 bytes (§3), and writes pages 1, 2 and 3 in one batch between two slot writes. Its slot moves by one though nothing else changed, so another user sees a commit. Pages 2 and 3 are written unchanged; page 1 carries the bits of the session's unused shared-reservation pages back into the free map ([page-05](page-05-usage-maps.md)), its only change, so a session that has created a table changes it. A session with nothing to give back — a `CREATE VIEW` alone; a `CREATE VIEW`, an `UPDATE` and a `DROP VIEW` — locks pages 3 and 2 only, with no lock of page 1 and no probe, and writes pages 2 and 3 between the two slot writes. A session that never wrote a system table writes neither page 2 nor page 3 at close: one that only read, updated rows in place or inserted into pages it had makes the two unlocks of §3 and nothing else, its slot unmoved; one that reserved a run locks page 1, probes, and writes page 1 and then the slot.
-- Another user holding page 2 — its shared byte, or the whole window — refuses none of this: the statement, the `COMMIT` and the close go on at once (in under 3 ms, so without the retries of §7) and with no error, and the batch goes out without page 2. An `INSERT` tries page 2 once, is refused, and writes its batch without it; nothing of it is kept for later — the session's next `UPDATE` in place writes its data page alone, and its next `INSERT` locks page 2 as any does. The close tries page 2 once and, refused, writes pages 1 and 3 without it. Page 1 held at close, by contrast, is tried 21 times (one round, about 2.2 s, with no probe), after which the close writes pages 2 and 3 without it; a session that wrote no system table and has a run to give back tries page 1 the same one round and then writes nothing.
-
-**What LibRed does with MSysObjects' definition page.** A registered user that is not read-only does the same, from its first row added to or removed from a system table, one rolled back included (`RowInserter` → `CatalogRewrite.RowAddedOrRemoved`): every statement that then adds or removes a row (`RowInserter.Insert`, and `RowInserter.CountRemoved` — a `DELETE` with no `WHERE` that empties the table at once goes through neither), writes two tables (a cascade, an `UPDATE` through a join setting columns of both: write locks on two tables in the statement's frame, `PageChannel.LockTable`), updates through a join (`Table.BeginUpdate`, once its rows are written: as the statement ends, `CatalogRewrite.UpdateThroughJoin`), or changes a table's design (`SchemaEditor.DesignTable`; `ADD COLUMN` only when it stores a property — a `DEFAULT`, `NOT NULL` — or by the version rule above: version 3 and later always — the version once the statement has raised it — version 2 when the table has a `MEMO` column, version 1 never for that reason) locks page 2 exclusively and has its batch write it as the file has it (`CatalogRewrite`). A table a statement only reads — a subquery's, a foreign key's parent — counts for nothing, as ACE's. Inside an explicit transaction it is locked and written at `COMMIT` instead, with the transaction's other pages, and not at all on a rollback — and there after any statement that opened a table, to read it, changing a row in place, touching none or failing, as ACE's `COMMIT` does (`CatalogRewrite.TableLocked`: a table locked by a statement inside a transaction its caller opened); a transaction no statement ran in writes nothing. Its close locks MSysACEs' and then MSysObjects' definition pages and writes them in one batch with whatever the close gives back of page 1 (`CatalogRewrite.Close` around `PageAllocator.ReturnReleasedPages`). Each of these locks is tried once (`JetLockPurpose.CatalogRewrite`): refused, the page is left out of the batch and the statement, the `COMMIT` or the close goes on, as ACE's does. Measured against ACE 16: ACE's `INSERT` in such a session beside another handle's hold of page 2 — LibRed's open transaction that created a table holds no definition page before its `COMMIT`, as ACE's holds none — returns at once and its row is there after; LibRed's `INSERT` in such a session made while ACE's holds page 2 after its own returns at once, and each reads the other's row. It lets page 2 go with the statement's other page locks, when the batch that waits is written (§5), as ACE does. Where it falls: an `INSERT` locks page 2 after the row and its index entries, and an `UPDATE` through a join after its rows' pages, as ACE's do; a cascade, and a join setting columns of both tables, as the statement ends, after both tables' pages, as ACE's do; a design change writes the table's catalog row before its definition page (`SchemaEditor.WriteTdef`), locks the definition page — and each catalog table's it counts rows on — as the statement ends, after the row, index and map pages it writes, and inside a transaction at `COMMIT` (`PageChannel.LockAtCommit`: the page is the transaction's in its overlay until then, a catalog table's counting put on the page as the file has it when it is locked), and page 2 after them, as ACE's do; an `ALTER COLUMN` locks the catalog row's page and then the pages of the rows it lays again before the map page of an index it rebuilds; a design change reads its table's first row once it has the design lock, taking the shared byte of its chained long values (`SchemaEditor.DesignTable`); a relationship dropped — by `DROP CONSTRAINT` or with its child table — takes the parent's design lock too; a table the transaction holds the design lock of takes no further table lock (`ConnectionLocks.LockTable`), so a calculated column's rows are laid again, and an `INSERT` made, under the region-4 window alone; a usage-map page is locked only when a bit of it changes (`UsageMap.SetBit`); an `ADD COLUMN` that rewrites it, and an `ALTER COLUMN`, of a table with a `MEMO` column in a version-2 file locks it between the catalog row's page and the definition page, as ACE's do (`SchemaEditor.LocksCatalogBeforeDefinition`); a row-by-row `DELETE` locks it once, after every row's data and index pages, and then the TDEF page once for the counts of all its rows, as ACE's does, one row or many, and an `INSERT` of several rows the same — page 2, then the definition page of a table with no AutoNumber, once after its last row (`PageChannel.CountAtStatementEnd`, written as a statement on its own commits, and inside a transaction at its `COMMIT`); a `DELETE` takes each row's data page, and the usage-map page its free bit is on, before the row's index entries and those before its long values (`RowInserter.Delete`), row after row, and a cascade the parent row before the rows a relationship reaches from it, each parent row's children before the next parent row (the engine's order, `CascadeDelete`), as ACE's do; the tables a cascade reached are counted first, in the order it reached them, then page 2 is locked, then the statement's own table is counted, as ACE's cascading `DELETE` locks them (`PageChannel.WriteCounts`); an `ADD COLUMN` of a `MEMO` or OLE column writes the table's usage-map page before the catalog row's page and the definition page, as ACE locks them. After the same `INSERT`s and `DELETE`s — one row and several, a cascade, ones refused part-way, one in a transaction — the file is byte for byte ACE's. Where it differs: a `DELETE` giving pages back locks page 1 as each row's chain goes, where ACE locks it once, after the definition page; a cascading `UPDATE` locks page 2 as the statement ends, where ACE locks it after the first parent row's children; a `COMMIT` locks the definition pages it counts on and then page 2, where ACE's order among them follows no rule found — the catalog tables' definition pages among them, which LibRed locks in the order it first wrote a row of each. After the same design changes, each on its own and each in a transaction, the file is byte for byte ACE's but for the dates of the catalog rows. Where a design change differs: LibRed takes a relationship's parent's design lock before the catalog rows where ACE takes it after them, takes no read byte of a view's source table and does not open MSysComplexColumns for a view or a relationship; an `ADD COLUMN … COUNTER` to a table with rows locks the catalog row's page first where ACE locks the data page and the definition page first; an `ALTER COLUMN` reads every row's long values, taking each chain's shared byte, where ACE takes the first row's alone; a `DROP INDEX` in a transaction locks the table's usage-map page at the statement where ACE's `COMMIT` does; the pages are let go in the order they were locked where ACE lets them go in reverse; a failed `ADD CONSTRAINT … FOREIGN KEY` is refused before its catalog rows are written, so no count of them stays, and a design change refused deeper writes no definition page at `COMMIT`; a failed `DROP CONSTRAINT` has the `COMMIT` rewrite page 2 where ACE's does not; a `ROLLBACK` writes MSysObjects' and MSysACEs' kept counts and page 1 at once where ACE's writes nothing; a `DROP TABLE` inside a transaction clears the dropped table's usage-map records where ACE leaves them; `ALTER COLUMN` from `COUNTER` to `LONG` lays no row again and rebuilds no index where ACE does both, and to `COUNTER` of a table with rows goes ahead where ACE refuses it (3259). A rename (`ALTER TABLE … RENAME TO`, which ACE's SQL does not have) locks and writes what DAO's rename does: the catalog row's page, MSysObjects' index page and the table's definition page as it is, inside a transaction at `COMMIT` (`SchemaEditor.RenameTable`). Beside another user's hold of a page (above): the table's definition page at a `COMMIT`, and a catalog table's definition page, as ACE's — 3218 after one round with the transaction left open, and tried once; but a statement on its own refused the table's definition page fails with 3218 after its round, where ACE's returns with no error having changed nothing, and one refused the catalog row's page fails with 3218 after one round, where ACE's goes on without that page or, storing a property, fails after two. Page 2's lock and a statement's lock for its counts are each tried once, so their order between two users makes neither wait. LibRed's close locks and writes page 1 only when it has pages to give back or a released map to merge, as ACE's does; a statement refused page 2 keeps nothing of it for a later batch, as ACE's keeps nothing. A connection that is no Jet user — exclusive, off Windows, no lock file — takes none of these locks and writes none of these pages.
-
-**What LibRed does with table locks.** A registered user takes the table locks of the table above on the table's TDEF page:
-
-- every table a statement reads — every table it opens for its rows, not the catalog tables LibRed reads for itself — its shared byte in region 4, held for the statement and released when it returns, a writing statement's source tables included; every table it writes — an `UPDATE`'s and a `DELETE`'s target before a row is read, whether or not one is then written — that and, under a momentary exclusive lock in region 6, its shared byte in region 5, held inside a transaction until the outer `COMMIT` or `ROLLBACK`, through a failed statement and a nested transaction's rollback, as ACE holds them;
-- a query's read bytes, inside a transaction or not, are handed to its result as the statement returns (`JetDatabase.HandBackResult`, reported to by the engine's `ResultSet.HandedBack`) and held until the enumeration reading its rows is disposed — an ADO reader's close — whether it has read all of them or some, through the connection's later statements, as ACE's reader holds them from `ExecuteReader` to its close; rows enumerated more than once, the enumerations interleaved, are held until the last of them is disposed (`OpenResult.BeginReading`). A result has no close of its own: one no enumeration of which has begun when the connection's next statement begins lets them go then (`ConnectionLocks.StatementBegins`), and its rows, read after that, are read as the Core API reads, each enumeration under locks of its own — where ACE's reader, never read, holds them to its close; `ExecuteNonQuery` of a query keeps none, and closing the database lets every one go. When a transaction that wrote the result's table ends — a statement's own, or the user's, committed or rolled back — the table-write byte stays with the result and goes after its read byte as the result lets go (`ConnectionLocks.TransactionEnded`), as ACE's does. A rollback closes the results handed back inside the transaction, or the nested transaction, it rolls back (`ConnectionLocks.RolledBack`): their locks go at the rollback and their next row fails with ACE's *"Catastrophic failure"*; one handed back before it began, or in the transaction around it, is left open, as ACE's is;
-- **the Core API outside a statement is DAO's recordset.** A table read through it — a read, an index seek or a scan, in a transaction or not, and a query's rows read again after their result let go — is a read-only recordset opened for that read or enumeration and closed as it ends: it takes the table's shared byte in region 4 from its first row to its end or disposal, and nothing in regions 5 and 6, as a DAO read-only table-type or snapshot recordset holds the byte from `OpenRecordset` to `Close` (`Table.LockForRead`); refused, the byte is retried one round and fails with 3008, as `OpenRecordset` does; a byte newly taken reads the table's TDEF page from the file, as a statement's does. A rollback closes an enumeration begun inside the transaction it rolls back — its byte goes at the rollback and its next row fails with ACE's 3420, *"Object invalid or no longer set."* — and leaves one begun before the transaction open, as DAO's `Rollback` does its recordsets (`ConnectionLocks.RolledBack`). A row written through it (`Table.Insert`, `Update`, `Delete` on a table opened by `JetDatabase.OpenTable`) is an updatable table-type recordset opened for the write — `AddNew`, or `Edit` or `Delete` of the row, and `Update` — and closed after it: the table's locks for writing, held for the write, which runs in a transaction of its own, or to the end of the caller's transaction, as a recordset's inside a workspace transaction are; refused, each after one round, the region-4 byte with 3008, the region-6 lock with 3009 and the region-5 byte with 3008, naming the table (`TableUse.Write`); the row's own page refused with 3218; a chained long value it replaces locked at the write, where DAO locks it at the field's assignment, and let go with the deferred write, as DAO's is. The write itself waits to be written as a recordset's `Update` does (§5): rows written one after another with no transaction open go out as one batch, and a read through the Core API — a recordset opened — writes what waits first. `JetDatabase.BeginInsert`, `Table.BeginUpdate` and `Table.BeginDelete` are not recordset calls: they are the opens an `INSERT`, an `UPDATE` and a `DELETE` statement make of their target, and are refused as those statements are (§7). A read made while a result of the connection whose reading has begun holds the table's byte — each key sought and each row fetched for a handed-back result's rows — is covered by that result and takes nothing of its own (`ConnectionLocks.ResultReading`): the byte is held from the result's first read to its disposal, and a read under it still going on then does not keep it;
-- `ALTER TABLE` in every form, `CREATE INDEX`, `DROP INDEX` and `DROP TABLE`: region 4 exclusively, on the table they name (and on a foreign key's referenced table); `CREATE TABLE`: region 4 exclusively on the new table's TDEF page once allocated, and `MSysComplexColumns` opened for writing. Held as the read and write locks are: a lone statement's go when it returns, as ACE's DDL locks do; inside an explicit transaction they are held until `COMMIT` or `ROLLBACK`, as ACE holds them (above).
-
-A read-only user's `SELECT`, open reader and long-value reads take exactly the locks a read-write user's take, with the same lifetimes, in ACE and in LibRed. ACE's read-only user's `UPDATE`, `DELETE` and `INSERT` open their target as a read-write user's do — the read byte (twice for an `UPDATE` and a `DELETE`), the region-6 lock and the region-5 byte — and then fail, with **3073**, **3086** and **3073**, letting the bytes go, inside a transaction at its end; beside another user's hold of the table's region-6 or region-5 window the `UPDATE` and the `DELETE` fail the same after one round, and beside its region-4 window with 3008 after two. LibRed's do the same (`Table.BeginUpdate`, `Table.BeginDelete`, `JetDatabase.BeginInsert`): the table is opened first, and the statement refused then. A lock another user holds is retried as §7 describes, and then refused with ACE's 3211 naming the table; a refused read byte in region 4 — another user holding the table for a design change — is retried two rounds when the statement opens the table for reading and one when it opens it for writing, an `INSERT`'s target (`JetDatabase.BeginInsert`), as ACE's are, and refused with ACE's 3008; a refused region-6 lock or region-5 byte is retried one round and refused with ACE's error for the statement (§7) — an `UPDATE`'s with 3073 and a `DELETE`'s with 3086 for either, an `INSERT`'s with 3211 for region 6 and 3008 for region 5 (`TableUse`, `Table.BeginUpdate`, `Table.BeginDelete`); a write through the Core API's, a recordset's, with 3009 for region 6 and 3008 for region 5; a parent row's child table's with those two and the empty name (above: *Foreign keys*); `CREATE TABLE`'s open of MSysComplexColumns with an `INSERT`'s errors, naming the table being created, as ACE's are (§7). A complex column's flat table, written by a statement, is opened as a recordset opens it — what ACE's statement meets there is not measured. As a table lock is newly taken the table's TDEF page is read from the file, as ACE reads it for every statement (§6), and the table the statement opens is the one that page then says it is (`JetDatabase.OpenTable`): a column another user added is there, and a table another user dropped, which the connection's catalog still names until its poll, is refused with ACE's 3011.
-
-Each connection is a user: one connection's table locks refuse another connection of the same process as they refuse another process — its `ALTER TABLE` of a table the other's open result, or open transaction, holds is refused with 3211 after the retries. Within one connection the lock table counts its holders — its statement, its transaction, a result being read — and takes one OS lock per window. A design change's region-4 lock is the single range of §2, its first lock of the table, as ACE's is: a calculated column added to a table with rows is validated against the catalog's definition, not by opening the table, and its rows are computed under the design lock. A statement that has opened a table to read it and then asks for its design lock has the table in use, and is refused as below — there is no upgrade in region 4.
-
-A connection's own design change of a table it has in use is refused at once with 3211, as ACE refuses it (above): while a result of its own is open on the table, after its open transaction wrote the table in an earlier statement, and — which no ACE statement does — when the statement making the change has itself opened the table to read it first. This is kept by every connection, registered or not — an exclusive open, and one off Windows — from the same record of what its statements, transaction and results hold. A result counts from its statement until its reading is disposed, or, never read, until the connection's next statement begins. An enumeration made through the Core API outside a statement counts while it is open, as a DAO recordset does, on an exclusive open as on a shared one (measured, DAO alone on the file opened exclusively: 3211 beside a read-only and beside an updatable table-type recordset, and after an `Edit` and `Update` inside `BeginTrans` with the recordset closed; recordsets opened inside the transaction fail their next move with 3420 after its `Rollback`) — a connection that is no Jet user records an enumeration of a table's rows, and not the read of one row or a seek, which takes nothing and is over as it returns; a write made through it inside a transaction counts on every connection, until the transaction ends, whether or not a statement has run in it, as a recordset's write inside a workspace transaction does. A design change made through the Core API outside every statement and transaction makes this check and takes no design lock: it runs in no transaction that could own one, where DAO's `TableDef` change takes the region-4 window for its duration. Of a transaction's table locks, none goes before the transaction ends.
-
-Measured against ACE 16 with LibRed user 1: while ACE holds a table in a transaction (an `UPDATE` in it), LibRed's `ALTER TABLE … ADD COLUMN` and `CREATE INDEX` are refused, and fail with 3211 once LibRed's retries are spent; after ACE commits both succeed and ACE reads the new column on its next statement. LibRed holding a table in a transaction (an `UPDATE` in it) refuses ACE's `ALTER TABLE`, which fails with ACE's own 3211 after about 2.2 s; after LibRed commits it succeeds, and LibRed's next statement reads the new column. ACE reading a table in a loop while LibRed adds columns to it one statement at a time: no statement of either fails, and ACE reads each new column on the statement after it. A table LibRed creates appears to ACE within its 5-second refresh, not on its next statement (ACE gave 3078 meanwhile), as one another ACE user creates does (§6); one LibRed drops is gone on ACE's next statement (3011, *"could not find the object"*). To LibRed a table another user creates appears at its poll, with 3078 meanwhile, and one another user drops is gone on its next statement with 3011, and with 3078 from its poll, as to another ACE user (§6). After a LibRed `CREATE INDEX`, ACE refuses reads of that table with 3159 until its 5-second refresh, as it does after another ACE user's (above).
-
-**What LibRed does with counters and allocation.** A registered user that is not read-only, inside a transaction (every SQL statement runs in one):
-
-- **The TDEF page.** An `INSERT` into a table with an AutoNumber (a random one, and a complex column's counter, included; not a replication id, which is no counter) locks the table's TDEF page before it reads the counters it draws from and advances, and before it touches any other page of the row — refused, retried and failed with 3218, having drawn nothing. A row-by-row `DELETE`, an emptying `DELETE`, an `UPDATE` setting an indexed column and an `INSERT` into a table with no AutoNumber lock it where they count, after the row's pages (a row-by-row `DELETE`'s and an `UPDATE`'s once, after every row's pages, counting them all in one write — `PageChannel.CountAtStatementEnd`; an emptying `DELETE`'s after the pages it gives back), tried once (`JetLockPurpose.DefinitionCounts`); refused, the rows are written or removed and the counts are left as the file has them — nothing of the TDEF page in the batch, nothing kept to write later, and the next statement on the table reads the page from the file under its lock and counts on from there, as ACE's does. An `UPDATE` counts a key moved in each index on a column it sets, the key changed or not, as ACE's does (`RowInserter.CountKeyMoved`); one that sets no indexed column, or only columns of indexes whose total reads 0 or that the row was absent from, changes no count and takes no lock on the TDEF page, as ACE's takes none. Whether a total reads 0 is read off the page as it stands at the counting, as ACE reads it off the page at the statement (above). Inside an explicit transaction none of these statements locks the page: its rows' counting stays with the transaction and its `COMMIT` locks each definition page, tried once, and counts on it as the file then has it — as ACE's statements there lock no definition page for their counts and its `COMMIT` locks each (an `INSERT` into a table with no AutoNumber, a `DELETE`, one with no `WHERE`, an `UPDATE` moving a key of a counting index). So a definition page another user holds while the statement runs and has let go by the `COMMIT` is counted on, and one held at the `COMMIT` is left as the file has it. The row count stops at 0, as ACE's does. The lock is the page write lock above, held as that is — to the end of the statement's transaction — and an AutoNumber table's, taken by the `INSERT` first, goes in an explicit transaction with the early write (below).
-- **Page 1 before the maps are read.** Every change to the global maps — reserving a new run, a look's give-backs (§3), the close's, growing a map, which comes under the lock its reservation took — locks the maps' holder page (page 1 where ACE creates them) before it reads them, through the allocator's one read of the maps. A page taken from the run the user already holds changes no map and takes no lock, as ACE's does not. The lock comes where ACE's comes: at the first page a statement needs beyond its run (an `INSERT`'s after its table locks; an `UPDATE` replacing a chain after the row's page and the old chain's first page; a `CREATE TABLE`'s first of all), and for pages given back at the look.
-- **The maps written early in an explicit transaction.** A statement that succeeds inside an explicit transaction and has changed the maps only by taking pages — bits cleared, in place — leaves those pages of the maps waiting to be written as it returns (`PageChannel.PublishAheadOfCommit`), and they are written and let go about 500 ms after it, in a batch with the slot one higher — or in the `COMMIT`'s batch when that comes first, or at a `ROLLBACK` (§5): the run it reserved is then taken for every other user, who can reserve a run of its own meanwhile. The next change to the maps in the transaction locks page 1 again and reads it as the file has it then. Maps the transaction has freed a page in, grown or converted are held to `COMMIT` as before; so are they after a statement that failed, until the transaction's next statement that succeeds. A rollback, of the transaction or to a savepoint, locks and writes nothing of the maps, as ACE's: the pages its undone writes had taken wait for the session's next look (§3), and the rest of the run stays reserved until close.
-- **The TDEF page written early in an explicit transaction.** As a statement in an explicit transaction returns — one that failed included, once its own writes are undone — every TDEF page the transaction has changed only in its counters (row count, index counts, AutoNumbers) is left waiting to be written with the AutoNumbers it has drawn (`0x14`, and the complex id at `0x1C`) and nothing else, as ACE's is, in the batch with the maps above, written and let go with it (§5); a later `INSERT` that comes while it waits finds the page held and changes the image that waits. Its row and index counts stay with the transaction. Its next lock of the page — the next `INSERT`, `DELETE` or design change on the table — and its `COMMIT` read the page again under the lock and put the transaction's counting on top of it: each counter it changed as its change added to the file's value, an AutoNumber another user drew meanwhile kept. A rollback, of the transaction or to a savepoint, writes nothing of the AutoNumbers written early. A TDEF page the transaction changed in more than its counters (a design change), and a catalog table's (whose counts every rollback keeps), are held to `COMMIT`.
-- **Read again under the lock.** As a lock is newly taken the page is read from the file, whatever the connection had cached of it, and what is drawn or counted is drawn from the page as read: the AutoNumber follows the one another user drew, the run is reserved beside another user's, and a counter is put on top of the count the file then has.
-- **Appending.** A page this user takes past the end of the file is one the global map gave it, so no other user writes it. The pages below it that it stepped over — another user's run, written or not — are never written: the one-byte write at the end of its highest new page grows the file over them, as ACE's does (§6). A failed publication cuts the file back to where it ended only while no other user has grown it further.
-
-A refused `INSERT` keeps the AutoNumber it drew, as ACE's does: the statement's rollback writes it back onto the TDEF page, in a batch of its own ending with the slot, inside the statement, ahead of the batch with the counting the failure keeps, which waits about 500 ms as ACE's does (§5, §6). (What else ACE's `INSERT` refused a locked page writes on that page is not measured; LibRed takes the row count back.)
-
-LibRed does **not**: try the other user's group-0 byte while it waits; return a row whose chained long value another user holds with that column alone failing (the read of the row fails); hold a result's table locks through the connection's next statement when the result has not begun to be read; take a row's long-value bytes at the fetch of its first column rather than as the row is read, or the first row's as the statement returns (above); look for a re-keyed parent row's children before the row's new index entry is placed (it looks after); try, in page-level mode, the two bytes ACE tries after a refused lock's retries (§3); evaluate a `CHECK` before the row's index pages and parent are locked (it evaluates it after the row is written, so a row failing its `CHECK` has taken its parents' bytes first); find a duplicate key of an `UPDATE` at the unique index's turn among the indexes (it finds it before the row is written, so ahead of a relationship whose index precedes the unique one); write a large statement on its own in several batches while it runs, or page 0 about 500 ms after a statement that raised the format version inside a transaction, as ACE does (§5); leave unread the long values of a row an `UPDATE` rewrites without naming them where the table has a `CHECK`, a calculated column, an index on the column or the column is required; open for writing, and lock row by row, the other table of a join whose `SET` reads it. Each is listed in `verification-backlog.md`.
-
-## 5. Lifetimes
+**Lifetimes**, all together:
 
 | Case | When the locks are released |
 | --- | --- |
-| Autocommit `UPDATE` / `INSERT` | page locks when the pages are written — about **500 ms** after the statement returns, or sooner as the connection's next statement on its own begins (the waiting batch, below) — and after the commit-slot write. Table bytes (regions 4/5) at statement end |
-| Long-value read lock | a statement's: about 500 ms after the statement, or at the connection's next statement — inside an explicit transaction too, not held to `COMMIT`; an open reader's, and a recordset's, on the row it has fetched: about 0.5 s after it moves to the next row or is closed (§4) |
-| An `UPDATE`'s or `DELETE`'s lock on the old chain's first page | with the statement's page locks, about 500 ms after it, autocommit; about 500 ms after the statement inside an explicit transaction too, where the data and usage-map pages it wrote are held to `COMMIT` |
-| A query's table-read byte | when its reader is closed — not before, though every row has been fetched or none; inside a transaction too, not held to `COMMIT`, and with it the table-write byte of an `UPDATE` of the table made while the reader was open, autocommit or in a transaction; at the `ROLLBACK` of a transaction the reader was opened inside, at the rollback, which closes the reader (§4) |
-| A foreign key's shared bytes on the parent's index pages | autocommit, when the statement's deferred write goes out (about 500 ms after, or at the next statement) — at once when an `INSERT` fails, and about 500 ms after an `UPDATE` that fails; in an explicit transaction, at the outer `COMMIT` / `ROLLBACK`, kept through a statement that fails and a nested transaction's rollback. The parent's table-read byte goes at once, inside the statement, after each row's lookup |
-| DAO: a dynaset recordset's table bytes (regions 4/5); a pessimistic `Edit`'s page lock | at the recordset's `Close`; when its `Update` has written the page and the slot |
-| Explicit transaction | data and index page locks and the table bytes (regions 4/5) of the tables it writes are **held until `COMMIT` / `ROLLBACK`**, and it is the data and index page locks that refuse another user's `INSERT` into the table meanwhile. Exception: an `INSERT`'s exclusive locks on the table's TDEF page and on page 1 are released about 500 ms after the `INSERT` — not at `COMMIT` — with those two pages written then (below); the TDEF page is locked again briefly at commit. A `DELETE`'s TDEF page is not held either: another user's `DELETE` beside it writes the page |
-| DDL (`ALTER TABLE`, `CREATE INDEX`, `CREATE TABLE`, `DROP TABLE`) | every lock is released inside the statement |
+| Statement on its own: page locks | with the waiting batch — about **500 ms** after the statement returns, or sooner (above) — after its slot write |
+| Statement on its own: table bytes (regions 4/5) | as it returns |
+| Long-value read byte | a statement's: about 500 ms after it, or at the connection's next statement — inside an explicit transaction too, not held to `COMMIT`; an open reader's or recordset's, on the row it has fetched: about 0.5 s after it moves to the next row or is closed (§6.5) |
+| An `UPDATE`'s or `DELETE`'s lock on the old chain's first page | about 500 ms after the statement, on its own or inside an explicit transaction, where the data and usage-map pages it wrote are held to `COMMIT` |
+| A query's table-read byte | when its reader is closed — not before, though every row has been fetched or none; inside a transaction too, not held to `COMMIT`, and with it the table-write byte of an `UPDATE` of the table made while the reader was open; at the `ROLLBACK` of a transaction the reader was opened inside (§6.1) |
+| A foreign key's shared bytes | on its own, with the waiting batch — at once when an `INSERT` fails, about 500 ms after an `UPDATE` that fails; in an explicit transaction at the outer `COMMIT` / `ROLLBACK`, kept through a failed statement and a nested rollback. The parent's table-read byte goes at once, inside the statement, after each row's lookup (§6.4) |
+| Explicit transaction | data and index page locks and the table bytes of the tables it writes are **held until `COMMIT` / `ROLLBACK`** — it is the data and index page locks that refuse another user's `INSERT` into the table meanwhile. Exception: an `INSERT`'s locks on the table's TDEF page and on page 1 go about 500 ms after the `INSERT`, with the early write (§8.3); the TDEF page is locked again briefly at commit. A `DELETE`'s TDEF page is not held either: another user's `DELETE` beside it writes the page |
+| Design change | on its own, every lock inside the statement; inside a transaction, to `COMMIT` / `ROLLBACK` (§7.4) |
+| DAO recordsets | §10.2 |
 | Idle | no locks are taken or refreshed |
 
-**The waiting batch.** A statement on its own — ACE's implicit transaction — ends with its pages unwritten and their write locks held: what it changed **waits to be written**, and ACE writes it as one batch (§6), on a thread of its own, and lets the locks go:
+### 8.3 The early write inside an explicit transaction
 
-- when the **wait is over**: 505 to 518 ms after the statement returned, by default. The wait is the engine setting `FlushTransactionTimeout` (500 ms; as the session property `Jet OLEDB:Flush Transaction Timeout` set to 1500, the batch went out 1511 ms after); with that 0 it is `SharedAsyncDelay` (50 ms: 60 ms after; set to 1000, 1013 ms after). With `ImplicitCommitSync` on (`Jet OLEDB:Implicit Commit Sync`) nothing waits: the page and the slot are written inside the statement, before its table locks go. An exclusive connection waits the same 500 ms;
-- or sooner, as **the connection's next statement on its own begins** — of any kind: an `UPDATE`, a `SELECT`, a `SELECT` of no table, one of a missing table that then fails, a reader opened, a design change, SQL's `BEGIN TRANSACTION` — before that statement takes its first lock, in a batch of its own;
-- or at the connection's **`COMMIT`**, in the `COMMIT`'s own batch with the transaction's pages (one pair of slot writes), an empty transaction's `COMMIT` included; at its **`ROLLBACK`**, after the transaction's own locks have gone; and at its **close**, before its user bytes go.
+About 500 ms after an `INSERT` into an AutoNumber table inside an explicit transaction, while the transaction is
+still open, ACE writes one batch:
 
-It is **not** written by the OLE DB API's `BeginTransaction`, by a statement inside a transaction (an autocommit `UPDATE`, then a transaction's `UPDATE` at once: the first's page went out 511 ms after it, the transaction still open), by a nested transaction's rollback, or by another connection of the process, which has a wait of its own.
-
-The wait starts when something comes to wait with nothing waiting, and **starts again each time a page joins** what waits: an autocommit `UPDATE`, then a transaction's `INSERT` 264 ms later whose early write (below) joined it, went out as one batch 513 ms after the `INSERT`. A statement that adds no page — a transaction's `UPDATE`, whose pages are held to `COMMIT`, or an `INSERT` drawing from a definition page that already waits — does not start it again, and a lock that only waits to be let go (below) starts it when nothing waits and never again.
-
-A transaction that changes a page which waits — an autocommit `UPDATE` of a row, then a transaction's `UPDATE` of another row of the page — takes no lock call for it, and when the wait is over the page is written **as the statement on its own left it**, without the transaction's change; its lock stays, the transaction's now, to `COMMIT` or `ROLLBACK`.
-
-**What waits with it.** The long-value locks of a statement — the shared byte a read took on a chain's first page, an `UPDATE`'s or `DELETE`'s shared byte and upgrade on the old chain's — in a transaction too, where `COMMIT` and `ROLLBACK` let them go at once when they come first; the byte of the row an open reader has moved off or closed on; a foreign key's shared bytes of a statement on its own, an `UPDATE` that failed included (its pages go at once, the byte 511 ms after) but not an `INSERT` that failed (at once); and the early write of a transaction (below). The table bytes never wait: they go as the statement returns.
-
-**A large statement on its own** does not wait to its end: an `UPDATE` of 65,536 rows on 7,282 pages wrote 22 batches of 18 to 393 pages while it ran, each locked, written between its slot writes and let go, and only the last 512 ms after it returned; an `INSERT … SELECT` the same. Inside a transaction nothing is written before `COMMIT`.
-
-**DAO.** A recordset's `Update` (or `Delete`) with no workspace transaction waits the same way, about 510 to 530 ms. A `MoveNext` or a field read does not write it; a second recordset's `Update` joins it — one batch, the wait started again — and so do seven `AddNew`/`Update` in a row, one batch 510 ms after the last; `OpenRecordset` and `Database.Execute` write it first, as a statement on its own does; `CommitTrans` writes it in its batch.
-
-**Not every wait ends.** Some statements' batches are not written when their wait is over: they stay, locks held, until the connection's next statement, `COMMIT` or close writes them — another user refused 3218 meanwhile after its retries. With an `UPDATE` every 0.7 s on one connection, 16 of 48 stayed so, two in a row each time; every 1.06 s, 10 of 59, singly; every 6.7 s, none of 18; a single statement after a second's pause, none. No call ACE makes differs before one that stays, and it does not depend on another user's commit, on the 5-second read of the slots, or on which thread writes: what decides it is not known.
-
-**The early write inside an explicit transaction.** About 500 ms after an `INSERT` into an AutoNumber table inside an explicit transaction, while the transaction is still open, ACE writes one batch:
-
-- the table's TDEF page, carrying **only the AutoNumber counter** (`0x14`, the id drawn — a random AutoNumber's count too) and, for a table with a complex column, **the complex id** (`0x1C`) — the row count (`0x10`) and the index entry counts are not written until `COMMIT`;
+- the table's TDEF page, carrying **only the AutoNumber counter** (`0x14`, the id drawn — a random AutoNumber's
+  count too) and, for a table with a complex column, **the complex id** (`0x1C`) — the row count (`0x10`) and the
+  index entry counts are not written until `COMMIT`;
 - page 1, when the statement reserved a run (its bits cleared) or grew the free map's record — and not otherwise;
-- its slot, one higher (`00 00` around a two-page batch, as §6).
+- its slot, one higher (`00 00` around a two-page batch, §8.1).
 
-No data, index, long-value or usage-map page is written early, and no page is appended. INSERTs about 2 s apart are written one batch each; three back to back are written in one batch, carrying the counter as the last left it — about 500 ms after the first: an `INSERT` 300 ms after another found the definition page still held, took no lock and did not start the wait again. A `COMMIT` that comes before the wait is over writes the definition page and page 1 in its own batch, and a `ROLLBACK` writes them at once. An `INSERT` that fails inside the transaction — a value too long for its column — writes the same about 500 ms after it: the TDEF page with the AutoNumber it drew, the page let go (another user's `INSERT` then draws the next). One that names its AutoNumber value and fails at the primary key writes that value as the counter, as ACE's explicit values set it (LibRed's do not lower it). A transaction that only `UPDATE`s writes nothing early — one moving a key of a counting index too: its statement locks the data page and the index path, no definition page, and the `COMMIT` locks the definition page and writes it; an `INSERT` into a table with no AutoNumber, and a `DELETE` with no `WHERE`, lock theirs at `COMMIT` the same. A statement refused inside the transaction that is no `INSERT` into an AutoNumber table writes nothing early: a `DELETE` refused by a relationship at its first row and an `UPDATE` refused by a duplicate key let their pages go and leave nothing for the `COMMIT`; a `DELETE` refused at a later row leaves the counts it keeps (§6), which the `COMMIT` writes on the definition page. A `DELETE` writes no TDEF page early, nor holds it; a `DELETE` that reserved a run writes page 1 alone, about 500 ms after it, and the pages it frees are given back at close (page-05 §9.1).
+It then lets the TDEF page and page 1 go. No data, index, long-value or usage-map page is written early, and no page
+is appended.
 
-`COMMIT` then writes one batch: the pages appended first, then the TDEF page's row count and index counts, the data, index and usage-map pages, and the slot. It writes the TDEF page as the file has it then: an AutoNumber another user drew meanwhile stays, and the transaction's row count change is **added** to the count the file then has — another user's `DELETE` beside the open transaction took a 400-row table's count to 399, and the `COMMIT` of the transaction's one `INSERT` made it 400, of its one `DELETE` 398. `ROLLBACK` writes nothing and locks nothing: what is left of the run stays taken in page 1 until close, the pages the undone writes took are in no map until the session's next look gives them to the free map (§3) — the next statement on its own, the next `COMMIT`, or the close — and the file is left as it was but for the AutoNumbers drawn — the transaction's, and another user's meanwhile — and the slot (§4).
+- `INSERT`s about 2 s apart are written one batch each; several back to back are written in one batch, carrying the
+  counter as the last left it, about 500 ms after the first: an `INSERT` made while the definition page still waits
+  takes no lock and does not start the wait again.
+- A `COMMIT` that comes before the wait is over writes the definition page and page 1 in its own batch, and a
+  `ROLLBACK` writes them at once.
+- An `INSERT` that fails inside the transaction — a value too long for its column — writes the same about 500 ms
+  after it: the TDEF page with the AutoNumber it drew, the page let go (another user's `INSERT` then draws the next).
+  One that names its AutoNumber value and fails at the primary key writes that value as the counter, as ACE's
+  explicit values set it.
+- A transaction that only `UPDATE`s writes nothing early — one moving a key of a counting index too: its statement
+  locks the data page and the index path, no definition page, and the `COMMIT` locks the definition page and writes
+  it; an `INSERT` into a table with no AutoNumber, and a `DELETE` with no `WHERE`, lock theirs at `COMMIT` the same.
+- A statement refused inside the transaction that is no `INSERT` into an AutoNumber table writes nothing early: a
+  `DELETE` refused by a relationship at its first row and an `UPDATE` refused by a duplicate key let their pages go
+  and leave nothing for the `COMMIT`; a `DELETE` refused at a later row leaves the counts it keeps (§8.5), which the
+  `COMMIT` writes on the definition page.
+- A `DELETE` writes no TDEF page early, nor holds it; a `DELETE` that reserved a run writes page 1 alone, about
+  500 ms after it, and the pages it frees are given back at close ([page-05 §9.1](page-05-usage-maps.md)).
+- A statement that raises the format version writes page 0 alone about 500 ms after it (§7.4).
 
-**Another user beside the open transaction** (a second ACE process, after the early write): its `INSERT` into the same table is refused with 3218 after about 2.2 s, having drawn the next AutoNumber, which its refused batch writes with the TDEF page and the run it reserved in page 1; its `DELETE` of a row elsewhere in the table is refused with 3218 too where the table has an index; on a table with no index, its `DELETE` of a row on a page the transaction has not written goes ahead, writing the TDEF page's row count, beside a transaction that has inserted a row or deleted one; its `UPDATE` of an unindexed column of a row on a page the transaction has not written goes ahead.
+### 8.4 `COMMIT` and `ROLLBACK`
 
-**Another connection in the same process** behaves as another process does. Two OLE DB connections, each in a transaction, inserting into one AutoNumber table with a unique index, the second straight after the first: the second's `INSERT` draws the id after the first's and is refused with 3218 after the retries — 2.2 s, or 2.7 s when the first's deferred write falls inside them; the first commits; the second, rolled back or committed with nothing, draws the next id again. An autocommit `INSERT` beside the open transaction is refused the same. Two transactions updating different rows of one data page, moving keys in one index leaf, or updating one row: the second's `UPDATE` is refused with 3218 after about 2.2 s, and goes ahead once the first has committed; updating rows on different pages of a table, an unindexed column, both go ahead and both commit. A page a nested transaction wrote and rolled back is let go at that rollback — another connection's `UPDATE` of it goes ahead — while a page the outer transaction wrote stays held. Two transactions each creating a table: the second's `CREATE TABLE` is refused with 3218. Another connection's `DELETE` of a parent row whose child the open transaction inserted is refused with 3218 after about 2.2 s, by the child's shared byte on the parent's index page (§4). Two connections writing in turn with no transaction wait for each other's deferred write, about 540 ms, and go ahead.
+**`COMMIT`** writes one batch: the pages appended first, then the TDEF page's row count and index counts, the data,
+index and usage-map pages, and the slot. It writes **every page the transaction changed**, a page a later statement
+put back as it was included: `BEGIN`, an `UPDATE` of a row, an `UPDATE` setting it back, `COMMIT` writes the row's
+data page and the slot. It locks each definition page it counts on and writes it as the file has it then: an
+AutoNumber another user drew meanwhile stays, and the transaction's row count change is **added** to the count the
+file then has, another user's `DELETE` beside the open transaction included.
 
-While one connection waits out its retries, a `COMMIT` of the holding connection issued from another thread does not run: it returns only when the waiting statement has failed, about 2.2 s after it began. The waiting statement does not go ahead on it.
+**`ROLLBACK`** writes nothing and locks nothing: what is left of the run stays taken in page 1 until close, the pages
+the undone writes took are in no map until the session's next look gives them to the free map (§5.6) — the next
+statement on its own, the next `COMMIT`, or the close — and the file is left as it was but for the AutoNumbers drawn
+(the transaction's, and another user's meanwhile) and the slot (§7.1). A transaction that reserved a run (many
+`INSERT`s; or a large memo's `UPDATE` and `INSERT`) and rolled back writes one batch inside the transaction — page 1
+with the run reserved, about 500 ms after the statement that reserved it — none at the `ROLLBACK`, and one at close,
+page 1 with the run given back: every page ends as before the session, the slot two higher.
 
-**What LibRed does.** The same (`PageChannel.PublishLater`, `WriteWaiting`; the settings, with ACE's names and defaults, are `JetEngineSettings`). A statement on its own — and a write through the Core API with no transaction open, DAO's `Update` — commits into the batch that waits: its pages stay with the connection, which reads them, their write locks held, and no other connection of the process or user reads them; the wait is 500 ms from the statement's return and starts again when a page joins; and the batch is written sooner by the connection's next statement on its own as it begins (a read through the Core API with no statement open is a recordset opened, and writes it too), in its `COMMIT`'s batch, at its `ROLLBACK` and at its close. A design change is written inside the statement. A transaction that changes a page which waits derives its change from the image that waits, and that image is what the wait's end writes. The long-value locks, an open result's row bytes, a foreign key's bytes and the early write wait with it as ACE's do (`PageChannel.UnlockLater`, `PublishAheadOfCommit`): the early write — what a statement took of the global maps and the AutoNumbers it drew, a statement that failed its AutoNumbers alone (§4) — goes out about 500 ms after the statement with page 1 and the TDEF page held until then, a burst as one batch, and in the `COMMIT`'s batch when that comes first. Another connection of the process whose statement waits for a lock the batch holds has the batch written inside its retries once the wait is over — by its own thread when it holds the process's publish gate, which the timer's thread cannot then take — and goes ahead on top of it, as an ACE connection waits out another's deferred write, reading the page it then locks from the file (§4). A process killed while a batch waits has written nothing of it: the statement is lost and the file is as it was, as with ACE (below). A write that fails when the wait is over leaves the file as it was and the batch waiting with its page locks held: it is tried once with nobody to tell — by the timer, or by another connection of the process while that one waits for a lock — as ACE tries it once, and not again until the connection's next statement on its own, `COMMIT`, `ROLLBACK` or close tries it on the caller's thread, where a failure is the caller's — ACE's 3046 where the file refused the bytes, which the process's other connections' statements meet too (measured, §6: *A page write the file refuses*). A close whose write the file refuses lets go of the file, its locks and its registration and reports nothing, the batch gone with the connection: that statement's rows are not in the file, as after ACE's close. Where LibRed does not do as ACE does: every wait ends — LibRed's batch is always written when its wait is over, where ACE's timer leaves about half of the statements begun less than a second after its last deferred write went out, in a transaction or not, to the connection's next statement, `COMMIT`, `ROLLBACK` or close (measured: 24 runs of 43 begun 9 to 980 ms after that write, and none of 29 begun 991 ms to 2.5 s after, which it wrote about 510 ms after the statement); a large statement on its own is written as one batch, where ACE writes several while it runs; a statement that raises the format version inside a transaction writes page 0 with the `COMMIT`, where ACE writes it alone about 500 ms after the statement; a shared open that is no Jet user — off Windows — writes each commit as it is made, since its commits are checked against the other connections' only then (an exclusive open, which has no other, waits as ACE's does); and `UserCommitSync`, `ExclusiveAsyncDelay` and the settings as per-connection properties are not there. Its `COMMIT` and its next lock of the TDEF page put its counting on top of the page as the file has it then, as ACE's `COMMIT` does. A `ROLLBACK` writes nothing, as ACE's writes nothing, but for the counts of MSysObjects and MSysACEs a rolled-back design change keeps, which LibRed writes at the `ROLLBACK` in a batch of their own and ACE with a later batch of those pages. Its connections in one process are users of their own, as ACE's are: a second connection's `INSERT` draws the id after the first's and is refused at the statement with 3218 after the retries, and the other cases above end as ACE's do. A statement waiting out its retries holds the process's publish gate (§7), so the holding connection's `COMMIT` on another thread waits for it to fail, as ACE's does. A connection reads another's commit of a page it has cached at its poll, and of a page it locks at the lock, as an ACE connection of the same process does (§6).
+**Another user beside the open transaction** (after the early write): its `INSERT` into the same table is refused
+with 3218 after one round, having drawn the next AutoNumber, which its refused batch writes with the TDEF page and
+the run it reserved in page 1; its `DELETE` of a row elsewhere in the table is refused with 3218 too where the table
+has an index; on a table with no index, its `DELETE` of a row on a page the transaction has not written goes ahead,
+writing the TDEF page's row count, beside a transaction that has inserted a row or deleted one; its `UPDATE` of an
+unindexed column of a row on a page the transaction has not written goes ahead.
 
-**Idle poll.** Each shared user reads the whole 512-byte commit table at `0xE00` every **5 seconds**, counted from its open: the engine setting `PageTimeout` (as `Jet OLEDB:Page Timeout` set to 2000, every 2 s).
+**Another connection in the same process** behaves as another process does:
 
-**A kill while a batch waits.** A user killed right after an autocommit `UPDATE` returned (inside the ~500 ms) had written nothing: the update is lost, the file is not left suspect, and later opens succeed.
+- Two OLE DB connections, each in a transaction, inserting into one AutoNumber table with a unique index, the
+  second straight after the first: the second's `INSERT` draws the id after the first's and is refused with 3218
+  after the retries — 2.2 s, or 2.7 s when the first's waiting batch falls inside them; the first commits; the
+  second, rolled back or committed with nothing, draws the next id again. An autocommit `INSERT` beside the open
+  transaction is refused the same.
+- Two transactions updating different rows of one data page, moving keys in one index leaf, or updating one row: the
+  second's `UPDATE` is refused with 3218 after one round, and goes ahead once the first has committed; updating rows
+  on different pages of a table, an unindexed column, both go ahead and both commit.
+- A page a nested transaction wrote and rolled back is let go at that rollback — another connection's `UPDATE` of it
+  goes ahead — while a page the outer transaction wrote stays held.
+- Two transactions each creating a table: the second's `CREATE TABLE` is refused with 3218.
+- Another connection's `DELETE` of a parent row whose child the open transaction inserted is refused with 3218 after
+  one round, by the child's shared byte on the parent's index page (§6.4).
+- Two connections writing in turn with no transaction wait for each other's waiting batch, about 540 ms, and go
+  ahead.
+- While one connection waits out its retries, a `COMMIT` of the holding connection issued from another thread does
+  not run: it returns only when the waiting statement has failed, about 2.2 s after it began. The waiting statement
+  does not go ahead on it.
 
-## 6. Commit slots and page writes
+### 8.5 A failed statement
 
-A user writes only **its own** 2-byte slot ([page-00 §2.2](page-00-database.md#22-the-user-commit-byte-table-0xe00-0xfff)): `0xE00 + 2n` when shared, `0xE00` when exclusive. For each batch of page writes:
-
-- **One existing page:** the page, then the slot (counter + 1). `00 00` never appears.
-- **Two or more existing pages:** the slot (`00 00`), the pages, the slot (counter + 1). The slot reads `00 00` for exactly as long as the pages are being written — the white paper's "mid-write to disk" state. The existing pages are not written in ascending order (an `INSERT`: data page 285, definition page 283, index page 286; a `CREATE TABLE`: 311, 323, 1, 2, 3, 7, 8, 10); what orders them is not known.
-- **New pages** — pages the user has taken from the free map or from a run it reserved, whether they lie past the end of the file or inside it — are written first, before the leading slot write (`00 00`): **one byte, `00`, at the last byte of the highest new page**, then each new page in full, ascending. The one-byte write is made wherever the file ends — past its end it is what grows the file; inside the file (a reused free page; a page of the user's run that another user's append has since grown the file past) it is made all the same. A batch written by a `COMMIT`, or by a design change (`CREATE TABLE`, `CREATE INDEX`) inside its statement, makes the one-byte write **twice**; a batch written after an autocommit statement returned, pushed out by the next statement, or at close, once. No page is written only to fill the file: a user appending past another user's reserved, unwritten pages writes its own pages and leaves those to the file system's zeros.
-- Every batch **ends with a slot write** storing the user's commit counter plus one (little-endian 16-bit); the page locks are released after it. This holds for a lone statement, an explicit transaction's commit and closing the connection (a one-page batch: counter + 1 only).
-- The counter rises by exactly one per batch; the other users' slots and slot 0 are untouched. After `FF FF` comes `00 01`: `FE FF`, `FF FF`, `00 01`, `01 01`.
-- **The counter is the user's own**, taken from its slot as it connects and kept in memory: a slot overwritten from outside while its user is connected (`34 12`, `00 00`, `FF FF`) is written next with that user's own count plus one.
-- **The exclusive holder writes slot 0 by the same rules** — page then counter + 1 for one existing page, `00 00` … counter + 1 round two or more, new pages first. Slot 1 is untouched. `CREATE TABLE` followed by three `INSERT`s is five batches: the statement's, one for each `INSERT`, and the close's, which writes pages 1, 2 and 3 as the close of any session that wrote a system table does (§4). An exclusive open that finds slot 0 below `00 01` other than `00 00` and `01 00` (`05 00`) writes its first one-page batch's page and no slot, and its next statement fails with *"Invalid argument."* (3001); from `FF 00` it counts on to `00 01`.
-- **A transaction's `COMMIT` writes every page the transaction changed**, a page a later statement put back as it was included: `BEGIN`, an `UPDATE` of a row, an `UPDATE` setting it back, `COMMIT` writes the row's data page and the slot. A `ROLLBACK` writes nothing.
-
-**A slot below `00 01` is not a count.** `00 00` says its user is inside a multi-page batch, `01 00` that a corrupted page was met ([page-00 §2.2](page-00-database.md#22-the-user-commit-byte-table-0xe00-0xfff)). A connecting user, once it has written its record and before the connection-control check (§3), goes through the slots from slot 0 up:
-
-- a slot at `01 00` — any slot — refuses the open at once: *"Unrecognized database format '\<path\>'."* (**3343**);
-- for a slot at `00 00` it tries, fail-immediately, the group-0 byte of that number (`0x10000000 + n`; slot 0: byte 0). **Refused** — that user is connected, and writing — it goes on with the next slot and the open succeeds; its statements read and write as usual. **Granted**, it reads page 0 again and lets the byte go, and does the same once more; the slot still `00 00`, the open is refused with 3343 — the first such slot decides, no later one is tried.
-
-A refused open lets go of its own bytes and closes the lock file, which it leaves there. So a user killed between the leading and the closing slot write of a batch leaves a file no shared open, read-only included, will open. An exclusive open, with no lock file to ask, is refused with 3343 by any slot at `00 00` or `01 00`.
-
-A user already connected does nothing about a slot that turns `00 00`: its 5-second read of the table (§5) takes it as any changed slot — the next statement reads its pages again — and takes no lock; no statement waits or fails for it. As it closes, the user reads page 0 and tries the group-0 byte of each slot at `00 00` once, reading page 0 again and letting the byte go when it is granted; nothing is written and nothing follows from it.
-
-**`FlushFileBuffers`.** A connection ticks every 5 seconds from its open (a shared user's read of the commit table is on the same tick; an exclusive holder ticks too). A tick that finds pages written since the last flush, the last batch at least 2 seconds old (2.2 s flushed, 1.99 s did not), calls `FlushFileBuffers` on the database file; a tick sooner after the last batch leaves it to the next one. A statement that only reads between the batch and the tick changes nothing. Nothing else flushes: not a statement, not a `COMMIT`, not the close — a session closed before such a tick never flushes.
-
-**A failed autocommit statement** (measured, ACE 16 user 1, on files LibRed built; the slot read at the statement's return, about 2 s later and after close):
+A failed statement on its own moves the slot only by the batches it still writes:
 
 | Statement | Batches | What they write |
 | --- | --- | --- |
 | `UPDATE` refused at its first row (a unique index) | none | — |
-| Multi-row `UPDATE` refused at a later row — at a unique index, a `CHECK`, a text value too long | one, after the statement returned (nothing at return) | **the rows before the refused one, updated**: their data page, the leaf of each index whose key they moved; with a 24,000-character memo set, first the new long-value pages (the one-byte write, then the pages), then `00 00`, page 1, the table's usage-map page, the data and index pages |
-| `INSERT` into an AutoNumber table refused at a unique index | two: one before the statement returned, one about 500 ms after | the TDEF page: the first with the AutoNumber drawn (`0x14`), the second adding an index count (`0x43` on that table) |
+| Multi-row `UPDATE` refused at a later row — at a unique index, a `CHECK`, a text value too long | one, after the statement returned (nothing at return) | **the rows before the refused one, updated**: their data page, the leaf of each index whose key they moved; with a large memo set, first the new long-value pages (the one-byte write, then the pages), then `00 00`, page 1, the table's usage-map page, the data and index pages |
+| `INSERT` into an AutoNumber table refused at a unique index | two: one before the statement returned, one about 500 ms after | the TDEF page: the first with the AutoNumber drawn (`0x14`), the second adding an index count |
 | `INSERT` into an AutoNumber table refused by a `CHECK` | one, before the statement returned | the TDEF page, the AutoNumber drawn (`0x14`) |
 | `INSERT … SELECT` of several rows into an AutoNumber table, refused at a later row at a unique index — the rows before it on the table's data page | two, as the single-row `INSERT` | the TDEF page twice; no data or index page: none of its rows stays |
-| The same, 40 wide rows refused at the 23rd, after it reserved a run | two | the first: the TDEF page, the AutoNumbers drawn; the second, about 500 ms after: `00 00`, page 1 (the run reserved), the TDEF page. None of the pages its rows took is written, and the file is no longer |
-| Multi-row `DELETE` refused at a later row by a foreign key | one, after the statement returned | the TDEF page, locked once the statement's pages are let go: every row is still there, the row count (`0x10`) lower by the rows deleted before the refused one, and each index's counts lower by one more than that — the refused row's entries had gone before its children were looked for (rows 1 to 3 deleted, row 4 refused: the row count 5 to 2, the total and unique count of an index whose total counts 5 to 1; an index whose total reads 0 is left alone). A cascade's child table keeps its counts. The row count stops at 0: a second such `DELETE` takes 2 to 0, and so does a later `DELETE` of all five rows |
+| The same, after it reserved a run | two | the first: the TDEF page, the AutoNumbers drawn; the second, about 500 ms after: `00 00`, page 1 (the run reserved), the TDEF page. None of the pages its rows took is written, and the file is no longer |
+| Multi-row `DELETE` refused at a later row by a foreign key | one, after the statement returned | the TDEF page, locked once the statement's pages are let go: every row is still there, the row count (`0x10`) lower by the rows deleted before the refused one, and each index's counts lower by one more than that — the refused row's entries had gone before its children were looked for (rows 1 to 3 deleted, row 4 refused: the row count 5 to 2, the total and unique count of an index whose total counts 5 to 1; an index whose total reads 0 is left alone). A cascade's child table keeps its counts. The row count stops at 0 |
 | `DELETE` refused at its first row | none | — |
 | `INSERT … SELECT` into a table with no AutoNumber refused at its third row at the primary key | one, after the statement returned | the TDEF page, locked once the statement's pages are let go: no row stays, the row count two higher and each index's unique count higher by the new keys of the two rows before the refused one |
 | The same, refused at its first row | none | — |
 
-**A failed `UPDATE` is not undone.** Over OLE DB an `UPDATE` refused at one of its rows raises its error and keeps every row it updated before that one: `UPDATE t SET amt = amt - 10` over rows 100 and 5 under `CHECK (amt > 0)` fails on the second row and leaves the first at 90. The batch above is those rows' commit; inside a transaction they are written by its `COMMIT` and undone by its `ROLLBACK`. A failed `INSERT … SELECT` and a failed `DELETE` leave no row changed.
+**A failed `UPDATE` is not undone.** Over OLE DB an `UPDATE` refused at one of its rows raises its error and keeps
+every row it updated before that one: `UPDATE t SET amt = amt - 10` over rows 100 and 5 under `CHECK (amt > 0)`
+fails on the second row and leaves the first at 90. The batch above is those rows' commit; inside a transaction they
+are written by its `COMMIT` and undone by its `ROLLBACK`. A failed `INSERT … SELECT` and a failed `DELETE` leave no
+row changed. A failed statement's look for the pages its undone writes took is §5.6.
 
-A control session (open, `SELECT`, close) writes nothing.
+### 8.6 A page write the file refuses
 
-**A `ROLLBACK` of an explicit transaction that reserved a run** (1,290 `INSERT`s; or a 24,000-character memo `UPDATE` and a 28,000-character `INSERT`): one batch inside the transaction, writing page 1 with the run reserved (about 500 ms after the statement that reserved it, §5), none at the `ROLLBACK`, and one at close, page 1 with the run given back. Every page ends as before the session, the slot two higher. LibRed does the same: page 1 with the run reserved about 500 ms after the statement, nothing at the `ROLLBACK` — the pages its undone writes took wait for the session's next look (§3) — and the run given back at close: the same bytes at the end.
+Another program's byte-range lock on the page's bytes of the database itself refuses the write
+(`ERROR_LOCK_VIOLATION`). ACE's error is **3046**, *"Could not save; currently locked by another user."*, whichever
+write it is:
 
-**Another user's commit.** With LibRed (user 1) and ACE (user 2) in one file and their writes taking turns, each reads the other's rows within its own poll: ACE under 7 s after LibRed's write, and LibRed at the first of its 5-second ticks after ACE's slot moves. ACE's slot rose by exactly its number of `INSERT`s, each landed before LibRed read it, and by nothing at close. A file LibRed has written its slot in opens, reads and writes in ACE.
+- **The waiting batch** of a statement on its own is tried once when its wait is over, and not again while the
+  connection idles, its 5-second ticks included; the page's lock stays held and no slot is written. Every statement
+  on its own that follows — a `SELECT`, a `SELECT` of no table and an `UPDATE` alike — tries the page as it begins,
+  once or twice, and fails with 3046 in 1–15 ms, taking no lock; the API's begin of a transaction tries nothing; a
+  `COMMIT` and a `ROLLBACK` try it and fail with 3046, and after such a `ROLLBACK` the transaction is over — the
+  statements that follow run on their own. A statement inside a transaction fails with 3046 without trying when it
+  is the first thing after the timer's attempt, and goes ahead when two statements had failed before the
+  transaction began. Once the file takes the write, the next statement on its own writes the page and its slot
+  first and goes ahead, nothing lost. The byte that grows the file refused in place of a page is the same. A page
+  that joins what waits starts the wait again, and the timer then writes the refused page and the new one in one
+  batch.
+- **Another connection of the process** is told nothing and goes on: a `SELECT` of no table, and a `SELECT` and an
+  `UPDATE` of another table, run while the page stands refused. A statement of its that reads the page meets the
+  refusal itself — the file refuses the read as it refuses the write — and fails with 3046 at once, taking no page
+  lock. Once the range is let go it reads the page as the file has it, the first connection's change not in it, and
+  its `UPDATE` of a row on the page waits out the page lock's round and fails with 3218, for as long as the first
+  connection idles: that connection's attempt is not made again on another's account.
+- **The commit slot refused** does not stop the batch. A batch of one page has written its page and is refused its
+  closing slot write; a batch of four pages is refused its `00 00`, writes its pages and makes no closing write. The
+  pages stay written and are not written again, the slot keeps the value it had, and the batch is over: the next
+  statement fails with 3046 without trying anything and lets the pages' locks go, and the one after it goes ahead.
+  The user's next batch writes the slot two higher than the last value written after a refused closing write, one
+  higher after a refused `00 00`. A close in place of that next statement lets the locks go and reports nothing.
+- **A `COMMIT`** that meets a refused page — its own, or one that waited — has written its slot `00 00` and the pages
+  before it by then, and stops: the pages stay written, the slot stays `00 00`, its locks stay held and the
+  transaction stays open; a second `COMMIT`, the file taking the write, writes the whole batch again and ends it
+  with the slot.
+- **The close** tries what waits as it begins — twice, in a session that made only that statement, and then closes
+  the database, lets the user's bytes go, closes the lock file and deletes it, the file as it was before the
+  statement; in a session that has a close batch of its own (§7.5) it tries once, then writes that batch with the
+  waiting page in it — refused again, the batch's pages before it written and its slot left at `00 00`. The close of
+  a connection with a transaction open tries a third time, first, as the transaction is rolled back. Each way it
+  reports nothing, and the statement is lost.
 
-**What LibRed does with the slot.** A batch is one publication: a transaction's commit, or a page write outside a transaction. It is written as ACE writes it: the new pages first — those past the end of the file and those the allocator handed out inside it — after the one-byte write at the end of the highest, made twice by a `COMMIT` and by a transaction that changed the design; then, with two or more existing pages, the slot (`00 00`); the existing pages, in ascending order; and the slot (counter + 1). A page past the end of the file that holds nothing — one the allocator stepped over to reach a page it took — is never written. The counter is the channel's own, taken from its slot at its first batch and counted on in memory, `00 01` after `FF FF`. The slot is a 2-byte write at its own offset, handed to the OS at once. Page 0 itself is written only up to `0xE00`, and its cached image takes the table back from the file, so a page-0 write — a format-version raise, a password change — leaves every other user's slot as it is on disk. The commit-time conflict check ignores a difference confined to the table. A `COMMIT` writes every page its transaction changed, one a later statement put back as it was included; a page nothing changed is not written, and a batch left with none writes nothing, the slot included; a write outside a transaction that changes nothing takes no page lock. MSysObjects' and MSysACEs' definition pages in a session that has written a system table's rows are written as they are, as ACE writes them (§4), and so are an `UPDATE`'s pages — the page of each row it matches and the leaf of each index on a column it names — when it sets the row to the values it holds (§4).
+### 8.7 A slot below `00 01`
 
-A connecting LibRed user passes over the numbers ACE passes over and makes ACE's look at the slots, refusing the open with ACE's text (`InvalidDataException`) and leaving the lock file; its exclusive open, and an open with no lock file (off Windows), is refused by any slot at `00 00` or `01 00`. It makes the closing user's tries too. It flushes the file to disk when ACE does and only then: at the first of the channel's 5-second ticks, counted from its open, that comes 2 seconds or more after its last batch.
+A slot below `00 01` is not a count: `00 00` says its user is inside a multi-page batch, `01 00` that a corrupted
+page was met ([page-00 §2.2](page-00-database.md#22-the-user-commit-byte-table-0xe00-0xfff)). A connecting user
+passes over such numbers when it takes its own (§5.2), and, once it has written its record and before the
+connection-control check, goes through the slots from slot 0 up:
 
-**A page write the file refuses** — another program's byte-range lock on the page's bytes of the database itself, `ERROR_LOCK_VIOLATION` (measured, ACE 16 x64, the file calls traced). ACE's error is **3046**, *"Could not save; currently locked by another user."*, whichever write it is:
+- a slot at `01 00` — any slot — refuses the open at once with **3343** *"Unrecognized database format
+  '\<path\>'."*;
+- for a slot at `00 00` it tries, fail-immediately, the group-0 byte of that number (`0x10000000 + n`; slot 0:
+  byte 0). **Refused** — that user is connected, and writing — it goes on with the next slot and the open succeeds;
+  its statements read and write as usual. **Granted**, it reads page 0 again and lets the byte go, and does the same
+  once more; the slot still `00 00`, the open is refused with 3343 — the first such slot decides, no later one is
+  tried.
 
-- *The deferred write of a statement on its own* (§5) is tried once when its wait is over, 503 ms after the statement, and not again while the connection idles (12 s, two of its 5-second ticks); the page's lock stays held and no slot is written. Every statement on its own that follows — a `SELECT`, a `SELECT` of no table and an `UPDATE` alike — tries the page as it begins, once or twice, and fails with 3046 in 1–15 ms, taking no lock; the API's begin of a transaction tries nothing; a `COMMIT` and a `ROLLBACK` try it and fail with 3046, and after such a `ROLLBACK` the transaction is over — the statements that follow run on their own. A statement inside a transaction fails with 3046 without trying when it is the first thing after the timer's attempt, and went ahead when two statements had failed before the transaction began. Once the file takes the write, the next statement on its own writes the page and its slot first and goes ahead, nothing lost. The byte that grows the file refused in place of a page is the same: 3046 from each statement, the whole batch written once the range is let go. A page that joins what waits — the definition page of an `INSERT` inside a transaction, its AutoNumber — starts the wait again: 508 ms after it the timer writes the refused page and the new one in one batch (LibRed's does the same).
-- *Another connection of the process* is told nothing and goes on: a `SELECT` of no table, and a `SELECT` and an `UPDATE` of another table, ran while the page stood refused. A statement of its that reads the page meets the refusal itself — the file refuses the read as it refuses the write — and fails with 3046 at once, taking no page lock. Once the range is let go it reads the page as the file has it, the first connection's change not in it, and its `UPDATE` of a row on the page waits out the page lock's 21 attempts and fails with 3218 (§7), for as long as the first connection idles (9 s): that connection's attempt is not made again on another's account.
-- *The commit slot refused* does not stop the batch. A batch of one page has written its page and is refused its closing slot write; a batch of four pages is refused its `00 00`, writes its pages and makes no closing write. The pages stay written and are not written again, the slot keeps the value it had, and the batch is over: the next statement fails with 3046 without trying anything and lets the pages' locks go, and the one after it goes ahead. The user's next batch writes the slot two higher than the last value written after a refused closing write, one higher after a refused `00 00`. A close in place of that next statement lets the locks go and reports nothing.
-- *A `COMMIT`* that meets a refused page — its own, or one that waited — has written its slot `00 00` and the pages before it by then, and stops: the pages stay written, the slot stays `00 00`, its locks stay held and the transaction stays open; a second `COMMIT`, the file taking the write, writes the whole batch again and ends it with the slot.
-- *The close* tries what waits as it begins — twice, in a session that made only that statement, and then closes the database, lets the user's bytes go, closes the lock file and deletes it, the file as it was before the statement; in a session that has a close batch of its own (§4) it tries once, then writes that batch with the waiting page in it — refused again, the batch's pages before it written and its slot left at `00 00`. The close of a connection with a transaction open tries a third time, first, as the transaction is rolled back. Each way it reports nothing, and the statement is lost.
+A refused open lets go of its own bytes and closes the lock file, which it leaves there. So a user killed between
+the leading and the closing slot write of a batch leaves a file no shared open, read-only included, will open. An
+exclusive open, with no lock file to ask, is refused with 3343 by any slot at `00 00` or `01 00`.
 
-LibRed does as ACE does where the refused write is a page or the growing byte, with ACE's text (`InvalidOperationException`): one attempt with nobody to tell — the timer's, or another connection's while it waits for a lock — and no second one, nothing of what that attempt met kept; then one by each statement on its own, `COMMIT` and `ROLLBACK` of the connection, whose failure is the caller's; another connection goes on, and finds the batch's pages locked; and the close tries twice — as it begins, and with its own batch or, having none, on its own — after the rollback of a transaction left open has tried, reports nothing of a refusal, and lets go of the file, its locks and its registration whatever each step meets, reporting anything else a step met once all are made. A page read the file refuses is 3046 as well. The connections of one process share a page cache (§4), so another connection's statement reads a page that stands refused from the cache where ACE's reads the file: its `SELECT` runs where ACE's fails with 3046, and its `UPDATE` fails with 3218 after the page lock's retries where ACE's fails with 3046 at once. It differs in what a batch that meets a failed write leaves: LibRed undoes it — every page written is put back, the file cut back to where it ended, and the slot put back to its value before the batch; if a page cannot be put back, the slot is left as the batch left it (`00 00` after two or more existing pages), which refuses every later open as a user killed inside a batch does — where ACE leaves the pages and the `00 00`; so the file a close batch of LibRed's leaves is the file before it, where ACE's has the pages before the refused one. A refused slot is not matched either: LibRed takes the batch back as it takes back any other — a page it had written put back — and the batch still waits, each statement on its own failing with 3046 until the slot's bytes are free, where ACE leaves the pages written, ends the batch and reports 3046 once; a close then reports nothing, as ACE's, and leaves the file as it was before the statement, where ACE's has the pages. A statement inside a transaction never reports another's failed attempt. A write that fails with anything but a refusal of the range is not measured: LibRed reports what the operating system reported (`IOException`) from the statement, `COMMIT`, `ROLLBACK` or close that makes the write, and nothing from an attempt made with nobody to tell, which leaves the batch waiting for the connection's next attempt to make again.
+A user already connected does nothing about a slot that turns `00 00`: its poll takes it as any changed slot (§9)
+and takes no lock; no statement waits or fails for it. As it closes, the user reads page 0 and tries the group-0 byte
+of each slot at `00 00` once, reading page 0 again and letting the byte go when it is granted; nothing is written and
+nothing follows from it.
 
-**A failed statement (LibRed)** is undone whole — an `UPDATE` too, where ACE keeps the rows before the refused one. So it writes only what the rollback must keep, gathered into at most two batches: the AutoNumbers drawn, then the global maps put right (the run reserved kept, its bits clear, the pages the undone writes took from it freed) and the counting a failure keeps. Its slot moves as ACE's does for each `INSERT` of the table above. For a multi-row `UPDATE` refused at a later row it writes nothing, or the maps alone, where ACE writes the rows it keeps. A `DELETE` or an `INSERT` of several rows refused at a later row keeps the counts ACE keeps (the table above): before its writes are undone the statement counts the rows it had finished with — and, of a row it was deleting when a relationship refused it, the index entries alone — on the definition page, and the rollback keeps them (`PageChannel.KeepCountsOfFailure`; the engine says which rows stand, `JetDatabase.AcceptCounters`); inside a transaction they go with its `COMMIT`. After the same statements the file is byte for byte ACE's. The AutoNumbers go out inside the statement and the batch with what the failure keeps waits about 500 ms, as ACE's do (§5).
+### 8.8 `FlushFileBuffers`
 
-**Noticing another user's commit (ACE).** Each connection — in one process or several — keeps a cache of pages of its own, and a statement reads a page it has cached from there, whatever the file holds. A user reads the 512-byte commit table on its poll (§5), and not at the start of a statement: no statement reads it. The poll's period is `PageTimeout` — 5 s; `Jet OLEDB:Page Timeout` on an OLE DB session, `dbPageTimeout` through DAO's `SetOption` — counted from the user's own connect: two users connected a few seconds apart each poll every 5 seconds, offset by that gap. A period set on a session after it connected leaves its first poll at 5 s and governs those after it (set to 60 s, the connection reads nothing of another user's commit for the minute).
+A connection ticks every 5 seconds from its open (a shared user's poll is on the same tick; an exclusive holder ticks
+too). A tick that finds pages written since the last flush, the last batch at least 2 seconds old, calls
+`FlushFileBuffers` on the database file; a tick sooner after the last batch leaves it to the next one. A statement
+that only reads between the batch and the tick changes nothing. Nothing else flushes: not a statement, not a
+`COMMIT`, not the close — a session closed before such a tick never flushes.
 
-The poll compares every slot but the user's own with what it last read there. A slot that moved — another user's batch, or bytes written into any slot from outside, slot 0 and a number nobody holds included — **drops the whole cache**: the next statement reads the catalog pages again (MSysObjects' data pages and index pages) and every page it uses, a page read from the file after the other user's commit included. The user's own slot does not count: its own batches, the deferred write and a `COMMIT` alike, drop nothing, and neither does its slot overwritten from outside. A poll that finds no slot moved changes nothing, and the next statement reads the TDEF page alone. A page the user holds locked for its open transaction stays as it has it. DAO's `DBEngine.Idle dbRefreshCache` makes the read at once, with the same consequence; a plain `Idle` reads nothing.
+## 9. Seeing other users' commits
 
-**Between another user's commit and the poll** a statement reads the table's TDEF page — every statement reads it again under its table-read byte, whatever the slots say — and, of every other page, only those it has not cached, from the file. So its view can be part old and part new:
+### 9.1 The poll
+
+Each connection — in one process or several — keeps a cache of pages of its own, and a statement reads a page it
+has cached from there, whatever the file holds. A shared user reads the whole 512-byte commit table at `0xE00` on its
+**poll**, and not at the start of a statement: no statement reads it. The poll's period is the engine setting
+`PageTimeout` — 5 s; `Jet OLEDB:Page Timeout` on an OLE DB session (set to 2000, every 2 s), `dbPageTimeout` through
+DAO's `SetOption` — counted from the user's own connect: two users connected a few seconds apart each poll every 5
+seconds, offset by that gap. A period set on a session after it connected leaves its first poll at 5 s and governs
+those after it (set to 60 s, the connection reads nothing of another user's commit for the minute). An idle user
+takes and refreshes no lock.
+
+The poll compares every slot but the user's own with what it last read there. A slot that moved — another user's
+batch, or bytes written into any slot from outside, slot 0 and a number nobody holds included — **drops the whole
+cache**: the next statement reads the catalog pages again (MSysObjects' data pages and index pages) and every page it
+uses. The user's own slot does not count: its own batches drop nothing, and neither does its slot overwritten from
+outside. A poll that finds no slot moved changes nothing, and the next statement reads the TDEF page alone. A page
+the user holds locked for its open transaction stays as it has it. DAO's `DBEngine.Idle dbRefreshCache` makes the
+read at once, with the same consequence; a plain `Idle` reads nothing.
+
+A connection therefore reads another connection's commit — in the same process too — 3.8 to 5 s after it, an
+autocommit `INSERT`'s as an explicit `COMMIT`'s.
+
+### 9.2 Between another user's commit and the poll
+
+A statement reads the table's TDEF page — every statement reads it again under its table-read byte, whatever the
+slots say — and, of every other page, only those it has not cached, from the file. So its view can be part old and
+part new:
 
 - a table it has read comes back as it was; a table it has not read comes back as the other user left it;
-- a seek through a cached index page to one not cached reads the new page: with a cached root over leaves another user emptied, a row deleted meanwhile is not found, and a count over the index (4,096 rows before, 1,195 after) came back 602;
-- a table created meanwhile is not found: a `SELECT` fails with **3078**, an `INSERT` with **3192** *"Could not find output table '\<name\>'."*, both with no file I/O; a `CREATE TABLE` of the same name reads the catalog's index under its lock and fails with **3010** *"Table '\<name\>' already exists."*;
-- a table dropped meanwhile: every statement on it reads its TDEF page under the read byte and fails with **3011** *"… could not find the object '\<name\>'. …"* (3078 once the connection has read the catalog again under a lock of its own);
-- a column added meanwhile is there on the next statement — `SELECT *` returns it — and an `INSERT` with the old number of values fails with **3346**;
-- a table the connection has read, which another user then gives a real index — a `CREATE INDEX`, or a relationship on its child table — fails every `SELECT`, `UPDATE` and `DELETE` with **3159** *"Not a valid bookmark."* until the poll, whichever way the statement reads the table (a seek, a scan, a count, the new index's column); an `INSERT` goes ahead, writes the new index's entry with the others and is held to the new relationship. Not refused: a table the connection had not read, a relationship's parent (which gains no real index), a table that lost an index or gained a column. The connection's own `CREATE TABLE` leaves the table refused; its own `CREATE INDEX` on that table ends the refusal;
-- after an index dropped meanwhile, a seek through its cached pages still answers, and writes maintain the indexes that are left.
+- a seek through a cached index page to one not cached reads the new page: with a cached root over leaves another
+  user emptied, a row deleted meanwhile is not found, and a count over the index can come back as neither the old
+  nor the new number;
+- a table created meanwhile is not found: a `SELECT` fails with **3078**, an `INSERT` with **3192** *"Could not find
+  output table '\<name\>'."*, both with no file I/O; a `CREATE TABLE` of the same name reads the catalog's index
+  under its lock and fails with **3010** *"Table '\<name\>' already exists."*;
+- a table dropped meanwhile: every statement on it reads its TDEF page under the read byte and fails with **3011**
+  *"… could not find the object '\<name\>'. …"* (3078 once the connection has read the catalog again under a lock of
+  its own);
+- a column added meanwhile is there on the next statement — `SELECT *` returns it — and an `INSERT` with the old
+  number of values fails with **3346**;
+- a table the connection has read, which another user then gives a real index — a `CREATE INDEX`, or a relationship
+  on its child table — fails every `SELECT`, `UPDATE` and `DELETE` with **3159** *"Not a valid bookmark."* until the
+  poll, whichever way the statement reads the table (a seek, a scan, a count, the new index's column); an `INSERT`
+  goes ahead, writes the new index's entry with the others and is held to the new relationship. Not refused: a table
+  the connection had not read, a relationship's parent (which gains no real index), a table that lost an index or
+  gained a column. The connection's own `CREATE TABLE` leaves the table refused; its own `CREATE INDEX` on that table
+  ends the refusal;
+- after an index dropped meanwhile, a seek through its cached pages still answers, and writes maintain the indexes
+  that are left.
 
-**A write on a cache that is behind (ACE).** ACE runs no statement again and compares no page with what it had: **a page is read from the file when its lock is taken** — an exclusive page lock's and the shared byte's alike (a foreign key's check reads the parent's index page again under its shared byte) — the page read replaces the cached one, and the statement goes on from it, row by row. For a row an `UPDATE` or a `DELETE` found through its cache:
+### 9.3 Writing on a cache that is behind
+
+ACE runs no statement again and compares no page with what it had: **a page is read from the file when its lock is
+taken** — an exclusive page lock's and the shared byte's alike (a foreign key's check reads the parent's index page
+again under its shared byte) — the page read replaces the cached one, and the statement goes on from it, row by row.
+For a row an `UPDATE` or a `DELETE` found through its cache:
 
 | The row, in the page as read under the lock | `UPDATE` | `DELETE` |
 | --- | --- | --- |
 | as another user changed it, still matching the `WHERE` | the `SET` is evaluated on the row as read (`SET A = A + 5` over another user's 21 gives 26; `SET N = N & '!'` over another user's `'bbb'` gives `'bbb!'`), and the index entries move from the key as read | deleted |
 | changed so that the `WHERE` no longer matches (the column changed, or the key the seek used) | passed over: the page let go at once, nothing written, 0 records | deleted all the same, 1 record: a `DELETE` does not ask again |
-| deleted by another user | **3197** *"The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time."*; the page let go | no error: the statement reports the row deleted (1 record) and writes nothing |
+| deleted by another user | **3197**; the page let go | no error: the statement reports the row deleted (1 record) and writes nothing |
 | deleted, the data page already read again by an earlier statement and the index page still the cached one | **3197**, with no page lock taken | **3167** *"Record is deleted."* |
 
-**A lock refused.** A page another user holds against a statement's write lock (3218 after the retries) is read from the file by the refused connection from then on, before its poll: a change the holder had committed to the page before it took the lock is in the connection's next `SELECT`, and the holder's uncommitted change is not.
+**A lock refused.** A page another user holds against a statement's write lock (3218 after the retries) is read from
+the file by the refused connection from then on, before its poll: a change the holder had committed to the page
+before it took the lock is in the connection's next `SELECT`, and the holder's uncommitted change is not.
 
-**Rows reached through a cached index.** With the data page read again and the index pages still the cached ones, a statement that reaches a row another user deleted through its index entry fails — a `SELECT` and a `DELETE` with 3167, an `UPDATE` with 3197, or with 3167 when its `WHERE` has a further condition that needs the row. Which statements go through the index: an equality, a range or a `BETWEEN`, an `IN` list and an `OR` of equalities on an indexed column, of a primary key, a unique index or a plain one; an `UPDATE` with no `WHERE` on a table that has any index. A condition on a column with no index, a `SELECT` or `DELETE` with no `WHERE`, and an `ORDER BY` read the data pages and meet no such row. A `COUNT(*)` with no `WHERE`, or with conditions on one indexed column only, and a `COUNT` of the primary key's column, are answered from the index alone: the count is that of the cached index, the deleted rows included (6 for a table of 3 rows), with no error.
+**Rows reached through a cached index.** With the data page read again and the index pages still the cached ones, a
+statement that reaches a row another user deleted through its index entry fails — a `SELECT` and a `DELETE` with
+3167, an `UPDATE` with 3197, or with 3167 when its `WHERE` has a further condition that needs the row. Which
+statements go through the index: an equality, a range or a `BETWEEN`, an `IN` list and an `OR` of equalities on an
+indexed column, of a primary key, a unique index or a plain one; an `UPDATE` with no `WHERE` on a table that has any
+index. A condition on a column with no index, a `SELECT` or `DELETE` with no `WHERE`, and an `ORDER BY` read the
+data pages and meet no such row. A `COUNT(*)` with no `WHERE`, or with conditions on one indexed column only, and a
+`COUNT` of the primary key's column, are answered from the index alone: the count is that of the cached index, the
+deleted rows included, with no error.
 
-A row another user's commit made match, which the cache does not show, is not found (0 records, no lock). The same holds for a statement that waited out its retries on a page another user's transaction held: granted the lock after that user's `COMMIT`, it reads the page and evaluates on the row as committed.
+A row another user's commit made match, which the cache does not show, is not found (0 records, no lock). The same
+holds for a statement that waited out its retries on a page another user's transaction held: granted the lock after
+that user's `COMMIT`, it reads the page and evaluates on the row as committed.
 
-An `INSERT` reads the data page, every index page on its way down and the TDEF page under their locks: a key another user inserted meanwhile is a duplicate (3022), a key another user deleted can be inserted, the AutoNumber follows the other user's, and the index created meanwhile is written. An `UPDATE` of a unique key is the same: 3022 for a key another user inserted meanwhile, and a key another user deleted meanwhile is taken. A child row's check finds its parent deleted meanwhile (3201).
+An `INSERT` reads the data page, every index page on its way down and the TDEF page under their locks: a key another
+user inserted meanwhile is a duplicate (3022), a key another user deleted can be inserted, the AutoNumber follows the
+other user's, and the index created meanwhile is written. An `UPDATE` of a unique key is the same: 3022 for a key
+another user inserted meanwhile, and a key another user deleted meanwhile is taken. A child row's check finds its
+parent deleted meanwhile (3201).
 
-**A parent's look for its children reads the cache.** A `DELETE` of a parent row, and an `UPDATE` of its referenced key, open the child table for writing and read its definition page, and look for the children with no page lock (§4) — in the child's index as cached. A child row another user committed since the poll is not found: the parent row is deleted, or re-keyed, and the child is left referencing no parent, between two processes and between two connections of one. Likewise an `UPDATE` of every row of a table another user emptied with a `DELETE` with no `WHERE` — which leaves the data page's bytes as they were (§3) — locks, reads and writes that page and reports its rows updated, on a page the table no longer owns.
+**A parent's look for its children reads the cache.** A `DELETE` of a parent row, and an `UPDATE` of its referenced
+key, open the child table for writing and read its definition page, and look for the children with no page lock
+(§6.4) — in the child's index as cached. A child row another user committed since the poll is not found: the parent
+row is deleted, or re-keyed, and the child is left referencing no parent, between two processes and between two
+connections of one. Likewise an `UPDATE` of every row of a table another user emptied with a `DELETE` with no
+`WHERE` — which leaves the data page's bytes as they were — locks, reads and writes that page and reports its rows
+updated, on a page the table no longer owns.
 
-In each of these the file's structure stays whole: every index holds one entry for each row of its table. Nothing another user freed is taken again while a second user is connected (§3), so no page read from a cache that is behind has become another table's.
+In each of these the file's structure stays whole: every index holds one entry for each row of its table. Nothing
+another user freed is taken again while a second user is connected (§5.6), so no page read from a cache that is
+behind has become another table's.
 
-**Noticing another user's commit (LibRed).** LibRed does as ACE does. Each registered connection has a page cache of its own (`PageCache`, one for each `PageChannel` that is a Jet user), reads MSysObjects whole as it connects (`JetCatalog.ReadAtConnect`), and reads the 512-byte table on its tick, every `PageTimeout` (5 s) from its open, on a thread of its own, inside a running statement as between two — and at no statement, lock or commit (`PageChannel.Ticked`, `PageCache.Poll`). It compares every slot but its own with what it last read there — its own does not count, whoever wrote it — and when another slot has moved — another process's, or another connection's of its own — it drops every cached page image and parse at once, measures the file's length again and marks the schema changed, so the catalog and the format version are re-read; a poll that finds no slot moved changes nothing. `PageChannel.Poll` makes the read at once, as DAO's `Idle dbRefreshCache` does. The file's length is measured again with every page read from the file, so a page a freshly read page names is never taken to lie past the end. An exclusive channel, and one that is no Jet user (off Windows), does not poll; those that are no Jet user share one cache for each file, and read each other's commits at once.
+## 10. DAO
 
-Between another user's commit and the poll a LibRed statement runs on its cache as ACE's does: a row another user changed is read as it was, a chained long value's pages after the first as cached, a table another user created is not found (3078; 3192 as an `INSERT`'s target) and its name is taken to a `CREATE TABLE` (3010: the catalog's index is asked for the name under the row's locks, `JetCatalog.InsertObjectRow`), a column another user added is there on the next statement and counts for an `INSERT` with no column list (3346), a table another user dropped fails with 3011 for every kind of statement, a table another user renamed is read under its old name, and a table the connection has opened that another user gave a real index is refused with 3159 to every statement but an `INSERT` until the poll or the connection's own design change of it (`JetCatalog.Opening`). A unique key is looked for in the index as read under the write's locks, by an `INSERT` and an `UPDATE` alike (`IndexTree.KeyExists`), and a design change is made to the table as its definition page has it under the design lock (`SchemaEditor.DesignTable`). A page is read from the file as its lock is newly taken, and a table's TDEF page under every newly taken table lock (§4); a row an `UPDATE` or `DELETE` had read before its page's lock is read again under it when the page differs, and the statement goes on from the row as read — an `UPDATE`'s `SET` evaluated on it and the row passed over when it no longer matches, a `DELETE`'s row deleted as it now is, 3197 for an `UPDATE` of a row another user deleted, and a `DELETE` of one counted with nothing written (`Table.LockRow`, the engine's `UPDATE` and `DELETE`). A page whose write lock is refused is let go from the cache, and read from the file next (`PageChannel.LockThenRead`). **Not as ACE's:** LibRed reads a table's rows from its data pages wherever its plan scans them, and passes over an index entry whose row is gone, so on a cache whose index is behind its rows it returns the rows the file has where ACE fails with 3167 or 3197 or counts the index's entries (`verification-backlog.md`). An open transaction keeps its own pages, locked since it changed them, and its `COMMIT` writes them as it has them.
+### 10.1 One user per process
 
-## 7. Conflicts and errors
+Every DAO `Database` a process opens on the file — a second in the same workspace, one in a second workspace, one
+through a second `DBEngine` object (which is the same engine object) — belongs to **one** Jet user: one record in the
+lock file, one registration at the first `OpenDatabase`, and no lock-file call for the later opens.
 
-A refused lock is retried: **21 attempts in all, about 108 ms apart (~2.2 s)**, then the statement fails. A user that lets a lock go and takes it again for its next statement within a millisecond can win every round against such retries (§4). A refused long-value read is one such round for each read of the value (§4). LibRed retries a refused page write lock, long-value lock, referenced-key lock or table lock the same way — 21 attempts, 42 for the read byte of a table opened for reading, sleeping 100 ms between them (`JetLockPurpose`; ACE's `LockRetry` and `LockDelay`, `JetEngineSettings`) — holding its statement's publish gate meanwhile, so the process's other statements on the file wait with it (only its writers, when the waiting statement only reads), the holder's `COMMIT` among them when the holder is a connection of the same process, as ACE's waits (§5); it does not try the holder's user byte.
+- **Registration.** It registers as a connection that does not ask for row-level locking (§5.2). Alone on the file,
+  it tries `0x10000100`, length 255 (the whole of group 1), lets it go, takes `0x10000001` (its group-0 byte) and
+  writes record 1 — it holds **no group-1 byte**; the security name in its record is `admin`, in lower case. Beside
+  an OLE DB user in row-level mode it is refused the whole of group 1 and takes both bytes of number 2; an OLE DB
+  connection opened beside a DAO user alone is refused the whole of group 0, granted the whole of group 1, and takes
+  `0x10000002` alone, as does a third. Either way it makes the connection-control check (§5.4).
+- **Close.** It lets go of the group-0 byte and nothing else: no page-1 lock, no probe of the other users' bytes.
+- **Workspaces.** A second database opened in the same workspace shares the first's transaction: its `UPDATE` of a
+  row the open transaction changed goes ahead, taking no lock. Between workspaces ACE arbitrates in memory, with no
+  lock-file call and no retry: an `UPDATE` of a row another workspace's transaction, or its pessimistic recordset
+  edit, holds is refused at once with **3188**. The workspaces being one user, they hold one byte of a table's
+  region-4 and region-5 windows between them: a statement of the second workspace refused 3188 lets go of the table
+  bytes the first workspace's open transaction held on the table, and the next statement of that transaction's
+  workspace takes them again.
+
+### 10.2 Recordsets
+
+A recordset opens its table **once**.
+
+- A read-only table-type recordset, a snapshot and a forward-only recordset take the table's region-4 byte at
+  `OpenRecordset` and hold it to `Close`.
+- An updatable table-type recordset and a dynaset take the table's locks for writing at the open — the read byte,
+  then the region-6 exclusive, the region-5 byte, the region-6 lock released — and hold the region-4 and region-5
+  bytes until they are closed; their `Close` locks the table's definition page for the counts of the rows they added
+  or removed, lets the region-4 and region-5 bytes go, and writes and lets go of the definition page with the
+  waiting batch (§8.2).
+
+**Edits in page-level mode:**
+
+- A pessimistic `Edit` (`LockEdits` true, the default) takes the exclusive page write lock on the row's data page at
+  the `Edit`, reading the page, and holds it until `Update` has written the page and the slot, letting it go with the
+  waiting batch. An optimistic `Edit` takes nothing; its `Update` takes the page's exclusive lock, reads the page,
+  and — the page having changed since the `Edit` — fails with **3197** and lets the lock go.
+- `AddNew` takes nothing; its `Update` locks the data page the row goes on and its index pages, and no definition
+  page. `Delete` locks the row's data page and its index pages.
+- A Memo field's **assignment** inside an `Edit` — not the `Update` — takes the user's shared byte on the old chain's
+  first page and then the upgrade (§3), and page 1 for the new chain's run; the `Update` locks the column's usage-map
+  page. All go with the waiting batch after the `Update`, and inside a workspace transaction the chain's lock still
+  goes about 500 ms after the `Update`, not at `CommitTrans`.
+- Inside a workspace transaction (`BeginTrans`) the pages an `Update` or `Delete` locks are held to `CommitTrans`,
+  which locks the definition page, writes, and lets go of the pages and then the table's region-4 and region-5
+  bytes — a recordset's `Close` inside the transaction, after it wrote, lets go of nothing.
+- **`Rollback` closes every recordset opened inside the transaction it rolls back**, read-only and updatable alike:
+  their table bytes go at the rollback, and their next move fails with **3420**, *"Object invalid or no longer
+  set."* A recordset opened before `BeginTrans` is left open, moves on and keeps its byte to its `Close`.
+
+**Edits in row-level mode** (§5.1). An `Edit` or `Update` of a row locks **one byte** of the data page's region-2
+window, **the row's index on its page plus one** — the row at index 1 of page 394 is `0x20031402`, at index 0
+`0x20031401` — pessimistic at the `Edit` and held to the `Update`, optimistic at the `Update` and let go with the
+waiting batch; the `Update` writes **the row's bytes alone**, not the page, then its slot once. `Delete` takes the
+row's byte and each index page exclusively, and writes the row's two-byte offset entry and the index pages.
+`AddNew`'s `Update` locks the data page and the index pages **exclusively**, whole, as in page-level mode, and lets
+them go at once. The table locks are those of page-level mode, and no group-1 call is made for an edit. A row's byte
+is refused by another user's exclusive lock on the page (3218 after one round), and refuses one: another
+connection's SQL `UPDATE` of a different row of the page, which locks the whole page, fails with 3218 while a
+recordset's `Edit` holds a row of it. Measured for rows at indexes 0 to 5.
+
+**Long-value reads.** A Memo field's read takes the chain's shared byte (§6.5), held while the recordset stays on the
+row and let go after `MoveNext` or `Close` (with the waiting batch). A snapshot, a forward-only and an updatable
+table-type recordset take the first row's at `OpenRecordset`; a read-only table-type recordset takes none until a
+field is read. Refused, the recordset moves to the row at once and reads its other fields; each read of the field
+fails with 3624 after one round, every time it is read; the row's other long value reads; `MoveNext` and the next
+row's field read as usual.
+
+**The waiting batch.** A recordset's `Update` (or `Delete`) with no workspace transaction waits as a statement on its
+own does (§8.2), about 510 to 530 ms. A `MoveNext` or a field read does not write it; a second recordset's `Update`
+joins it — one batch, the wait started again — and so do `AddNew`/`Update` in a row, one batch about 510 ms after the
+last; `OpenRecordset` and `Database.Execute` write it first, as a statement on its own does; `CommitTrans` writes it
+in its batch.
+
+### 10.3 Errors
+
+Each refusal is one round of 21 attempts, about 2.2 s.
 
 | Situation | Error |
 | --- | --- |
-| `INSERT`, or `UPDATE` moving a row, whose data page with room another user holds | no error, at once: the row goes on another page (§4) |
-| `UPDATE` / `DELETE` / `INSERT` needing a page another user holds exclusively — the row's own data page, an index page | *"Could not update; currently locked."* — native error **3218**. No holder is named and the lock-file record is not read. During the retries the refused user tries the holder's group-0 user byte once |
-| Reading a chained long value whose first page another user holds exclusively | *"Could not read the record; currently locked by another user."* — **3624**, for that value's read, after one round, about 2.2 s; over OLE DB the fetch of the row makes two rounds and leaves the column unavailable, and `ExecuteScalar` of the value fails after three, about 6.5 s (§4). An `UPDATE` naming the column fails with it after one round |
-| `UPDATE` replacing a chained long value whose first page another user holds the shared byte on — `SET Notes = Notes` included | *"Could not save; currently locked by another user."* — **3202**, after about 2.2 s |
-| `UPDATE … SET Notes = Notes` of a chained long value whose first page another user holds exclusively | **3624**, after about 2.2 s: one round. An `UPDATE` naming no long-value column goes ahead at once (§4) |
-| `DELETE` of a row whose chained long value another user holds the shared byte on | no error: after about 2.2 s the row is deleted and the chain left allocated (§4) |
-| `INSERT` into a table with an AutoNumber whose TDEF page another user holds | **3218** after about 2.2 s, nothing written (§4) |
-| `DELETE` (row by row or emptying the table), `UPDATE` naming a column of an index whose total is not 0, or `INSERT` into a table with no AutoNumber, whose TDEF page another user holds | no error, at once: one attempt, and the counts are left unwritten for good (§4) |
-| A statement giving back a chain alone, page 1 held — a `DELETE`, or an `UPDATE` replacing the chain with a run in hand | no error: after about 2.2 s, one round, the statement goes on, its batch without page 1; the chain waits for the session's next look that is granted (§3) |
-| Any statement on its own begun while a look is due, page 1 held | no error: two rounds as it begins and one more before each table it opened is closed — a `SELECT` of one table 8.7 s — and the statement runs (§3). LibRed makes the two rounds as it begins |
-| A statement that needs a new run of pages, page 1 held — an `INSERT … SELECT` that fills the table's data page, an `UPDATE` replacing a chained long value, in a session that has reserved no run | **3218** after about 2.2 s: one round. The `INSERT … SELECT` keeps the AutoNumbers it drew and the rows it counted before the refusal (the counter one ahead of the row count: the refused row drew its number), its rows gone, the slot two higher, page 1 untouched; the `UPDATE` writes nothing, no slot. LibRed does the same |
-| The same `INSERT … SELECT`, page 1 held, in a session that holds a run of its own it has partly used (a `CREATE TABLE` and an `INSERT` of 100 wide rows earlier in the session) | **3218** after about 6.5 s: three rounds. The AutoNumbers it drew and the rows it counted kept as above — the counter at return, the row count about 2 s after, the slot one higher each time — its rows gone. The three rounds are the statement's own 21 attempts for the run, and the two looks its failure makes for the pages its undone rows took — the probe and 21 attempts each, one before its source table is closed and one after the definition page of the counts it keeps (§3). The pages the undone rows took are in neither global map: a later look with page 1 free, or the close, gives them to the free map; the close with page 1 held still, its three rounds spent, leaves them in neither. LibRed does the same (`PageChannel.RollbackTransaction`, `PageAllocator.Look`) |
-| A close with pages to give back, page 1 held | no error: alone, three rounds of 21 attempts when pages wait for a look (two looks under the probe, then the lock without it) and one round with only a run to give back; one round with another user connected; then closed writing nothing of page 1, the pages in neither map (§3) |
-| `ALTER TABLE` / `CREATE INDEX` / `DROP TABLE` on a table another user's open reader holds | **3211** after about 2.2 s |
-| A design change of a table the connection itself has in use — its own open reader, or its open transaction having written it (§4) | **3211** at once, no retries; on an exclusive open too |
-| `SELECT`, `UPDATE`, `DELETE` of a table another user holds for a design change (its `ALTER TABLE` in an open transaction) | *"The table '\<name\>' is already opened exclusively by another user, or it is already open through the user interface and cannot be manipulated programmatically."* — **3008**, after about 4.4 s: two rounds of the retries, 42 attempts at the shared table-read byte and nothing else. An `INSERT` into it — which opens the table once where the others open it twice (§4) — 3008 after one round, 21 attempts, about 2.2 s |
-| A write of a table whose region-5 range (table-write) or region-6 range (deny-write) another user holds | after about 2.2 s, one round: an `INSERT` *"The table '\<name\>' is already opened exclusively by another user, or it is already open through the user interface and cannot be manipulated programmatically."* — **3008** — beside region 5, and *"The database engine could not lock table '\<name\>' because it is already in use by another person or process."* — **3211** — beside region 6; an `UPDATE` *"Operation must use an updateable query."* — **3073** — and a `DELETE` *"Could not delete from specified tables."* — **3086** — beside either, a read-only user's too. A `SELECT` is refused by neither |
-| A read-only user's `UPDATE`, `DELETE` or `INSERT` | **3073**, **3086**, **3073**, once the table is open for writing (§4) |
-| A `DELETE` of a parent row, or an `UPDATE` naming its referenced key — with a cascade or none, a child there or not — beside another user's hold of a child table's window | after about 2.2 s, one round: region 4 and region 5 *"The table '' is already opened exclusively by another user, …"* — **3008** — and region 6 *"You tried to lock table '' while opening it, but the table cannot be locked because it is currently in use. Wait a moment, and then try the operation again."* — **3009** — the table's name empty |
-| `CREATE TABLE` beside another user's hold of MSysComplexColumns' window | after about 2.2 s, one round: region 6 **3211**, regions 5 and 4 **3008**, naming the table being created |
-| An `UPDATE` through a join whose `SET` reads the other table, beside another user's hold of that table | its region 5 or region 6: no error — one round, then the statement goes on and succeeds (§4); its region 4: **3008** naming it after two rounds; the joined row's page there: **3218** after one round |
-| DAO: `OpenRecordset` beside another user's hold of the table's window | one round, about 2.2 s. Region 4, every recordset: **3008** naming the table. Region 6, an updatable table-type recordset: **3009** naming the table; region 5: **3008**. A dynaset refused region 6 or 5 opens read-only after the round; a read-only recordset meets neither (§3) |
-| DAO: a recordset's `Edit` (pessimistic), `Update` (optimistic) or `Delete` of a row whose page another user holds; a Memo field's assignment beside another user's lock on the chain's first page | **3218** after one round; **3202** beside a shared byte and **3624** beside an exclusive lock, after one round (§3) |
-| DAO: a move of a recordset opened inside a workspace transaction since rolled back | *"Object invalid or no longer set."* — **3420**, at once |
-| `DELETE` of a parent row, or `INSERT` of one, whose key is on an index page another user's foreign-key check holds (§4) | **3218** after about 2.2 s. Once that user has committed, the `DELETE` fails with *"The record cannot be deleted or changed because table '\<child\>' includes related records."* — **3200** |
-| `INSERT` of a child row, or `UPDATE` of its foreign key, with a page of the parent's index on the seek's way — the root or the leaf — held exclusively by another user (its `DELETE` of a parent row, in an open transaction) | *"Could not read the record; currently locked by another user."* — **3624**, after about 2.2 s: one round |
-| `INSERT` of a child row, or `UPDATE` of its foreign key, beside another user's design lock on the parent | *"The table '' is already opened exclusively by another user, or it is already open through the user interface and cannot be manipulated programmatically."* — **3008**, the name empty, after about 2.2 s: one round |
-| DAO: an `UPDATE` of a row another workspace of the same process holds — its open transaction, its pessimistic `Edit` | *"Could not update; currently locked by another session on this machine."* — **3188**, at once: no lock-file call, no retry |
-| DAO: an optimistic recordset `Update` of a row whose page changed since its `Edit` | *"The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time."* — **3197**, at once |
-| An SQL `UPDATE` of a row another user deleted since the connection's poll (§6) | **3197**, at once; a `DELETE` of it reports the row deleted and no error — or **3167** *"Record is deleted."* when the connection has the data page as it now is and the index page as it was |
-| A statement on a table another user created, dropped or indexed since the connection's poll (§6) | created: **3078** (`SELECT`), **3192** (`INSERT`), **3010** (`CREATE TABLE` of the name); dropped: **3011**; a new index: **3159** for `SELECT` and `UPDATE`; a new column and an `INSERT` with the old number of values: **3346** |
-| `ALTER TABLE` / `CREATE INDEX` on a table another user holds (its shared byte on the TDEF page, e.g. inside a transaction) | refused 21 times on the exclusive region-4 lock, then *"The database engine could not lock table '\<name\>' because it is already in use by another person or process."* — **3211**. After the other user commits, the same DDL succeeds |
-| Any open the database file itself refuses — a sharing violation: shared or read-only while a user, or another program, holds it with no sharing; exclusive while anyone has it open | ACE **looks in the lock file**: it opens it as a connecting user does (§1), creating it when missing, reads the **first record** (64 bytes at offset 0), takes no lock, closes it and deletes it, which another handle on it refuses. A first record there: **3704**, naming it (below), whoever is connected — a record a user long gone left, when that is what the file starts with. No record (the file empty, or not to be opened): *"Could not use '\<path\>'; file already in use."* — **3045**. A writable shared open then tries the database for reading, shared for reading only: granted — the holder only reads it — it is a **read-only open** with no lock file and no user; refused, it looks in the lock file again and reports that second look. Not having read the database, ACE names the lock file it looks in by the database's name: `.laccdb` for `.accdb`, `.accde`, `.accdr` and `.accdt` in any case, `.ldb` for every other name. The 3045 text carries the path only for those four extensions in lower case; for any other name (`a.ACCDB`, `m.mdb`, `c.dat`) it reads *"Could not use ''; file already in use."* |
-| A read-only open whose lock file cannot be opened (§1) | *"Could not lock file."* — **3050** |
-| An open with all 255 user numbers taken (§3) | *"Too many active users."* — **3239**, after about 1.5 s |
-| An open on a machine whose computer name does not fit 31 bytes (§1) | *"Your network access was interrupted. To continue, close the database, and then open it again."* — **3043** |
-| A shared or read-only open while a user bars new connections — the group-5 byte of a number that has a record, other than the newcomer's own, held (§3) | *"The database has been placed in a state by user '\<security name\>' on machine '\<computer name\>' that prevents it from being opened or locked."* — **3734**, the names read from that user's lock-file record |
-| A shared or read-only open while group 5 is held and no user is found — a byte of a number with no record or of the newcomer's own number, or byte 0 of group 6 held and no other number's group-6 byte (§3) | *"The database has been placed in a state by an unknown user that prevents it from being opened or locked."* — **3733**, after ten rounds |
-| Exclusive open while a shared user is connected | *"You attempted to open a database that is already opened by user '\<security name\>' on machine '\<computer name\>'. Try again when the database is available."* — **3704**, the names read from the lock file's **first** record, in the ANSI code page (over OLE DB the number is the error's `SQLState`): the row above |
+| `OpenRecordset` beside another user's design lock (the region-4 window) | **3008** naming the table — one round, where a SQL `SELECT`, which opens the table twice, makes two |
+| An updatable table-type recordset's open beside another user's region-6 window | **3009** *"You tried to lock table '\<name\>' while opening it, but the table cannot be locked because it is currently in use. Wait a moment, and then try the operation again."* |
+| The same beside its region-5 window | **3008** |
+| A dynaset refused region 6 or 5 | no error: it opens read-only after the round. A read-only recordset meets neither; another user's region-5 byte refuses nothing |
+| A pessimistic `Edit`, an optimistic `Update` or a `Delete` of a row whose data page another user holds | **3218** |
+| An `AddNew`'s `Update` whose data page another user holds | no error: it tries the page once and puts the row on another page (§6.2) |
+| A Memo field's assignment beside another user's shared byte / exclusive lock on the chain's first page | **3202** / **3624**, and the `Edit` is over |
+| A move of a recordset opened inside a workspace transaction since rolled back | **3420**, at once |
+| An `UPDATE` of a row another workspace of the same process holds | *"Could not update; currently locked by another session on this machine."* — **3188**, at once: no lock-file call, no retry |
+| An optimistic `Update` of a row whose page changed since its `Edit` | **3197**, at once |
+| `TableDef.Fields.Append` with the table's definition page held | **3218** after about 10.9 s (§7.4) |
 
-LibRed raises each of these opens' errors as an `IOException` with ACE's text (`JetUserRegistration.RefusedOpen`, `PageChannel.Open`), looking in the lock file as ACE does. Off Windows it uses no lock file, and an open the operating system refuses surfaces the operating system's own exception.
+## 11. LibRed
 
-What a user's statement meets after another user's design change, until its poll, is in §6: a column is there on its next statement, a new table is not found, a dropped one fails with 3011, a new index with 3159.
+### 11.1 Scope
 
-## Not known
+On **Windows**, every shared or read-only open — every connection, two in one process included — is a Jet user of
+its own (one per `PageChannel`, each with its own lock-file handle and its own `PageCache`) and does what §1–§9
+describe, except where §11.3 says otherwise. Locking lives in `LibRed.Core` alone; the Engine, ADO and EF layers hold
+none of it.
+
+- **An exclusive open** takes part as ACE's does: share mode None, no lock file, no range lock, slot 0.
+- **Off Windows** LibRed uses no lock file and takes no lock: it is a single-writer engine there, and two processes
+  writing one file corrupt it. Connections that are no Jet user — off Windows, or a file opened with no lock file —
+  share one page cache for each file, see each other's commits at once, write each commit as it is made (no waiting
+  batch), and are kept apart by the commit-time comparison of each page with the image it was derived from: a stale
+  writer fails its commit with a write-conflict error. A reference a transaction relied on is recorded
+  (`PageChannel.DependOn`) and checked again at commit.
+- A connection's own design change of a table it has in use is refused with 3211 on **every** open, exclusive and
+  off Windows included, from the same record of what its statements, transaction and results hold.
+
+| Concern | Where |
+| --- | --- |
+| Lock offsets and shapes | `JetLockLayout` (the one copy of the layout; `UserRecord`, `UpgradeRanges`) |
+| The OS range-lock primitive | `JetLockFile` |
+| Registration, user locks, connection control, the probe | `JetUserRegistration` (`Connect`, `TakeUserNumber`, `PassConnectionControl`, `SetConnectionControl`, `TryLockOthers`, `Lock`, `RefusedOpen`) |
+| Opening the database by how the lock file answered | `PageChannel.Open` |
+| A connection's locks, a result's locks | `ConnectionLocks` (`LockPage`, `LockTable`, `ReadLongValue`, `KeepForRow`, `StatementBegins`, `TransactionEnded`, `RolledBack`, `ResultReading`), `TableUse`, `JetLockPurpose` |
+| Page locks and reads under them | `PageChannel.LockForWrite`, `LockForUpdate`, `LockOnTheWay`, `ReadUnderLock`, `LockThenRead`, `LockAtCommit`, `UnlockLater` |
+| Batches, slots, the waiting batch | `PageChannel.PublishBatch` (every batch and its slot writes), `PublishLater`, `WriteWaiting`, `PublishAheadOfCommit` |
+| The poll | `PageCache.Poll`, `PageChannel.Ticked`, `PageChannel.Poll` |
+| Counters | `TdefCounters`, `PageChannel.CountAtStatementEnd`, `WriteCounts`, `KeepCountsOfFailure`, `RestoreKeptCounters` |
+| The look at the global maps | `PageAllocator.Look`, `ReturnReleasedPages`, `RollBackTo`; `PageChannel.WhileAlone`, `LookBeforeStatement`, `LookAtCommit` |
+| MSysObjects' definition page rewrite | `CatalogRewrite` (`RowAddedOrRemoved`, `UpdateThroughJoin`, `TableLocked`, `Close`) |
+| ACE's engine settings | `JetEngineSettings` (`LockRetry`, `LockDelay`, `FlushTransactionTimeout`, `SharedAsyncDelay`, `PageTimeout`, …) |
+| The in-process seam | `ILockManager` / `MonitorLockManager` |
+
+### 11.2 What it does
+
+**Lock file and registration (§2, §5).** The same record (`GetComputerNameA`'s bytes, and `Admin`), the same opens,
+`FILE_FLAG_RANDOM_ACCESS` but not `FILE_FLAG_OPEN_NO_RECALL` (which .NET's file API does not pass). Access denied
+makes a writable shared open a read-only open registered as no user; a sharing violation, or the file gone at its
+second open, an exclusive open — and, the database being open elsewhere, a read-only one; a read-only open is refused
+with ACE's 3050. A connecting user's two opens of the lock file and a closing user's delete are made one at a time in
+the process. Any other failure of the lock file refuses the open with the operating system's exception. LibRed has no
+DAO surface and no locking-mode setting: a connection opened for writing registers as ACE's default OLE DB
+connection does, asking for row-level locking, and a read-only one as `Mode=Read` does, not asking — so beside a DAO
+or read-only user a writable connection holds its group-0 byte alone. It keeps the byte it got of a number it did not
+take, walks the numbers for 1.5 s when all are taken (3239), passes over the numbers whose slot is below `00 01`, makes
+the slot check of §8.7 (refusing with ACE's 3343 text as an `InvalidDataException`) and the connection-control check
+call for call. Every refused open is an `IOException` with ACE's text, its group-1 and group-0 bytes released first,
+the lock file closed and its delete tried. Connection control is `JetDatabase.BarsNewConnections` — true for ACE's 1,
+false for 2 — set by the setter's one round, counted, let go at close before the user bytes; an open that is no Jet
+user takes the value and holds nothing. A process's connections make the check one at a time.
+
+**The probe, the look and the close (§5.5–§5.7).** The same calls: a look as a statement on its own begins (asked
+twice when refused), as one that gave pages back ends, at a `COMMIT`, as a statement on its own fails (once for each
+table it has open), and at close with the close's calls; a `ROLLBACK` locks and writes nothing. A connection that is
+no Jet user takes no probe and counts as alone. Deregistration makes no probe. An idle close decides from page 1 as it
+has it cached, which another user's close changes only through its poll.
+
+**Table locks (§6.1).** Every table a statement opens for its rows — not the catalog tables LibRed reads for itself —
+takes its read byte, two rounds of retries when opened for reading and one for an `INSERT`'s target; every table it
+writes (an `UPDATE`'s and a `DELETE`'s target before a row is read) the write locks too, held as ACE holds them. The
+table's TDEF page is read from the file under each newly taken table lock, so the table a statement opens is the one
+that page then says it is (`JetDatabase.OpenTable`): a column another user added is there, and a table another user
+dropped, which the catalog still names until the poll, is refused with 3011.
+
+- **A query's read bytes belong to its result** (`JetDatabase.HandBackResult`, reported by the engine's
+  `ResultSet.HandedBack`) until the enumeration reading its rows is disposed — an ADO reader's close — through the
+  connection's later statements; rows enumerated more than once are held until the last enumeration is disposed
+  (`OpenResult.BeginReading`). When a transaction that wrote the result's table ends, the table-write byte stays with
+  the result. A rollback closes the results handed back inside the transaction it rolls back. `ExecuteNonQuery` of a
+  query keeps none, and closing the database lets every one go.
+- **The Core API outside a statement is DAO's recordset.** A read, an index seek or a scan, in a transaction or not,
+  and a query's rows read again after their result let go, is a read-only recordset opened for that read and closed
+  as it ends: the region-4 byte from its first row to its end or disposal (`Table.LockForRead`), refused with 3008
+  after one round. A rollback closes an enumeration begun inside the transaction (its next row fails with 3420) and
+  leaves one begun before it open. A row written through it (`Table.Insert`, `Update`, `Delete` on a table opened by
+  `JetDatabase.OpenTable`) is an updatable table-type recordset opened for the write — the table's write locks, held
+  for the write or to the end of the caller's transaction; refused, 3008, 3009, 3008 naming the table
+  (`TableUse.Write`) — and waits to be written as a recordset's `Update` does. `JetDatabase.BeginInsert`,
+  `Table.BeginUpdate` and `Table.BeginDelete` are not recordset calls: they are the opens of an `INSERT`, `UPDATE`
+  and `DELETE` statement. A read made while a result whose reading has begun holds the table's byte is covered by that
+  result (`ConnectionLocks.ResultReading`).
+- **Design changes** take region 4 exclusively in one call, as ACE's; a calculated column added to a table with rows
+  is validated against the catalog's definition and its rows computed under the design lock; a table the transaction
+  holds the design lock of takes no further table lock (`ConnectionLocks.LockTable`). A design change made through
+  the Core API outside every statement and transaction makes the own-use check and takes no design lock: it runs in
+  no transaction that could own one.
+- **A read-only user** opens the target of an `UPDATE`, `DELETE` and `INSERT` and is refused then, as ACE's
+  (`Table.BeginUpdate`, `Table.BeginDelete`, `JetDatabase.BeginInsert`).
+- Within one connection the lock table counts its holders — its statement, its transaction, a result being read — and
+  takes one OS lock per window.
+
+**Page locks (§6.2).** A registered user that is not read-only locks every existing page it writes; none on a page the
+global map has just given it. **It locks a page before it reads the bytes it changes**, and reads it from the file as
+the lock is newly taken (`PageChannel.ReadUnderLock`), whatever it had cached; where ACE takes no lock on a page it
+leaves as it is, it looks first and then locks and reads again before changing it. A row an `UPDATE` or `DELETE` read
+before its page was locked is read again under the lock when the page differs (`Table.LockRow`) and the engine
+evaluates the `WHERE` and `SET` on it, as §9.3; no statement is run again. Inside a transaction the lock is taken when
+the page is first written, before its committed image is read as the commit's baseline, and held until the commit's
+batch has ended — for a statement on its own, until the waiting batch is written — or until the transaction, or the
+savepoint frame that first wrote the page, is rolled back. A page refused by one connection's lock is refused to
+another connection of the same process at the statement, with 3218, not at `COMMIT`. A refused lock is retried as §4
+says (`JetLockPurpose`), sleeping 100 ms between attempts and holding the statement's publish gate meanwhile, so the
+process's other statements on the file wait with it (only its writers, when the waiting statement only reads) — the
+holder's `COMMIT` on another thread among them, as ACE's waits. The data page with room a row is to go on
+(`RowInserter.FindPageWithRoom`) is tried once (`JetLockPurpose.RowPlacement`) and passed over, its free-space bit
+left set. A page whose write lock is refused is let go from the cache (`PageChannel.LockThenRead`).
+
+LibRed has **no row-level mode**: it locks a page it writes exclusively, a range that covers the bytes of the rows at
+indexes 0 to 255 and more — so it is refused the page while a DAO recordset holds a row of it, and refuses a
+recordset's row byte while it holds the page — and it reads the page again under its lock before it changes it, so
+the row bytes another user wrote meanwhile are in what it writes back. It takes no byte of its own on a data page:
+its shared bytes are on a chain's first page and on index pages.
+
+**Index paths and foreign keys (§6.3, §6.4).** `IndexTree.Descend` locks root and leaf exclusively
+(`PageChannel.LockOnTheWay`: a root above the leaf joins the transaction as the file has it and no batch writes it) and
+a node with the shared byte (`JetLockPurpose.IndexNode`, held as a referenced key's byte). The row's check of a
+relationship is the engine's, passed to `Table.Insert` and `Table.Update` as their `reference`, and Core runs it at
+the relationship's index (`RowInserter.UpdateIndexes`, `RowInserter.CheckReferences` → `PageChannel.CheckReference`),
+then asks a unique index for a duplicate, then adds the entry. The parent is opened with no lock
+(`JetDatabase.OpenReferenced`); the seek (`Table.SeekRowsWithIds`, `IndexTree.Seek`) takes the parent's region-4
+byte for the seek alone (`TableUse.Reference`) and the shared byte on each page it goes down
+(`JetLockPurpose.ReferencedKey`), none for a `NO INDEX` relationship. A reference held under these bytes is not
+checked again at `COMMIT`. On the parent's side the engine announces a child search (`Table.BeginChildSearch`, from
+its `FindChildRows`) and Core opens the child table for writing (`TableUse.Children`); a table opened so and not
+written does not count as a table the statement wrote. A cascade's child rows are written after the parent row's own
+write, each parent row's children before the next parent row (`CascadeDelete`).
+
+**Long values (§6.5).** A chained value is read under its shared byte (`ConnectionLocks.ReadLongValue`), the first page
+read from the file as the byte is newly taken and its later pages as cached until the poll. Inside a statement the byte
+is held through the statement and let go with what waits (`PageChannel.UnlockLater`); outside every scope it is the
+row's — a result's reading holds it until it moves to its next row or is disposed, a Core API enumeration the same, a
+single read until it returns (`ConnectionLocks.KeepForRow`; `OpenResult.NextRow`, which costs a registered user's row
+with no such byte one field read). Refused: 3624 after one round for a statement's read and a Core API read
+(`JetLockPurpose.LongValueRead`); after three rounds for a result's first row read after the statement returned and
+two for a later one (`LongValueFirstRow`, `LongValueLaterRow`). An `UPDATE` replacing and a `DELETE` removing a chain
+take the shared byte and then the upgrade (`ConnectionLocks.LockPage`) before reading the chain; refused, 3624 or
+3202, and the `DELETE` leaves the chain as ACE's does. An `UPDATE` reads the long values its `SET` names and no other,
+and a `DELETE` none (`Table.ReadToWrite`), where nothing else of the row's rules reads the column.
+
+**Statements (§7).** An `UPDATE` is told the columns its `SET` names (the engine passes them to `Table.Update`, and a
+Core API caller the same way), locks and writes what ACE's does for each matched row — the data page written though
+the row comes out as it was (`RowInserter.Update`), each index's leaf on a column set rewritten
+(`IndexTree.RewriteEntry`), a key counted as moved (`RowInserter.CountKeyMoved`) — so after the same `UPDATE`s the
+file is ACE's byte for byte, on an exclusive open and off Windows too. An `INSERT` into an AutoNumber table locks the
+TDEF page first; the other counting statements lock it where they count, once, tried once
+(`JetLockPurpose.DefinitionCounts`), counting rows in one write as the statement ends
+(`PageChannel.CountAtStatementEnd`); refused, the counts are left as the file has them. Inside an explicit transaction
+the counting stays with the transaction and the `COMMIT` locks each definition page and counts on it as the file then
+has it. The row count stops at 0. Design changes write the catalog row before the definition page
+(`SchemaEditor.WriteTdef`), lock the definition pages as the statement ends, and inside a transaction at `COMMIT`
+(`PageChannel.LockAtCommit`); read the table's first row under the design lock (`SchemaEditor.DesignTable`); lock
+page 2 between the catalog row's page and the definition page for a `MEMO` table in a version-2 file
+(`SchemaEditor.LocksCatalogBeforeDefinition`); and write the table's version properties
+(`SchemaEditor.DeclareMinimumVersion`), locking page 0 after their pages (`PageChannel.RaiseFormatVersion` leaves the
+lock to the caller, or to the commit). A rename (`ALTER TABLE … RENAME TO`, which ACE's SQL does not have) locks and
+writes what DAO's rename does (`SchemaEditor.RenameTable`). MSysObjects' definition page is rewritten by the same rule
+as §7.5, from the session's first row added to or removed from a system table (`RowInserter` →
+`CatalogRewrite.RowAddedOrRemoved`; a write lock on two tables in one statement's frame, `PageChannel.LockTable`; an
+update through a join as it ends, `CatalogRewrite.UpdateThroughJoin`; inside a transaction after any statement that
+opened a table, `CatalogRewrite.TableLocked`), each lock tried once (`JetLockPurpose.CatalogRewrite`), and its close
+writes MSysACEs' and MSysObjects' definition pages with whatever it gives back of page 1 (`CatalogRewrite.Close`).
+Page 2's lock and a statement's lock for its counts are each tried once, so their order between two users makes
+neither wait; a statement refused page 2 keeps nothing of it for a later batch; the close locks and writes page 1
+only when it has pages to give back or a released map to merge. A `DELETE` takes each row's data page, and the
+usage-map page its free bit is on, before the row's index entries and those before its long values
+(`RowInserter.Delete`); the tables a cascade reached are counted first, in the order it reached them, then page 2
+is locked, then the statement's own table is counted (`PageChannel.WriteCounts`); an `ADD COLUMN` of a `MEMO` or OLE
+column writes the table's usage-map page before the catalog row's page and the definition page — each as ACE's.
+
+**Own-use refusals (§6.1).** Beyond ACE's cases, a statement that has opened a table to read it and then asks for its
+design lock has the table in use and is refused 3211 — there is no upgrade in region 4. A result counts from its
+statement until its reading is disposed, or, never read, until the connection's next statement begins. On a
+connection that is no Jet user an enumeration of a table's rows counts while it is open, the read of one row or a
+seek not (it takes nothing and is over as it returns); a write made through the Core API inside a transaction counts
+on every connection until the transaction ends, whether or not a statement has run in it. A complex column's flat
+table, written by a statement, is opened as a recordset opens it.
+
+**Writing pages (§8).** A batch is one publication — a transaction's commit, or a page write outside a transaction —
+written as §8.1: new pages first after the one-byte write (twice for a `COMMIT` and a transaction that changed the
+design), then `00 00` before two or more existing pages, the existing pages ascending, and the slot. A page past the
+end of the file that holds nothing — one the allocator stepped over — is never written; the file is grown over another
+user's run by the one-byte write. The counter is the channel's own, read from its slot at its first batch. Page 0 is
+written only up to `0xE00`, and its cached image takes the table back from the file, so a page-0 write leaves every
+other user's slot as it is on disk; the commit-time conflict check ignores a difference confined to the table. A page
+nothing changed is not written, a batch left with none writes nothing, and a write outside a transaction that changes
+nothing takes no page lock. The waiting batch, its 500 ms, its restarts and what waits with it are ACE's
+(`JetEngineSettings`); a write through the Core API with no transaction open waits as DAO's `Update` does, and a Core
+API read writes what waits first. Another connection of the process whose statement waits for a lock the batch holds
+has the batch written inside its retries once the wait is over — by its own thread when it holds the process's publish
+gate. The early write is `PageChannel.PublishAheadOfCommit`: a statement in a transaction that changed the maps only by
+taking pages leaves them to be written about 500 ms after it, and every TDEF page changed only in its counters leaves
+its AutoNumbers (`0x14`, `0x1C`) to be written; their next lock and the `COMMIT` read the page again and put the
+transaction's counting on top. A later `INSERT` that comes while the TDEF page waits finds it held and changes the
+image that waits; a rollback writes nothing of the AutoNumbers written early. Held to `COMMIT` instead: a TDEF page
+changed in more than its counters (a design change), a catalog table's, maps the transaction freed a page in, grew or
+converted, and the maps after a statement that failed until the transaction's next statement that succeeds. A
+statement on its own's pages wait with the connection, which reads them, their write locks held, and no other
+connection of the process or user reads them; a transaction that changes a page which waits derives its change from
+the image that waits, and that image is what the wait's end writes. An open transaction keeps its own pages, locked
+since it changed them, and its `COMMIT` writes them as it has them. A refused `INSERT`'s AutoNumber is written by the
+statement's rollback, in a batch of its own inside the statement (what else ACE's `INSERT` refused a locked page
+writes on that page is not measured; LibRed takes the row count back). A failed statement is undone whole and writes only what the rollback must keep, in at
+most two batches: the AutoNumbers drawn, then the maps put right and the counting a failure keeps (a `DELETE` or
+`INSERT` refused at a later row counts the rows it had finished with, and of a row a relationship refused the index
+entries alone; the engine says which rows stand, `JetDatabase.AcceptCounters`). It flushes the file when ACE does: at
+the first of the channel's 5-second ticks that comes 2 seconds or more after its last batch.
+
+A write the file refuses (§8.6) is tried once with nobody to tell — by the timer, or by another connection while it
+waits for a lock — and then by each statement on its own, `COMMIT` and `ROLLBACK`, failing with ACE's 3046 text
+(`InvalidOperationException`); the close tries twice and reports nothing, letting go of the file, its locks and its
+registration whatever each step meets. A page read the file refuses is 3046 as well. A write that fails for any other
+reason reports the operating system's `IOException` from the call that made it. **A failed publication** is undone:
+every page written put back, the file cut back to where it ended (only while no other user has grown it further), and
+the slot put back to its value before the batch; a page that cannot be put back leaves the slot as the batch left it —
+`00 00` after two or more existing pages — which refuses every later open, as a user killed inside a batch does.
+
+**The poll (§9).** Each registered connection reads MSysObjects whole as it connects (`JetCatalog.ReadAtConnect`) and
+reads the 512-byte table on its tick, every `PageTimeout` (5 s) from its open, on a thread of its own, inside a
+running statement as between two, and at no statement, lock or commit. When a slot other than its own has moved it
+drops every cached page image and parse at once, measures the file's length again and marks the schema changed, so
+the catalog and the format version are re-read and the DDL cache revalidates. `PageChannel.Poll` makes the read at
+once, as `Idle dbRefreshCache` does. The file's length is measured again with every page read from the file. Until
+the poll a statement runs on its cache as §9.2 says — a table created meanwhile not found (3078, 3192) and its name
+refused to a `CREATE TABLE` (3010, asked of the catalog's index under the row's locks, `JetCatalog.InsertObjectRow`),
+a new column counted by an `INSERT` with no column list (3346), a dropped table 3011, a renamed one read under its old
+name, a table another user indexed refused 3159 until the poll or the connection's own design change of it
+(`JetCatalog.Opening`); a unique key is looked for in the index as read under the write's locks
+(`IndexTree.KeyExists`) and a design change is made to the table as its definition page has it under the design lock.
+An exclusive channel, and one that is no Jet user, does not poll.
+
+### 11.3 Where LibRed differs from ACE
+
+Each row is listed, with what would settle or match it, in `verification-backlog.md`.
+
+| Area | ACE | LibRed |
+| --- | --- | --- |
+| Lock file | opened with `FILE_FLAG_OPEN_NO_RECALL` | without it (no other user can observe the flag) |
+| A refused lock in page-level mode | tries the two bytes at offset 256 and 256 + n (§4.1) | tries neither |
+| A refused user with pages to give back | tries the holder's group-0 byte during its retries | does not |
+| A look that stays refused | asked again before each table a statement opened is closed, twice after locking page 1 for a run, before and after the definition page — a `SELECT` with page 1 held waits four rounds | asked as a statement begins (twice), as one that gave pages back ends, and once per table a failing statement has open — two rounds for that `SELECT` |
+| A Core API write in a transaction with no savepoint | — (no such caller) | counts as a statement on its own, and looks as the transaction commits |
+| A result never read | its reader holds the table byte to its close, through the connection's later statements | lets it go as the connection's next statement begins (a result has no close for its caller to call) |
+| A Core API enumeration under a rollback | DAO recordset under a workspace rollback: not measured | a rollback does not close one begun inside the transaction while an older enumeration of the table is open |
+| Long-value bytes of a result's row | taken at the first fetch of a column of the row; `ExecuteReader` takes the first row's | taken as the row is read (a row carries its values); a query that sorts, groups or joins reads its long values as it reads its table |
+| A refused long-value read | the row is returned with that column failing, and reading goes on | the read of the row fails (3624) and the enumeration ends; a predicate evaluated as rows are read is retried as a row's fetch |
+| An `UPDATE` not naming a long-value column | reads none (where measured) | reads it to hold the row to a `CHECK`, a calculated column, an index on it or `NOT NULL`, under its shared byte |
+| `UPDATE` through a join whose `SET` reads the other table | opens it for writing and locks each joined row's page there | takes its read byte alone |
+| An `UPDATE` of a referenced key | looks for the children before the new entry is placed | after |
+| A row failing two rules | refused by the first index in index order; a `CHECK` before any index | an `UPDATE`'s duplicate key is found before the row is written; a `CHECK` is evaluated after the row is written, its parents' bytes taken first |
+| A relocated row's `UPDATE` | locks a second data page with room and the usage-map page, writing neither | locks neither |
+| A `ROLLBACK` releasing | the table locks first | the pages, the bytes, then the table locks |
+| Design change: order of the catalog tables' definition pages at the end and at `COMMIT` | follows no rule found | the order it first wrote a row of each |
+| Design change: a relationship's parent's design lock | after the catalog rows (at once for `DROP TABLE`) | before them |
+| Design change: a view or relationship | read byte of a view's source; MSysComplexColumns opened | neither |
+| `ADD COLUMN … COUNTER` to a table with rows | data page, definition page, catalog row | the catalog row's page first |
+| `ALTER COLUMN` | takes the first row's chain bytes | reads every row's long values, taking each chain's byte |
+| `ALTER COLUMN` from `COUNTER` to `LONG`; to `COUNTER` with rows | lays the rows again and rebuilds the index; refuses (3259) | does neither; goes ahead |
+| `DROP INDEX` in a transaction | locks the usage-map page at `COMMIT` | at the statement |
+| Release order of a design change's pages | the reverse of the lock order | the lock order |
+| `ADD`/`DROP CONSTRAINT … CHECK` | — | leaves the check's catalog row's bytes elsewhere in the data page's free space, and locks the property page and the catalog row in the other order |
+| `DROP TABLE` in a transaction | leaves the dropped table's usage-map records (three bytes `40`) | clears them |
+| A failed design change's `COMMIT` | a failed `DROP CONSTRAINT` writes nothing; a failed `ADD CONSTRAINT … FOREIGN KEY` has written its catalog rows (counts on pages 2, 3, 5 stay, both definition pages written); a unique index refused over duplicates and an `ALTER COLUMN` refused at a value write the definition page and page 1; a `CREATE TABLE`/`VIEW` of a name in use takes and lets go of locks | a failed `DROP CONSTRAINT` rewrites page 2; the others write nothing, the foreign key refused before its rows are written; the name in use takes nothing |
+| A design change on its own refused the table's definition page | returns with no error, nothing changed | 3218 after its round |
+| A design change refused the catalog row's page | goes on without it, or (storing a property) fails after two rounds | 3218 after one round |
+| A `ROLLBACK` of a design change | writes nothing; the kept counts go with a later batch of pages 2 and 3 | writes the kept counts at the `ROLLBACK`, in a batch of their own (its slot one higher than ACE's from then on) |
+| Cascading `UPDATE` and page 2 | locks it after the first parent row's children | as the statement ends |
+| A `DELETE` giving pages back | locks page 1 once, after the definition page | as each row's chain goes |
+| Order of a batch's existing pages | not ascending; rule not known | ascending |
+| A large statement on its own | written in several batches while it runs | one batch |
+| A wait that does not end | about half of the statements begun less than a second after the last deferred write are left to the next statement, `COMMIT`, `ROLLBACK` or close | every wait ends |
+| A free map's record grown inside a transaction | written early, about 500 ms after the statement | held to `COMMIT` |
+| Format-version raise in a transaction | page 0 written alone about 500 ms after; MSysObjects' usage-map page locked | page 0 with the `COMMIT`; that map page not locked |
+| A multi-row `UPDATE` refused at a later row | keeps the rows before it | undoes the whole statement (statement semantics the engine owns) |
+| A refused page of a waiting batch, seen by another connection of the process | its `SELECT` fails 3046; its `UPDATE` fails 3046 at once | reads the page from the shared cache: the `SELECT` runs; the `UPDATE` fails 3218 after the retries |
+| A batch that meets a refused page | the pages before it stay written and the slot at `00 00` until a later `COMMIT` writes the batch again | undone: pages and slot put back |
+| A refused commit slot | the batch is over: its pages written, 3046 reported once | the batch is taken back and still waits; each statement on its own fails with 3046 until the slot is free |
+| A statement inside a transaction after the timer's failed attempt | fails 3046 untried, when first | reports nothing |
+| A failed statement's second and later tries of a refused page | twice | once |
+| A cache whose index is behind its rows | follows the index's entries: 3167, 3197, or the index's count | passes over an entry whose row is gone and reads data pages wherever its plan scans: the rows the file has |
+| `UserCommitSync`, `ExclusiveAsyncDelay`, settings as per-connection properties | present | not there |
+| Closing user's read of page 0 before its tries of `00 00` slots | read after a poll had seen a slot change; not in a session shorter than 5 s | always read |
+
+LibRed's `INSERT` counts a random AutoNumber's named value by its sequential rule: it does not lower the counter, where
+ACE sets it to the value named.
+
+## 12. Not known
 
 Unmeasured, and so not stated as fact above:
 
 - The occasions on which ACE writes `01 00` beyond those in page-00 §2.2.
-- What orders the existing pages inside a batch (§6): LibRed writes them ascending. Whether a batch of new pages and exactly one existing page shows `00 00`: LibRed's does not. Whether the closing user always reads page 0 before its tries of the slots at `00 00` (it did after a 5-second read had seen a slot change, and did not in a session shorter than that): LibRed reads it always. Which connection's tick flushes the file when a process has several.
-- What group 6 of region 1 is for, and what holds its byte 0 or its per-user bytes: nothing ACE does through OLE DB or DAO has been seen to hold one, and what the Access program itself holds of groups 5 and 6 (its compact and repair, a design saved, an exclusive open's attempt) is not measured.
-- A lock file Windows fails in a way other than those of §1 (a path too long, a device error): LibRed refuses the open with the operating system's exception. The lock file's name, when ACE cannot open the database, for extensions other than those of §7's row.
-- Registration: what a connection does whose two tries of a number are split between two other users' momentary holds beyond keeping the byte it got (§3); the two unlocks of bytes it does not hold that ACE makes before failing with 3239; a Jet 3 file's lock file.
-- DAO: DAO between processes; row-level locking for an ADO cursor's edits, and what the row-level byte of a row at an index above 255 on its page is; DAO deny-read / deny-write table opens; a recordset left open across `CommitTrans`.
-- A cache that is behind (§6): what an `INSERT` or a row-moving `UPDATE` does when the page read under the lock no longer has the room its cached image had; what an `UPDATE` finds through a cached index page that another user has since split; whether OLE DB offers the refresh DAO's `Idle dbRefreshCache` makes (JRO's `RefreshCache` is not registered beside a 64-bit ACE 16); what a poll does that falls inside a statement.
-- Allocation: index page splits and an `UPDATE` moving a row beside another user's `INSERT` (alone, each takes page 1 where it reserves a run, as an `INSERT` does); what gives back the pages of an owner's group a statement took and did not use.
-- Whether ACE locks page 1 when it changes a reference-form global map's bitmap page.
-- The look (§3): every point at which a refused look is asked again inside a statement other than those listed; whether a look granted at one of them writes page 1 in a batch of its own; what a `DELETE` with no `WHERE` and a cascade give back, and when.
-- Inside an explicit transaction: whether `COMMIT` adds the index counts to the page as the file has it as it adds the row count (no other user's statement that changed an index count succeeded beside the open transaction); which lock refuses another user's `DELETE` elsewhere in a table with an index; what orders the definition pages and MSysObjects' among the locks a `COMMIT` takes.
-- Foreign keys: what a row with some columns of a several-column foreign key Null looks up; what a `DELETE` cascading to rows of several child tables locks and in what order; why, inside a transaction, a `DELETE` after one that failed took the roots of the parent's indexes with its shared byte and the leaves exclusively.
-- Long-value reads: whether a statement reading one chain twice takes its byte once; which rows' bytes a reader of a query that sorts or joins holds; whether an `UPDATE` reads a long value its `SET` does not name when a validation rule or an index reads the column; what an `UPDATE` replacing a chained value does with its other pages, and what an `UPDATE` refused 3202 leaves; what LibRed's read meets when a `DELETE` or `UPDATE` of ACE's has freed the chain and the pages have been reused.
-- What ACE does to a page lock it is refused partway through a statement that already holds others — whether it lets those go before retrying.
-- MSysObjects' definition page in a session that has written a system table (§4): why the format version and a `MEMO` column decide whether an `ADD COLUMN` rewrites it; whether a `DELETE` or `INSERT` refused at a page lock (rather than by a rule) rewrites it; what a design change refused page 2 — or a catalog table's definition page — at its end or at `COMMIT` does with the counts it had for it (LibRed tries each once and leaves the counts as the file has them).
-- Design changes: what orders the definition pages among a statement's last locks and a `COMMIT`'s; a rename of a relationship's table (the pages of MSysRelationships it locks); what a design change does beside another user holding a data, index or usage-map page of the table, or MSysObjects' index page; whether a second user that is merely connected, or has the table's rows open, changes a design change's locks or their order; a statement that raises the version inside a transaction whose `COMMIT` comes within the 500 ms; what is written to a definition page by the `COMMIT` after a design change that failed at a value or over duplicates.
-- An index of more than two levels: whether a node's shared byte is kept, inside a transaction, through a statement that fails; what a root that splits is locked with.
-- A row moved out of its page: why its `UPDATE` locks a second data page with room that it does not use, and the table's usage-map page that it does not write (LibRed locks neither). Another user's byte on an `INSERT`'s own definition page, held from a handle registered as user 5, did not stop ACE's `INSERT` either (no wait, no error, the row written) — whether that table had an AutoNumber is not recorded (one with none tries the page once, §4).
-- The waiting batch (§5): what decides that a statement's batch is not written when its wait is over and stays to the connection's next statement, and for how long an idle connection would hold it; what decides how much of a large statement on its own each batch written while it runs carries; the order in which a batch writes its existing pages (not ascending: §6); what ACE does when the write of a waiting batch fails; `ExclusiveAsyncDelay` (an exclusive connection with `FlushTransactionTimeout` 0); whether a recordset's `Update` made while a batch waits is written by the connection's next SQL statement in every case.
-- Table locks: what a user's region-6 exclusive attempt does when it collides with another user's momentary one or a DAO deny-write holder; table locks under DAO deny-read / deny-write opens; what a read-only user's `INSERT`, and a statement's write of a complex column's flat table, report beside a held region 5 or 6; what the two bytes a refused user tries in page-level mode are for (§3); which other statements probe the other users' bytes.
-- A calculated column whose result is a chained long value: what an `UPDATE` that recomputes it locks, and what it does beside another user's byte on the chain's first page (LibRed locks it as a replaced value's).
+- Batches (§8.1): what orders the existing pages inside a batch; whether a batch of new pages and exactly one
+  existing page shows `00 00`; whether the closing user always reads page 0 before its tries of the slots at
+  `00 00`; which connection's tick flushes the file when a process has several.
+- What group 6 of region 1 is for, and what holds its byte 0 or its per-user bytes: nothing ACE does through OLE DB
+  or DAO has been seen to hold one, and what the Access program itself holds of groups 5 and 6 (its compact and
+  repair, a design saved, an exclusive open's attempt) is not measured. What the two bytes a refused user tries in
+  page-level mode are for (§4.1).
+- A lock file Windows fails in a way other than those of §2.5 (a path too long, a device error). The lock file's
+  name, when ACE cannot open the database, for extensions other than those of §4.3.
+- Registration: what a connection does whose two tries of a number are split between two other users' momentary
+  holds beyond keeping the byte it got (§5.2); the two unlocks of bytes it does not hold that ACE makes before
+  failing with 3239; a Jet 3 file's lock file.
+- DAO: DAO between processes; row-level locking for an ADO cursor's edits, and what the row-level byte of a row at an
+  index above 255 on its page is; DAO deny-read / deny-write table opens; a recordset left open across `CommitTrans`.
+- A cache that is behind (§9): what an `INSERT` or a row-moving `UPDATE` does when the page read under the lock no
+  longer has the room its cached image had; what an `UPDATE` finds through a cached index page that another user has
+  since split; whether OLE DB offers the refresh DAO's `Idle dbRefreshCache` makes (JRO's `RefreshCache` is not
+  registered beside a 64-bit ACE 16); what a poll does that falls inside a statement.
+- Allocation: index page splits and an `UPDATE` moving a row beside another user's `INSERT` (alone, each takes page 1
+  where it reserves a run, as an `INSERT` does); what gives back the pages of an owner's group a statement took and
+  did not use; whether ACE locks page 1 when it changes a reference-form global map's bitmap page.
+- The look (§5.6): every point at which a refused look is asked again inside a statement other than those listed;
+  whether a look granted at one of them writes page 1 in a batch of its own; what a `DELETE` with no `WHERE` and a
+  cascade give back, and when.
+- Inside an explicit transaction: whether `COMMIT` adds the index counts to the page as the file has it as it adds
+  the row count (no other user's statement that changed an index count succeeded beside the open transaction); which
+  lock refuses another user's `DELETE` elsewhere in a table with an index; what orders the definition pages and
+  MSysObjects' among the locks a `COMMIT` takes.
+- Foreign keys: what a row with some columns of a several-column foreign key Null looks up; what a `DELETE` cascading
+  to rows of several child tables locks and in what order; why, inside a transaction, a `DELETE` after one that
+  failed took the roots of the parent's indexes with its shared byte and the leaves exclusively.
+- Long values: whether a statement reading one chain twice takes its byte once; which rows' bytes a reader of a
+  query that sorts or joins holds; whether an `UPDATE` reads a long value its `SET` does not name when a validation
+  rule or an index reads the column; what an `UPDATE` replacing a chained value does with its other pages, and what
+  an `UPDATE` refused 3202 leaves; what a read meets when another user's `DELETE` or `UPDATE` has freed the chain and
+  the pages have been reused; what an `UPDATE` that recomputes a calculated column whose result is a chained long
+  value locks, and what it does beside another user's byte on the chain's first page.
+- What ACE does to a page lock it is refused partway through a statement that already holds others — whether it lets
+  those go before retrying.
+- MSysObjects' definition page (§7.5): why the format version and a `MEMO` column decide whether an `ADD COLUMN`
+  rewrites it; whether a `DELETE` or `INSERT` refused at a page lock (rather than by a rule) rewrites it; what a design
+  change refused page 2 — or a catalog table's definition page — at its end or at `COMMIT` does with the counts it had
+  for it.
+- Design changes: what orders the definition pages among a statement's last locks and a `COMMIT`'s; a rename of a
+  relationship's table (the pages of MSysRelationships it locks); what a design change does beside another user
+  holding a data, index or usage-map page of the table, or MSysObjects' index page; whether a second user that is
+  merely connected, or has the table's rows open, changes a design change's locks or their order; a statement that
+  raises the version inside a transaction whose `COMMIT` comes within the 500 ms; what is written to a definition page
+  by the `COMMIT` after a design change that failed at a value or over duplicates.
+- An index of more than two levels: whether a node's shared byte is kept, inside a transaction, through a statement
+  that fails; what a root that splits is locked with.
+- A row moved out of its page: why its `UPDATE` locks a second data page with room that it does not use, and the
+  table's usage-map page that it does not write. Whether another user's byte on an `INSERT`'s own definition page
+  stops an `INSERT` into a table with an AutoNumber when held from a handle registered as another user number (one
+  held so did not stop an `INSERT` whose table's AutoNumber was not recorded).
+- The waiting batch (§8.2): what decides that a statement's batch is not written when its wait is over and stays to
+  the connection's next statement, and for how long an idle connection would hold it; what decides how much of a
+  large statement on its own each batch written while it runs carries; what ACE does when the write of a waiting
+  batch fails for a reason other than a refused range; `ExclusiveAsyncDelay` (an exclusive connection with
+  `FlushTransactionTimeout` 0); whether a recordset's `Update` made while a batch waits is written by the
+  connection's next SQL statement in every case.
+- Table locks: what a user's region-6 exclusive attempt does when it collides with another user's momentary one or a
+  DAO deny-write holder; table locks under DAO deny-read / deny-write opens; what a read-only user's `INSERT`, and a
+  statement's write of a complex column's flat table, report beside a held region 5 or 6; which other statements
+  probe the other users' bytes; what an `INSERT` into a table with a complex column takes of MSysComplexColumns and
+  the flat table against LibRed's.

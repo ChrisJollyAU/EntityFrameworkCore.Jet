@@ -342,7 +342,7 @@
   > counts all the same**: ACE moves it on by the increment for each id it draws — two `INSERT`s take it from 0 to 2 —
   > sets it to a value the statement names (77, and then −5: the last one named, whichever way it lies), and draws
   > on from there (78; −4); it is written early in a transaction as a sequential AutoNumber's is
-  > ([locking §5](locking.md)). LibRed counts the same for a drawn id, and for a named one by its sequential rule
+  > ([locking §8.3](locking.md#83-the-early-write-inside-an-explicit-transaction)). LibRed counts the same for a drawn id, and for a named one by its sequential rule
   > (it does not lower the counter). `ColumnDef.IsRandomAutoNumber` gates this off the default text.
   > A **plain (non-AutoNumber) `LONG DEFAULT GenUniqueID()`** column works too: `GenUniqueID()` is a real
   > evaluable function in LibRed's expression evaluator (a random non-zero Int32), so an omitted value defaults to

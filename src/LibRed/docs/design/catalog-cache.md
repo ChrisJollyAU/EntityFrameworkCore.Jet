@@ -40,7 +40,7 @@ the current page.
   MSysObjects whole as it connects, and reads the slot table every 5 seconds from its open, as ACE's does; when a
   slot other than its own has moved it drops every cached page image and marks the schema changed — coarse, since
   a slot says that a user wrote, not what — so the DDL cache revalidates against fresh pages
-  ([locking.md §6](../format/locking.md)). Until then it has the catalog as it read it: a table another connection
+  ([locking.md §9](../format/locking.md#9-seeing-other-users-commits)). Until then it has the catalog as it read it: a table another connection
   creates is not found, and one it drops is still named, its definition page — read from the file under each newly
   taken table lock — no longer a table's (ACE's 3011). An exclusive handle does not look, having nobody to look
   for; handles that are no Jet user (off Windows) share one cache and see each other's changes at once.
@@ -51,4 +51,4 @@ LibRed writes its commit slot, watches the others', and takes ACE's page write l
 definition page included, from its first write of it until the batch that writes it ends. It takes ACE's table
 locks — the table a statement opens is the one its definition page, read from the file under the lock, says it is —
 and an insert into a table with an AutoNumber locks the definition page *before* it reads the counters, and reads
-them from the file under the lock ([locking.md §4](../format/locking.md)). See [transactions.md](transactions.md).
+them from the file under the lock ([locking.md §6.2](../format/locking.md#62-page-write-locks-region-2)). See [transactions.md](transactions.md).

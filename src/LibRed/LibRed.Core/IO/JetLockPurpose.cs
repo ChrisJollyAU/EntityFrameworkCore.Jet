@@ -3,13 +3,13 @@ using System.Diagnostics;
 namespace LibRed.IO;
 
 /// <summary>What a lock is taken for, which decides how long ACE retries it when refused and what the refusal ends in
-/// (<see cref="JetUserRegistration.Lock"/>; locking.md §7): its terms — how many attempts, and ACE's error or no
+/// (<see cref="JetUserRegistration.Lock"/>; locking.md §4): its terms — how many attempts, and ACE's error or no
 /// exception at all. A page lock's purpose carries its terms, for the one lock it is the purpose of. A table lock's is
 /// the statement's use of the table (<see cref="ForTable"/>), whose terms are those of the lock it takes in each region
 /// (<see cref="Terms"/>). A lock no caller takes for a purpose has no terms.</summary>
 internal sealed class JetLockPurpose
 {
-    // ACE's retry of a refused lock: 21 attempts in all, about 108 ms apart (measured, locking.md §7) — a long-value
+    // ACE's retry of a refused lock: 21 attempts in all, about 108 ms apart (measured, locking.md §4.1) — a long-value
     // read's too, each read of the value making one such round (measured: a DAO field read, a predicate's read).
     // A table's read byte refused — another user changing its design — is retried two rounds, about 4.4 s, when the
     // statement opens the table for reading (a SELECT, an UPDATE, a DELETE), and one when it opens it for writing (an

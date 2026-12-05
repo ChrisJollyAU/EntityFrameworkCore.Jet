@@ -6,7 +6,7 @@ using Xunit;
 
 namespace LibRed.Engine.Tests;
 
-// Statements and ACE's table locks (docs/format/locking.md §2, §4, §5, §7): a statement holds its shared byte in the
+// Statements and ACE's table locks (docs/format/locking.md §3, §4, §6.1, §8.2): a statement holds its shared byte in the
 // table-read region on every table it reads, and in the table-write region on every table it writes — for itself, or
 // for the transaction it runs in — and a design change locks the table-read region exclusively, refused while another
 // user has the table in use. "The other user" is a second JetLockFile handle as user 2, which conflicts with LibRed's

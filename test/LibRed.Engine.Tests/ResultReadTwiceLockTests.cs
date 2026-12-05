@@ -4,7 +4,7 @@ using Xunit;
 
 namespace LibRed.Engine.Tests;
 
-// One result's rows enumerated twice, the two enumerations interleaved (docs/format/locking.md §4): the result holds
+// One result's rows enumerated twice, the two enumerations interleaved (docs/format/locking.md §6.1): the result holds
 // its table's read byte, and covers the reads made for its rows, until the last enumeration of them is disposed — the
 // second is not left reading with no lock held when the first ends. "The other user" is a second JetLockFile handle as
 // user 2.

@@ -191,7 +191,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // for them). Like Access, a fresh table has NO data page — the first is allocated lazily on
         // the first insert — so its usage maps start empty.
         int tdefPage = _allocator.Allocate();
-        // ACE locks the new table's definition page as a DROP or ALTER locks the table's (locking.md §4).
+        // ACE locks the new table's definition page as a DROP or ALTER locks the table's (locking.md §7.4).
         _channel.LockTable(tdefPage, name, TableUse.Design, out _);
         TableDefinition? complexColumns = _catalog.FindTable("MSysComplexColumns");
         int usageMapPage = _allocator.Allocate();
@@ -392,7 +392,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         _catalog.AddObjectRow(name, tdefPage, ObjectType.Table, JetCatalog.ObjectContainerParentId, flags: unchecked((int)objectFlags));
         // ACE opens MSysComplexColumns for writing once the table's MSysObjects row is written, before its permission
         // rows, and refused one of its locks fails as an INSERT's target does, naming the table being created
-        // (measured, locking.md §4, §7).
+        // (measured, locking.md §4.2, §7.4).
         if (complexColumns is not null)
             _channel.LockTable(complexColumns.DefinitionPage, name, TableUse.Insert, out _);
 
@@ -641,7 +641,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     /// MSysObjects' definition page (<see cref="CatalogRewrite.DesignChange"/>), as ACE's session does for every design
     /// change but most of <c>ADD COLUMN</c>s (measured): that passes <paramref name="rewritesCatalog"/> false and rewrites
     /// it only when it stores a property, the file is ACE 14 or later, or it is ACE 12 and the table already has a Memo
-    /// column (locking.md §4). Otherwise the page is
+    /// column (locking.md §7.5). Otherwise the page is
     /// locked as the statement ends, after the pages the change writes, where ACE's <c>CREATE INDEX</c> locks it
     /// (measured) — unless the change has locked it already, before the table's definition page
     /// (<see cref="LocksCatalogBeforeDefinition"/>).</remarks>
@@ -1253,7 +1253,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         TableDefinition? table = _catalog.FindTable(tableName);
         if (table is null) return false;
         _channel.RefuseIfReadOnly(ReadOnlyWrite.Design, table.Name);
-        _channel.LockTable(table.DefinitionPage, table.Name, TableUse.Design, out _);   // ACE's DROP TABLE lock (locking.md §4)
+        _channel.LockTable(table.DefinitionPage, table.Name, TableUse.Design, out _);   // ACE's DROP TABLE lock (locking.md §7.4)
 
         // The relationships this table owns as the child (referencing) side, each with its outgoing block's number
         // where it is enforced. They are detached once the table itself is gone, below.

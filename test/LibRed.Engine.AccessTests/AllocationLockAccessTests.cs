@@ -6,7 +6,7 @@ using Xunit;
 
 namespace LibRed.Engine.Tests;
 
-// LibRed and ACE inserting into one file at once (docs/format/locking.md §4): the table's definition page locked first
+// LibRed and ACE inserting into one file at once (docs/format/locking.md §6.2): the table's definition page locked first
 // serialises the two engines' INSERTs into one table, so each draws its own AutoNumber; page 1 locked for every change to
 // the global maps keeps their reservations apart, so neither hands out or writes over a page the other took. ACE runs on
 // the test's own thread throughout (its objects are created and used on one thread, one connection per test); LibRed on
@@ -44,7 +44,7 @@ public class AllocationLockAccessTests
                 var engine = new QueryEngine(database);
                 engine.ExecuteNonQuery("CREATE TABLE T (Id AUTOINCREMENT PRIMARY KEY, Who TEXT(10), A MEMO)");
                 engine.ExecuteNonQuery("INSERT INTO T (Who) VALUES ('first')");
-                // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §5).
+                // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §8.2).
                 LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(database);
 
                 using OleDbConnection ace = AceTestDatabase.Open(path);
@@ -55,7 +55,7 @@ public class AllocationLockAccessTests
                 // ACE's INSERT is refused with 3218, as it is beside another ACE user's open transaction that inserted
                 // into the table: LibRed has written the AutoNumber it drew and let the definition page go, as ACE's
                 // transaction does, so ACE draws the next id and is refused at the data and index pages LibRed holds to
-                // COMMIT, its refused batch writing the id it drew (measured ACE beside ACE, locking.md §5).
+                // COMMIT, its refused batch writing the id it drew (measured ACE beside ACE, locking.md §8.4).
                 var refused = Assert.Throws<OleDbException>(() => Exec(ace, "INSERT INTO T (Who) VALUES ('ace')"));
                 Assert.Equal("3218", refused.Errors[0].SQLState);
 
@@ -73,7 +73,7 @@ public class AllocationLockAccessTests
     }
 
     // The reverse: ACE's INSERT in its open transaction writes the AutoNumber it drew and lets the table's definition page
-    // go about 500 ms after (measured, locking.md §5); LibRed's INSERT into the table then draws the next id and is refused
+    // go about 500 ms after (measured, locking.md §8.3); LibRed's INSERT into the table then draws the next id and is refused
     // with 3218 at the data and index pages ACE holds to COMMIT, keeping the id it drew, as another ACE user's is.
     [Fact]
     public void An_INSERT_in_ACEs_open_transaction_lets_LibRed_draw_the_next_AutoNumber_and_keeps_its_INSERT_out_until_COMMIT()
@@ -86,7 +86,7 @@ public class AllocationLockAccessTests
                 var engine = new QueryEngine(database);
                 engine.ExecuteNonQuery("CREATE TABLE T (Id AUTOINCREMENT PRIMARY KEY, Who TEXT(10), A MEMO)");
                 engine.ExecuteNonQuery("INSERT INTO T (Who) VALUES ('first')");
-                // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §5).
+                // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §8.2).
                 LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(database);
                 using OleDbConnection ace = AceTestDatabase.Open(path);
                 Assert.Equal(1, Count(ace));
@@ -145,7 +145,7 @@ public class AllocationLockAccessTests
 
                 engine.ExecuteNonQuery("COMMIT");
                 Assert.True(Poll(AceSees, () => Count(ace) == 2), "ACE did not read LibRed's row.");
-                // ACE's write may be held until its next statement (locking.md §5): Count gave it one.
+                // ACE's write may be held until its next statement (locking.md §8.2): Count gave it one.
                 Assert.True(Poll(AceSees, () => Count(ace) >= 0 && Whos(engine, "U").Length == 1), "LibRed did not read ACE's row.");
                 Assert.Equal(["ace"], Whos(engine, "U"));
                 Assert.Equal(RunOfPagesLength, MemoLength(engine, "T", "libred"));
@@ -208,10 +208,10 @@ public class AllocationLockAccessTests
                 AceInsertInto(ace, "U");
                 engine.ExecuteNonQuery("ROLLBACK");
                 AceInsertInto(ace, "U");
-                Thread.Sleep(1000);   // ACE's last write may wait (locking.md §5)
+                Thread.Sleep(1000);   // ACE's last write may wait (locking.md §8.2)
                 Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO T (Who, A) VALUES ('after', @a)", RunOfPages));
 
-                // ACE's write may be held until its next statement (locking.md §5): each poll gives it one.
+                // ACE's write may be held until its next statement (locking.md §8.2): each poll gives it one.
                 Assert.True(Poll(AceSees, () => Count(ace) >= 0 && Whos(engine, "U").Length == 2), "LibRed did not read ACE's rows.");
                 Assert.Equal(["first", "after"], Whos(engine, "T"));
                 Assert.True(Poll(AceSees, () => Count(ace) == 2), "ACE did not read LibRed's row.");
@@ -377,7 +377,7 @@ public class AllocationLockAccessTests
         engine.ExecuteNonQuery("CREATE TABLE T (Id AUTOINCREMENT PRIMARY KEY, Who TEXT(10), A MEMO)");
         engine.ExecuteNonQuery("CREATE TABLE U (Id AUTOINCREMENT PRIMARY KEY, Who TEXT(10), A MEMO)");
         engine.ExecuteNonQuery("INSERT INTO T (Who) VALUES ('first')");
-        // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §5).
+        // The file has the INSERT, for ACE to read, about 500 ms after it (locking.md §8.2).
         LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(engine.Database);
     }
 
@@ -443,7 +443,7 @@ public class AllocationLockAccessTests
                         AceRetrying(log, clock, $"insert {i}", () => AceInsert(ace, memo));
                         AceLetsGo(i);
                     }
-                    // ACE's last write may wait for its next statement (locking.md §5), which LibRed may be waiting for.
+                    // ACE's last write may wait for its next statement (locking.md §8.2), which LibRed may be waiting for.
                     _ = Count(ace);
                 }
                 catch (Exception e) { aceFailure = e; }
@@ -564,11 +564,11 @@ public class AllocationLockAccessTests
 
     // Each side pauses after each statement, for about as long as the other's retry interval: a user that takes the
     // table's definition page again within a millisecond of letting it go wins every round against the other's
-    // ~110 ms retries (locking.md §4), and the two would insert one after the other rather than at once.
+    // ~110 ms retries (locking.md §4.1), and the two would insert one after the other rather than at once.
     private static void Pace() => Thread.Sleep(Random.Shared.Next(30, 150));
 
     // An ACE statement that follows the last within about 500 ms keeps that one's page locks until it starts, letting
-    // them go for well under a millisecond (locking.md §5): ACE inserting every few tens of milliseconds holds the
+    // them go for well under a millisecond (locking.md §7.1): ACE inserting every few tens of milliseconds holds the
     // table's definition page throughout, and another user's ~100 ms retries are refused for as long as it goes on —
     // as another ACE user's are. So every tenth row ACE pauses past that deferral, and lets the other user in.
     private static void AceLetsGo(int row)

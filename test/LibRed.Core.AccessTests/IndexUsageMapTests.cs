@@ -65,7 +65,7 @@ public class IndexUsageMapTests(ITestOutputHelper output) : TempDatabaseTest
             // Rows written one after another with no transaction open wait, and the file has them — and its new
             // length, which the page scan below goes by — about 500 ms after the last (ACE 16, measured through DAO,
             // these 4,000 AddNew/Update on this table: no page written while they ran, one batch 521 ms after the
-            // last, the file growing from 355 to 415 pages with it). locking.md §5.
+            // last, the file growing from 355 to 415 pages with it). locking.md §8.
             Assert.InRange(TestDatabases.AwaitDeferredWrite(db).TotalMilliseconds, 0, 2000);
             SortedSet<int> actual = IndexPagesOwnedByTable(path, table, db.Format);
             SortedSet<int> mapped = UnionOfIndexMaps(table);

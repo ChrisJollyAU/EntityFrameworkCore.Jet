@@ -6,7 +6,7 @@ using Xunit;
 namespace LibRed.Core.Tests;
 
 // A table's read lock is worked out once for whatever holds it — a statement, or a result being read — and not again
-// for each row fetched or each key sought under it (docs/format/locking.md §4): the reads below leave
+// for each row fetched or each key sought under it (docs/format/locking.md §6.1): the reads below leave
 // PageChannel.ReadLockLookups where it was, and another user sees the table's read byte held exactly as long as before.
 public class ReadLockCostTests
 {

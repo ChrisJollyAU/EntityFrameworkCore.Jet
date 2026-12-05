@@ -8,7 +8,7 @@ using Xunit;
 
 namespace LibRed.Engine.Tests;
 
-// Statements and ACE's page locks (docs/format/locking.md §4, §5, §7): a writing statement locks each page it changes,
+// Statements and ACE's page locks (docs/format/locking.md §4, §6, §8): a writing statement locks each page it changes,
 // waits as ACE waits for a page another user holds, and — when it gets the lock only after that user committed — runs
 // again on the fresh pages rather than writing over the other user's change. "The other user" is a second JetLockFile
 // handle as user 2, which conflicts with LibRed's own exactly as another process's would.
@@ -266,7 +266,7 @@ public class PageLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
-    // A statement goes on from the page it reads under the lock, as ACE's does (measured, ACE 16, locking.md §6: for a
+    // A statement goes on from the page it reads under the lock, as ACE's does (measured, ACE 16, locking.md §9.3: for a
     // row an UPDATE found through its cache and another user changed before the page's lock was got, the SET is
     // evaluated on the row as read — SET N = N & '!' over another user's 'bbb' gives 'bbb!' — and a row changed so that
     // the WHERE no longer matches is passed over, nothing written, 0 records).
@@ -301,7 +301,7 @@ public class PageLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
-    // And for a row another user deleted (measured, ACE 16, locking.md §6): an UPDATE fails with 3197; a DELETE reports
+    // And for a row another user deleted (measured, ACE 16, locking.md §9.3): an UPDATE fails with 3197; a DELETE reports
     // the row deleted and writes nothing. The other user is a second connection of the process, whose DELETE holds the
     // page until its deferred write has gone out, while the first has the page cached with the row in it.
     [Theory]
@@ -875,7 +875,7 @@ public class PageLockStatementTests
 
     // A design change is written, whole, inside the statement, and leaves nothing waiting — no page, no lock (measured,
     // ACE 16, the file calls traced: CREATE TABLE, CREATE INDEX, DROP TABLE, ALTER TABLE in each form wrote their batch
-    // and let every lock go before they returned; locking.md §5).
+    // and let every lock go before they returned; locking.md §8.2).
     [Fact]
     public void A_design_change_on_its_own_is_written_inside_the_statement_and_leaves_nothing_waiting()
     {
@@ -1609,7 +1609,7 @@ public class PageLockStatementTests
     }
 
     // A chained memo is read under the reader's shared byte on the chain's first page, held for the statement and let go
-    // when it returns — inside an explicit transaction too (locking.md §4, §5).
+    // when it returns — inside an explicit transaction too (locking.md §6.5, §8.2).
     [Fact]
     public void A_statement_reading_a_chained_memo_holds_its_first_pages_shared_byte_until_it_returns()
     {
@@ -2149,7 +2149,7 @@ public class PageLockStatementTests
         }
     }
 
-    // MSysObjects' definition page as ACE's session treats it (docs/format/locking.md §4, measured against ACE 16): a session
+    // MSysObjects' definition page as ACE's session treats it (docs/format/locking.md §7.5, measured against ACE 16): a session
     // that has added or removed no row of a system table never locks or writes it for a row of an ordinary table. Here the
     // tables were made by an earlier connection; this one inserts, deletes and closes, and the page is not written — the
     // byte the other user changed behind the cache is still there.
@@ -2924,7 +2924,7 @@ public class PageLockStatementTests
     // The pages the databases on one file write to it, in the order they write them, changed or not: noted as each page
     // write is made, by the in-process page lock manager they are opened with (PageChannel.Open's locks), which is
     // otherwise the one every file has. What the page then holds says nothing of it: a page is read from the file as
-    // its lock is taken, as ACE reads it (locking.md §6), so one written as it is holds what the file held.
+    // its lock is taken, as ACE reads it (locking.md §6.2), so one written as it is holds what the file held.
     private sealed class WriteLog : ILockManager
     {
         private readonly MonitorLockManager _pages = new();
@@ -2962,7 +2962,7 @@ public class PageLockStatementTests
 
     // How many times the databases opened on <path> (OpenLogged) have written <page> to the file — once nobody holds
     // the page's lock: a statement on its own holds the pages it wrote until its deferred write has gone out, about
-    // 500 ms after it (measured, locking.md §5) — the wait asserts that bound — and a page it holds no lock on is one
+    // 500 ms after it (measured, locking.md §8.2) — the wait asserts that bound — and a page it holds no lock on is one
     // it does not write. A page the test itself holds as the other user is held by nobody else, and is counted as it is.
     private static byte Writes(string path, int page, bool heldByTheTest = false)
     {
@@ -3162,7 +3162,7 @@ public class PageLockStatementTests
         JetLockFile.Open(JetLockFile.PathFor(databasePath)!, createIfMissing: false);
 
     // The other user's exclusive lock on a page nobody holds. The connection's last statement on its own holds the
-    // pages it wrote until its deferred write has gone out, about 500 ms after it (measured, locking.md §5): a test
+    // pages it wrote until its deferred write has gone out, about 500 ms after it (measured, locking.md §8.2): a test
     // that takes one of them waits that out first, and says so (TestDatabases.AwaitDeferredWrite, AwaitPageFree).
     private static void HoldExclusive(JetLockFile other, int page)
     {
@@ -3193,7 +3193,7 @@ public class PageLockStatementTests
     }
 
     // No page of the file is locked by LibRed, now: user 2 can take its exclusive lock on every one. After a statement
-    // on its own that is so once its deferred write has gone out, about 500 ms after it (measured, locking.md §5): a
+    // on its own that is so once its deferred write has gone out, about 500 ms after it (measured, locking.md §8.2): a
     // test waits that out first, and says so (TestDatabases.AwaitDeferredWrite).
     private static void AssertNothingLocked(JetLockFile other, string path)
     {
@@ -3267,7 +3267,7 @@ public class PageLockStatementTests
     }
 
     // A failed statement on its own writes what ACE's writes (measured, ACE 16, this schema and these statements, the
-    // file calls traced; locking.md §6): an UPDATE refused at its first row nothing; an INSERT the table's definition
+    // file calls traced; locking.md §8.5): an UPDATE refused at its first row nothing; an INSERT the table's definition
     // page, once with the AutoNumber it drew and, refused at a unique index, once more. (An UPDATE refused at a later
     // row is another matter: ACE keeps the rows before it, and LibRed takes the whole statement back.)
     [Theory]
@@ -3352,7 +3352,7 @@ public class PageLockStatementTests
         WriteLog log = WriteLogs[Path.GetFullPath(database.Channel.Path)];
         int before = log.Pages.Count;
         action();
-        // What a statement on its own wrote is in the file about 500 ms after it (locking.md §5).
+        // What a statement on its own wrote is in the file about 500 ms after it (locking.md §8.2).
         TestDatabases.AwaitDeferredWrite(database);
         int[] written = [.. log.Pages.Skip(before)];
         return [.. pages.Where(page => written.Contains(page.Value)).Select(page => page.Key)];

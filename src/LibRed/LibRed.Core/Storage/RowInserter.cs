@@ -54,7 +54,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         // nothing between here and UpdateTdefCounters writes that page. In a table with an AutoNumber it is locked
         // before it is read, and before any other page of the row is touched, as ACE's INSERT into such a table takes
         // the definition page first and reads it again under the lock, retried and refused with 3218 whether the id is
-        // drawn or named (locking.md §4): two users never draw from one counter, and the id is drawn from the page
+        // drawn or named (locking.md §6.2): two users never draw from one counter, and the id is drawn from the page
         // as read under the lock, whatever another user has drawn since this connection last read it. A table with none has only
         // its counts to write, and ACE's INSERT then tries the page once and, refused, writes the row without them
         // (measured), as a DELETE does: locked at the counting, and read again then.
@@ -169,7 +169,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
     private void UpdateCore(RowId id, object?[] values, IReadOnlySet<int> changedColumns, byte[]? buffer)
     {
         JetFormatBase format = _channel.Format;
-        // The row's page first, before a long value's or an index's, as ACE locks them (measured, locking.md §4).
+        // The row's page first, before a long value's or an index's, as ACE locks them (measured, locking.md §7.1).
         _channel.LockForUpdate(id.Page);
         RejectExplicitCalculatedValues(values, changedColumns);
         WrapBytes(values);
@@ -357,7 +357,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
     /// every row id is preserved and each slot keeps its flags (plus <paramref name="addFlags"/> on the
     /// target). Returns false without writing if the row no longer fits the page. <paramref name="rewrite"/>: the
     /// page is written though the row comes out as it was (<see cref="PageChannel.WritePage(int, ReadOnlySpan{byte}, object?, bool)"/>)
-    /// — an UPDATE's row, whose page ACE writes, its slot one higher, when no byte differs (measured, locking.md §4).</summary>
+    /// — an UPDATE's row, whose page ACE writes, its slot one higher, when no byte differs (measured, locking.md §7.2).</summary>
     private bool TryRewriteRowInPlace(int pageNumber, int slot, byte[] record, RowSlotFlags addFlags = RowSlotFlags.None,
         bool rewrite = false)
     {
@@ -418,7 +418,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
     /// (<see cref="CountRemoved"/>) — in that order, as ACE's <c>DELETE</c> locks a row's pages: the data page — a
     /// relocated row's pointer page, then the page it was moved to — and the table's usage-map page when the page's
     /// free bit changes; each index's path, in index order; the first page of each chained long value, and the
-    /// column's usage-map page; one row after another (measured, locking.md §4). A relocated row's hidden target is
+    /// column's usage-map page; one row after another (measured, locking.md §7.3). A relocated row's hidden target is
     /// reclaimed too. A page whose last live row this was is released outright (<see cref="WriteReclaimedPage"/>).
     /// </summary>
     /// <param name="id">The row.</param>
@@ -678,7 +678,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         // indexable, and decoded without the reader it comes back as its 12-byte on-disk descriptor, which the
         // encoder's text path casts to string and dies on. A decode that feeds a key needs the value the
         // column holds, not the pointer to it. Only the columns an index has: a long value no key is made of is not
-        // read, as ACE's DELETE reads none it only removes (measured, locking.md §4).
+        // read, as ACE's DELETE reads none it only removes (measured, locking.md §6.5).
         bool[] keys = new bool[_table.Columns.Max(c => c.Index) + 1];
         foreach (IndexDef index in _table.Indexes)
             foreach (var key in index.Columns) keys[key.Column.Index] = true;
@@ -873,7 +873,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
         }
         // The chain's first page is locked exclusively before the chain is read and given back, as ACE's writer locks it
         // (measured): another user reading the value refuses an UPDATE with 3202, and a DELETE goes ahead without it and
-        // leaves the chain where it is — still allocated, still the column's — as ACE's does (locking.md §4).
+        // leaves the chain where it is — still allocated, still the column's — as ACE's does (locking.md §6.5).
         if (!_channel.Locks.LockPage(valuePage, purpose, out bool alone)) return;
         try
         {
@@ -1021,7 +1021,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table)
     /// <summary>Runs <paramref name="reference"/>, the caller's check of a row's reference, for each relationship of
     /// the table whose key is stored in <paramref name="index"/> — the logical indexes over it that are a
     /// relationship's outgoing end — as the row's key is about to go into that index, where ACE looks the parent up
-    /// (<see cref="PageChannel.CheckReference"/>; measured, locking.md §4). A refusal is thrown with the caller's
+    /// (<see cref="PageChannel.CheckReference"/>; measured, locking.md §6.4). A refusal is thrown with the caller's
     /// text, an inserted row's once the keys it had <paramref name="gained"/> the indexes ahead are counted
     /// (<see cref="CountKeysGained"/>).</summary>
     internal void CheckReferences(IndexDef index, object?[] values, Func<object?[], LogicalIndexDef, string?> reference,

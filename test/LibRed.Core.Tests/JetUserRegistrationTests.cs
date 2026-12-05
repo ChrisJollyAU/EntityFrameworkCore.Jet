@@ -4,7 +4,7 @@ using Xunit;
 
 namespace LibRed.Core.Tests;
 
-// A shared open registers its channel as a Jet user of the database, as ACE does (docs/format/locking.md §1, §3): the
+// A shared open registers its channel as a Jet user of the database, as ACE does (docs/format/locking.md §2, §5): the
 // lock file beside it, the user's group-0 and group-1 bytes, and its 64-byte record. "The other user" is a second
 // JetLockFile handle, which conflicts with LibRed's own exactly as another process's would.
 public class JetUserRegistrationTests
@@ -175,7 +175,7 @@ public class JetUserRegistrationTests
         Assert.False(File.Exists(lockPath));
     }
 
-    // Connection control (locking.md §3): ACE's user 1 setting "Jet OLEDB:Connection Control" to 1 holds its byte of
+    // Connection control (locking.md §5.4): ACE's user 1 setting "Jet OLEDB:Connection Control" to 1 holds its byte of
     // group 5, 0x10000501. A newcomer refused the whole group finds that byte refused, reads user 1's record, lets its
     // own bytes go and fails with 3734 naming the record (measured). Once the bar is lifted it connects.
     [Fact]
@@ -378,7 +378,7 @@ public class JetUserRegistrationTests
         finally { TemporaryDatabase.Delete(lockPath); }
     }
 
-    // Barring new connections (locking.md §3), as ACE's "Jet OLEDB:Connection Control" set to 1 does, a read-only
+    // Barring new connections (locking.md §5.4), as ACE's "Jet OLEDB:Connection Control" set to 1 does, a read-only
     // connection's included (measured): user 1 locks and lets go the whole of group 5, then holds its own byte of it,
     // 0x10000501; another open is refused with 3734 naming this machine's record. Set back, the byte is let go and the
     // next open connects.
@@ -1332,7 +1332,7 @@ public class JetUserRegistrationTests
         Assert.False(File.Exists(JetLockFile.PathFor(copy.Path)));
     }
 
-    // The record ACE 16 writes (measured, locking.md §1): the computer name and then "Admin", each in a 32-byte field,
+    // The record ACE 16 writes (measured, locking.md §2.3): the computer name and then "Admin", each in a 32-byte field,
     // NUL-terminated and padded with spaces. Spelled out byte by byte rather than through JetLockLayout.UserRecord,
     // which is what is under test.
     private static byte[] MeasuredRecord(string computerName)

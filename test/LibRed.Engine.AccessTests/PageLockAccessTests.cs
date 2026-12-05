@@ -6,7 +6,7 @@ using Xunit;
 
 namespace LibRed.Engine.Tests;
 
-// LibRed and ACE writing one file at once through ACE's page locks (docs/format/locking.md §4, §5, §7): each is refused
+// LibRed and ACE writing one file at once through ACE's page locks (docs/format/locking.md §4, §6, §8): each is refused
 // a page the other holds, with ACE's 3218 once the retries are spent, and goes ahead once the other lets go — on top of
 // the other's change, never over it. ACE runs on the test's own thread throughout: its objects are created and used on
 // one thread, and one connection per test, since ACE is unstable under connection churn.
@@ -235,7 +235,7 @@ public class PageLockAccessTests
 
                 // In turn: ACE row 1, LibRed row 26, ACE row 2, ... Each ACE update is followed by an ACE read: an ACE
                 // UPDATE that starts right after another user's commit keeps its page and its write until ACE's next
-                // statement (measured, locking.md §5), and on this one thread LibRed waiting for it would be waiting
+                // statement (measured, locking.md §8.2), and on this one thread LibRed waiting for it would be waiting
                 // for itself.
                 try
                 {
@@ -479,7 +479,7 @@ public class PageLockAccessTests
 
     // An UPDATE writes what its SET names, changed or not — the row's page, the leaf of each index on a column named,
     // a long value named — counts a key moved in each such index, and holds a referenced key named to its relationship's
-    // rule (measured, the file calls traced: locking.md §4): after the same statements on the same file, LibRed's file is
+    // rule (measured, the file calls traced: locking.md §7): after the same statements on the same file, LibRed's file is
     // byte for byte ACE's, its commit slot — one batch a statement — and each index's counts included, and the one
     // statement ACE refuses LibRed refuses in ACE's words.
     [Fact]
@@ -573,8 +573,8 @@ public class PageLockAccessTests
         }
     }
 
-    // What an INSERT and a DELETE count, and what a failed one keeps (measured, the file calls traced: locking.md §4,
-    // §6): after the same statements on the same file — rows added one at a time and several at once, with and without
+    // What an INSERT and a DELETE count, and what a failed one keeps (measured, the file calls traced: locking.md §7.1,
+    // §7.3, §8.5): after the same statements on the same file — rows added one at a time and several at once, with and without
     // an AutoNumber; rows deleted one and several, a cascade over three tables, parent first; a DELETE refused at its
     // fourth row by a relationship, which leaves every row and the counts of the rows before it; an INSERT refused at
     // its first row, and at its third; a DELETE inside a transaction — LibRed's file is byte for byte ACE's, its commit
@@ -671,7 +671,7 @@ public class PageLockAccessTests
         }
     }
 
-    // The tables the design-change measurements were made on (locking.md §4), built by ACE: T with two indexes made
+    // The tables the design-change measurements were made on (locking.md §7.4), built by ACE: T with two indexes made
     // before its rows, TA with an AutoNumber, S, M with chained, one-page and short memos, H.
     private static readonly string[] DesignSeed =
     [
@@ -700,7 +700,7 @@ public class PageLockAccessTests
         "INSERT INTO H VALUES (2, 8)",
     ];
 
-    // Every design change, on its own and inside a transaction (measured, the file calls traced: locking.md §4): after
+    // Every design change, on its own and inside a transaction (measured, the file calls traced: locking.md §7.4): after
     // the same statements on the same file LibRed's file is ACE's byte for byte — its commit slot and every definition
     // page's counts included — but for the dates each engine stamps its MSysObjects rows with.
     [Theory]
@@ -760,7 +760,7 @@ public class PageLockAccessTests
 
     // A table that gains a BIGINT or a DATETIME2 column declares the build it needs — the table-level properties
     // FCMinReadVer, FCMinWriteVer and FCMinDesignVer, each written on its own — and an ACE 12 file's version is raised,
-    // page 0 written with the statement (measured, the file calls traced: locking.md §4, system-catalog §11). After
+    // page 0 written with the statement (measured, the file calls traced: locking.md §7.4, system-catalog §11). After
     // the same statements LibRed's file is ACE's byte for byte, but for the catalog rows' dates.
     [Theory]
     [InlineData("BIGINT", "CREATE TABLE B1 (Id LONG, Big BIGINT)")]
@@ -782,7 +782,7 @@ public class PageLockAccessTests
     // Pages given back — by a ROLLBACK, a nested one, a statement that fails, a chain an UPDATE replaces or a DELETE
     // removes, an index dropped — reach the global free map when ACE next looks at the maps: as the next statement on
     // its own begins, with a COMMIT's batch, as a statement that gave a chain back ends, or at close; and a page the
-    // free map gives a later statement is one inside the file (measured, the file calls traced: locking.md §3,
+    // free map gives a later statement is one inside the file (measured, the file calls traced: locking.md §5.6,
     // page-05 §9.1). After the same statements LibRed's file is ACE's byte for byte, the commit slot included — every
     // batch each engine wrote.
     [Theory]
@@ -945,7 +945,7 @@ public class PageLockAccessTests
             // children reads that cache until its poll, finds none, and the parent goes, the child left with no parent
             // — as ACE's does (measured, ACE 16, these tables, the deleting connection the one that made them and
             // another inserting the child in a transaction: 3218 beside it, and after its COMMIT the DELETE of one row,
-            // the child still there six seconds on; locking.md §6, a parent's look for its children reads the cache).
+            // the child still there six seconds on; locking.md §9.3, a parent's look for its children reads the cache).
             Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM Parents WHERE Id = 1"));
             Assert.Equal(1, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM Parents").Rows.Single()[0]));
             Assert.Equal(1, Convert.ToInt32(Scalar(ace, "SELECT ParentId FROM Children")));
@@ -954,7 +954,7 @@ public class PageLockAccessTests
     }
 
     // A child row's check holds its shared byte on every page its seek goes down the parent's index, the root included
-    // (docs/format/locking.md §4), so beside either engine's child INSERT in a transaction the other's DELETE of a parent
+    // (docs/format/locking.md §6.4), so beside either engine's child INSERT in a transaction the other's DELETE of a parent
     // row whose key is on ANOTHER leaf is refused too, with 3218 — and one refused its check after the key was looked up
     // keeps the bytes; a child through a NO INDEX relationship holds nothing of the index, and the other's DELETE of a
     // parent with no child goes ahead beside it. The parent's index is ACE's own, of TEXT(255) keys, two levels or more.
@@ -1021,7 +1021,7 @@ public class PageLockAccessTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
-    // MSysObjects' definition page (docs/format/locking.md §4). An ACE session that has created a table locks it in every
+    // MSysObjects' definition page (docs/format/locking.md §7.5). An ACE session that has created a table locks it in every
     // INSERT, but goes on at once when another user holds it: ACE's INSERT neither waits nor fails. A transaction that
     // created a table does not hold the page — ACE's leaves every definition page to its COMMIT (measured, this file
     // and these statements: with ACE's own BEGIN, CREATE TABLE LibRedMade (Id LONG) open, another handle is granted

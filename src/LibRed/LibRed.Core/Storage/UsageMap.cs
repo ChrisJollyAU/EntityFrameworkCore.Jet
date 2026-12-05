@@ -336,7 +336,7 @@ internal sealed class UsageMap(PageChannel channel, TableDefinition? table = nul
             return;
 
         // The bit is to change: the page is locked and the record read again under the lock, as ACE locks a page,
-        // reads it from the file and then changes it (locking.md §6) — another user may have changed the map since
+        // reads it from the file and then changes it (locking.md §6.2) — another user may have changed the map since
         // this connection last read it.
         if (!locked)
         {

@@ -32,7 +32,7 @@ internal sealed class PageAllocator
     private Dictionary<(int Row, int Page), int> _otherGroups = [];
     private Dictionary<(int Row, int Page), (int Page, int Held)> _dataGroups = [];
     // The pages the open transaction has taken out of the global free map in a publication of its own ahead of COMMIT
-    // (PageChannel's early publication of the maps, locking.md §5), in the order published: their bits are clear in the
+    // (PageChannel's early publication of the maps, locking.md §8.3), in the order published: their bits are clear in the
     // committed map because of this session, not another user. A rollback gives back those its undone writes had taken.
     private readonly List<int> _takenEarly = [];
     // The pages this session is to set in the global free map the next time it looks at the maps (Look): those the
@@ -168,7 +168,7 @@ internal sealed class PageAllocator
         bool leaf = false, bool materialize = true, int? rangeStart = null)
     {
         // A page from the shared reservation changes no map, and ACE locks page 1 only when it reserves a new run
-        // (locking.md §4): only an allocation that may change the maps — every other — locks their page first.
+        // (locking.md §6.2): only an allocation that may change the maps — every other — locks their page first.
         bool fromReservation = _reservationBits != 0
             && !(data is not null && leaf && owner is { } leafOwner && _groups.ContainsKey(leafOwner));
         (MapRecord free, MapRecord released) = ReadGlobalMaps(claim: !fromReservation);
@@ -518,7 +518,7 @@ internal sealed class PageAllocator
     /// <summary>Whether the session has given pages back since it last looked at the maps.</summary>
     internal bool IsLookDue => _lookDue;
 
-    /// <summary>ACE's look at the global maps once pages have been given back (measured, locking.md §3): its probe of
+    /// <summary>ACE's look at the global maps once pages have been given back (measured, locking.md §5.6): its probe of
     /// the other users' bytes (<see cref="PageChannel.WhileAlone"/>); granted, the maps' holder page locked
     /// (<see cref="ClaimToGiveBack"/>) and read, the pages waiting (<see cref="GiveBackAtLook"/>) and
     /// <paramref name="own"/> — the chains the committing statement gave back — set in the free map, and the probe let
@@ -556,7 +556,7 @@ internal sealed class PageAllocator
     /// when there is nothing to merge or hold. Page 1 held by another user past ACE's retries, it gives up and writes
     /// nothing, the pages it held left in neither map, as ACE's close leaves them (measured).
     /// </summary>
-    /// <remarks>The calls, as ACE's close makes them (measured, locking.md §3). A session whose look at the maps is
+    /// <remarks>The calls, as ACE's close makes them (measured, locking.md §5.7). A session whose look at the maps is
     /// due (<see cref="Look"/>) looks first — the probe, page 1 under it — and refused looks once more, after
     /// <paramref name="afterLook"/> has run; an idle one that finds pages in the released map looks once, and refused
     /// has nothing to do. Any other close locks
@@ -979,7 +979,7 @@ internal sealed class PageAllocator
     /// <summary>Reads both global map records through page 0's pointers, and refuses pointers that are equal,
     /// name a page outside the file, or name anything other than a usage-map record.</summary>
     /// <remarks>A change to the global maps is a read-modify-write of their holder page — page 1 where ACE creates
-    /// them — which ACE makes under that page's write lock, reading the page again once it holds it (locking.md §4).
+    /// them — which ACE makes under that page's write lock, reading the page again once it holds it (locking.md §6.2).
     /// So with <paramref name="claim"/> — every caller that may change the maps — the holder pages are locked
     /// (<see cref="PageChannel.LockForUpdate"/>) before the records are read, and read from the file as they are
     /// locked, so what is read is no older than the lock. Held to the end
@@ -1039,7 +1039,7 @@ internal sealed class PageAllocator
     /// <paramref name="committed"/> — two images of global map page <paramref name="page"/> — when that is all it
     /// changes: no bit set, no record moved or resized, the released-pages map untouched. Null otherwise.</summary>
     /// <remarks>What a transaction can publish of the maps before it commits, as ACE writes page 1 about 500 ms after
-    /// an INSERT that reserved a run (locking.md §5): the pages it took are then taken for every other user too, and a
+    /// an INSERT that reserved a run (locking.md §8.3): the pages it took are then taken for every other user too, and a
     /// rollback gives back those its undone writes had (<see cref="RollBackTo"/>). A page it freed is not: until it
     /// commits, its committed rows still use it.</remarks>
     internal int[]? TakenOnly(int page, byte[] committed, byte[] changed)

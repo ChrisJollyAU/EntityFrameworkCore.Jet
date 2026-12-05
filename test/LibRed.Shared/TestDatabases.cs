@@ -53,7 +53,7 @@ internal static class TestDatabases
     }
 
     /// <summary>How long after a statement on its own its deferred write may still be on its way: ACE's goes out 503 to
-    /// 530 ms after the statement (measured, locking.md §5), and twice the longest is the bound.</summary>
+    /// 530 ms after the statement (measured, locking.md §8.2), and twice the longest is the bound.</summary>
     public static readonly TimeSpan DeferredWriteBound = TimeSpan.FromMilliseconds(2 * 530);
 
     // A deferred write goes out on a timer, whose callback runs on the thread pool — as do the suite's tests, a
@@ -70,7 +70,7 @@ internal static class TestDatabases
     /// <summary>Whether, as another user of the database at <paramref name="path"/> finds it, nobody holds a lock on
     /// any of its pages but those in <paramref name="heldByTheTest"/> — pages the test itself holds as another user,
     /// which it would only find held by itself. A connection's statement on its own holds the pages it wrote, and the
-    /// locks it leaves to go with them, until its deferred write has gone out (locking.md §5): free, the write is in
+    /// locks it leaves to go with them, until its deferred write has gone out (locking.md §8.2): free, the write is in
     /// the file. A database with no lock file has no user holding anything.</summary>
     public static bool NoPageIsLocked(string path, params int[] heldByTheTest)
     {
@@ -135,7 +135,7 @@ internal static class TestDatabases
 
     /// <summary>As <see cref="AwaitDeferredWrite(string, int[])"/>, of one page: for a connection that holds other
     /// pages meanwhile — inside a transaction, whose early write lets go of the pages it carries and of no other
-    /// (locking.md §5).</summary>
+    /// (locking.md §8.2).</summary>
     public static TimeSpan AwaitPageFree(string path, int page)
     {
         if (!OperatingSystem.IsWindows() || !File.Exists(IO.JetLockFile.PathFor(path, FormatOf(path).IsAccdb))) return TimeSpan.Zero;
@@ -160,13 +160,13 @@ internal static class TestDatabases
 
     /// <summary>Has <paramref name="database"/>'s connection read the commit slots now, as its poll does every
     /// <c>PageTimeout</c> and as DAO's <c>DBEngine.Idle dbRefreshCache</c> has an ACE connection do at once (measured,
-    /// locking.md §6): a Jet user reads another connection's commits from then. Nothing for a connection that is no
+    /// locking.md §9.1): a Jet user reads another connection's commits from then. Nothing for a connection that is no
     /// Jet user, which shares its page cache with the others.</summary>
     public static void Poll(JetDatabase database) => database.Channel.Poll();
 
     /// <summary>Waits until <paramref name="seen"/> says a connection has read another user's commit, which it does
     /// once its poll has found that user's slot moved — every <c>PageTimeout</c> from its open, as ACE's is
-    /// (measured, locking.md §6) — and asserts that it comes within one period.</summary>
+    /// (measured, locking.md §9.1) — and asserts that it comes within one period.</summary>
     public static void AwaitPoll(Func<bool> seen)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();

@@ -98,7 +98,7 @@ public class JetUserRegistrationAccessTests
     }
 
     // ACE barring new connections — "Jet OLEDB:Connection Control" set to 1 on an open ADO connection, which holds its
-    // group-5 byte (locking.md §3) — refuses LibRed's open with the very error it gives its own second connection, 3734
+    // group-5 byte (locking.md §5.4) — refuses LibRed's open with the very error it gives its own second connection, 3734
     // naming its record; set back to 2, LibRed connects. ADO rather than System.Data.OleDb: the property can only be
     // set on an open session, which OleDbConnection does not expose.
     [Fact]

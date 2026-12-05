@@ -243,7 +243,7 @@ public class WholeFileParityProbeTest(ITestOutputHelper output)
     }
 
     /// <summary>INSERTs with long values in one transaction, committed or rolled back: a shared LibRed writes the run they
-    /// take ahead of COMMIT and lets page 1 go (locking.md §5), and ends with the file ACE ends with either way.</summary>
+    /// take ahead of COMMIT and lets page 1 go (locking.md §8.3), and ends with the file ACE ends with either way.</summary>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

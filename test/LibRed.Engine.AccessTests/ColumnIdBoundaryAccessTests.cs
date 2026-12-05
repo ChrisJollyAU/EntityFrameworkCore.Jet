@@ -99,7 +99,7 @@ public class ColumnIdBoundaryAccessTests : TempDatabaseTest
                 ? $"INSERT INTO ColumnBoundary (C0, C1) VALUES ({SampleFor(type)}, 7)"
                 : "INSERT INTO ColumnBoundary (C1) VALUES (7)");
             // The file has the INSERT, its slot one higher, about 500 ms after it (ACE 16, measured, this table and
-            // statement: the batch 513 ms after the INSERT returned). locking.md §5.
+            // statement: the batch 513 ms after the INSERT returned). locking.md §8.2.
             Assert.InRange(LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(database).TotalMilliseconds, 0, 2000);
             byte[] before = Snapshot(path);
             string alter = $"ALTER TABLE ColumnBoundary ALTER COLUMN C0 {type}";
@@ -108,7 +108,7 @@ public class ColumnIdBoundaryAccessTests : TempDatabaseTest
             byte[] after = Snapshot(path);
             // An accepted identity ALTER changes no byte. In this session, which created the table, ACE's still writes
             // MSysObjects' definition page unchanged, its slot one higher (measured: slot 724 -> 725, no page differing;
-            // in a fresh session neither moves) — docs/format/locking.md §4. LibRed's does the same.
+            // in a fresh session neither moves) — docs/format/locking.md §7.5. LibRed's does the same.
             if (accepted && database.Channel.UserNumber is { } user)
             {
                 int slot = 0xE00 + 2 * user;
@@ -139,7 +139,7 @@ public class ColumnIdBoundaryAccessTests : TempDatabaseTest
             if (columns == 254) engine.ExecuteNonQuery("ALTER TABLE ColumnBoundary ALTER COLUMN C0 SHORT");
             // The file has the INSERT, its slot one higher, about 500 ms after it — or as the ALTER COLUMN, the next
             // statement, begins; the ALTER COLUMN itself is written inside the statement (ACE 16, measured, these
-            // statements). locking.md §5.
+            // statements). locking.md §8.2.
             Assert.InRange(LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(database).TotalMilliseconds, 0, 2000);
             byte[] before = Snapshot(path);
             string nextType = columns == 254 ? "LONG" : "SHORT";

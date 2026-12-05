@@ -79,7 +79,7 @@ internal sealed class JetLockFile : IDisposable
     // A connecting user's two opens of the lock file and a closing user's delete of it, one at a time in the process,
     // as ACE's are: its connections of one process, opening and closing on three threads at once, never found the file
     // gone between the two opens, over 545 deletes among 1618 opens (measured). Between processes nothing keeps them
-    // apart, in ACE either: the file gone at the second open is one of the ways it cannot be had (locking.md §1).
+    // apart, in ACE either: the file gone at the second open is one of the ways it cannot be had (locking.md §2.5).
     private static readonly Lock OpenOrDelete = new();
 
     /// <summary>Deletes the lock file at <paramref name="path"/> as a user that has closed its handle on it does —

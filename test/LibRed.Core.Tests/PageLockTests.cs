@@ -8,7 +8,7 @@ using Xunit;
 
 namespace LibRed.Core.Tests;
 
-// A registered user takes ACE's exclusive page lock on every page it writes (docs/format/locking.md §2, §4, §5): from
+// A registered user takes ACE's exclusive page lock on every page it writes (docs/format/locking.md §3, §6.2, §8.2): from
 // byte 1 of the page's region-2 window, 256 + its user number long, taken when the page is first written and released
 // after the batch that writes it. A refused lock is retried as ACE retries it. "The other user" is a second JetLockFile
 // handle as user 2, which conflicts with LibRed's own exactly as another process's would.
@@ -356,7 +356,7 @@ public class PageLockTests
     }
 
     // ACE reads a chained long value under its shared byte on the chain's first page, and no other page of it, held for
-    // the statement (locking.md §4, §5).
+    // the statement (locking.md §6.5, §8.2).
     [Fact]
     public void A_chained_long_value_is_read_under_the_shared_byte_on_its_first_page_for_the_scope_alone()
     {
@@ -378,7 +378,7 @@ public class PageLockTests
             Assert.True(ExclusiveIsFree(other, pages[2]));
             return 0;
         });
-        // The statement's byte goes with the connection's waiting batch: about 500 ms after it (locking.md §5).
+        // The statement's byte goes with the connection's waiting batch: about 500 ms after it (locking.md §8.2).
         Assert.False(ExclusiveIsFree(other, pages[0]));
         Assert.InRange(TestDatabases.AwaitDeferredWrite(copy.Path).TotalMilliseconds, 200, TestDatabases.DeferredWriteBound.TotalMilliseconds);
         Assert.True(ExclusiveIsFree(other, pages[0]));

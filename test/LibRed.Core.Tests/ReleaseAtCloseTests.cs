@@ -323,7 +323,7 @@ public class ReleaseAtCloseTests
     // 1 goes to the file in the DELETE's batch: about 500 ms after it, or sooner when the connection next opens a table
     // to read, which writes what waits first, as here (ACE 16, measured through DAO, the Delete of this table's chained
     // row: its batch 512 ms after; the SQL DELETE's, page 1 in it, 513 ms after; OpenRecordset wrote the waiting batch
-    // before its own first lock). locking.md §5.
+    // before its own first lock). locking.md §8.2.
     [Fact]
     public void Alone_a_deleted_chain_is_free_at_once_and_page_1_is_written()
     {
@@ -505,7 +505,7 @@ public class ReleaseAtCloseTests
                     Assert.All(chain, page => Assert.False(FreeMapBit(table.Channel, page)));
                 }
                 // The first knows of the second's close once its read of the commit slots has seen the second's slot
-                // move, as ACE's session does (measured, locking.md §3: an idle close after that read merges the
+                // move, as ACE's session does (measured, locking.md §5.7: an idle close after that read merges the
                 // released map; one sooner leaves it for a later last user).
                 TestDatabases.Poll(first);
                 Assert.All(chain, page => Assert.False(FreeMapBit(first.Channel, page)));

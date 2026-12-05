@@ -96,7 +96,7 @@ earlier columns' properties and ahead of the column's own (`Id` `DefaultValue`, 
 `ADD COLUMN` ahead of the column's `DefaultValue`. A table that already declares a build at least as high is left
 alone — a `BIGINT` added to a table with a `DATETIME2` column writes no property — and a higher one replaces the
 three. Dropping the column, or altering it to another type, leaves them. LibRed writes them the same
-(`SchemaEditor.DeclareMinimumVersion`): after such a statement its file is ACE's byte for byte.
+(`SchemaEditor.DeclareMinimumVersion`).
 
 **LibRed performs this upgrade itself**, as ACE does: DDL introducing a type the open file is too old for
 raises the version byte, and clears the minor, instead of refusing (`SchemaEditor.RaiseFormatFor` →
@@ -321,7 +321,7 @@ per-user *overall status*; the lock file holds the actual page-level read/write 
 slot at `00 00` unless the user of that number is connected — its group-0 byte in the lock file held — and an
 exclusive open, which has no lock file to ask, for either; the error is *"Unrecognized database format"*
 (3343). No user takes a number whose slot holds less than `00 01`
-([locking.md §3, §6](locking.md#6-commit-slots-and-page-writes)).
+([locking.md §5.2, §8.7](locking.md#87-a-slot-below-00-01)).
 
 ACE writes `01 00` to the user's slot on two occasions (measured): a global usage-map pointer at `0x18`/`0x1C`
 naming a page past the end of the file ([page-05 §9.1](page-05-usage-maps.md)), and a read of a row whose
@@ -357,7 +357,7 @@ Four properties follow:
   write, or until the connection closes (which lands the pending one plus its own). So a burst of *n* inserts
   reads as *n−1* until something follows it. The increment is stored by a batch's closing slot write, and an
   autocommit statement's batch goes out with its deferred page writes — after the statement has returned — or
-  when the next statement runs ([locking.md §5](locking.md#5-lifetimes)).
+  when the next statement runs ([locking.md §8.2](locking.md#82-the-waiting-batch)).
 - **Every committed write costs exactly one**, DDL included. The lag makes this easy to misread: in the
   sequence above `CREATE INDEX` appears to move it by 2 and the first `INSERT` by 0, but the whole
   seven-statement sequence is 722 → 729, exactly +7. The same five inserts with and without a
@@ -385,17 +385,17 @@ holds for a lone statement, an explicit transaction's commit (two or more existi
 counter + 1) and the final writes at close (a one-page batch: counter + 1 only). The counter rises by exactly one
 per batch, and from `FF FF` goes to `00 01`; the other users' slots and slot 0 are untouched. The counter is the
 user's own, read from its slot as it connects and kept in memory from then on. An exclusive holder writes slot 0
-by the same rules ([locking.md §6](locking.md#6-commit-slots-and-page-writes)).
+by the same rules ([locking.md §8.1](locking.md#81-commit-slots-and-batches)).
 
 **A failed statement** moves the slot only by the batches it still writes (measured: ACE 16): none for an
 `UPDATE` refused at its first row; one, after the statement has returned, for a multi-row `UPDATE` refused at a
 later row — the rows before it, which ACE keeps; one for a refused `INSERT`'s AutoNumber, written before the
 statement returns, and one more after it when the row was refused at a unique index. The cases are in
-[locking.md §6](locking.md#6-commit-slots-and-page-writes).
+[locking.md §8.5](locking.md#85-a-failed-statement).
 
 **The poll.** A shared user reads the whole 512-byte table every 5 seconds from its connect, idle or inside a
 statement, and compares every slot but its own with what it last read there: one that moved drops its page cache
-(measured, [locking.md §6](locking.md#6-commit-slots-and-page-writes)).
+(measured, [locking.md §9.1](locking.md#91-the-poll)).
 
 **Reopening does not reset it; compacting does.** The counter carries straight across a close and reopen. A
 DAO `CompactDatabase` writes a whole new file and its slot 1 starts at **256**, the idle value, then counts
@@ -404,8 +404,8 @@ normally from there.
 **LibRed** writes its own slot with the same rule — slot *n* as shared user *n*, slot 0 holding the file
 exclusively, none when it is neither — and writes page 0 only up to `0xE00`, so every other user's slot stays
 as it is on the file. A registered LibRed user reads the table every 5 seconds from its open, as ACE's does, and
-drops its cached pages when a slot other than its own has moved ([locking.md §6](locking.md#6-commit-slots-and-page-writes)).
-After `FF FF` it goes on from `00 01`; what ACE does there is not measured.
+drops its cached pages when a slot other than its own has moved ([locking.md §9.1](locking.md#91-the-poll)).
+After `FF FF` it goes on from `00 01`, as ACE does.
 
 mdbtools does not document this region. The Microsoft **LDBView** utility (Jet 2/3 only) shows `1` for every
 unregistered slot — matching the idle `00 01`.

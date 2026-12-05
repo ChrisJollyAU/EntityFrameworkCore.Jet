@@ -44,7 +44,7 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > users the child's check is met earlier, as ACE meets it: the check takes the shared byte on every page of the
 > parent's index its seek of the key goes down and holds them to the transaction's end, so the other connection's
 > `DELETE` or `INSERT` of a parent row is refused at the statement with 3218, and the child's `INSERT` beside an
-> uncommitted parent `DELETE` with 3624 (locking.md §4). A reference checked under those bytes is not recorded in
+> uncommitted parent `DELETE` with 3624 (locking.md §6.4). A reference checked under those bytes is not recorded in
 > the read set (`PageChannel.CheckReference`, `DependOn`): the bytes hold it, and the commit reads no parent again,
 > as ACE's reads none. The read set stays for connections that take no locks — an exclusive open, off Windows —
 > for a reference whose check could not seek through an index, and for the parent's side, a Jet user's included. A savepoint rollback drops the conditions recorded after it, and their keys, along with the writes that
@@ -67,7 +67,7 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > are all in [locking.md](../format/locking.md) and [page-00 §2.2](../format/page-00-database.md). Page 0 is
 > **not** under a byte-range lock (no byte-range lock is taken on the database file at all). What the 5-second
 > read compares is measured too — every slot but the user's own, with what it last read there
-> ([locking.md §6](../format/locking.md)). What is still missing is the slot of an exclusive holder and of a
+> ([locking.md §8.1](../format/locking.md#81-commit-slots-and-batches)). What is still missing is the slot of an exclusive holder and of a
 > second concurrent user during a multi-page batch. The values
 > themselves are measured: a multi-page batch writes `00 00`, the pages, then the user's counter plus one; a
 > one-page batch writes the page then counter plus one only. LibRed now does the **registration** (on Windows):
@@ -91,7 +91,7 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > overlay as the file has it (`PageChannel.LockOnTheWay`), so it is held and let go as a written page is and no
 > batch writes it; and a page an `UPDATE` writes for a row it matched, or for an index on a column it names, is
 > one the commit writes though it is as committed (`WritePage`'s `rewrite`, noted in `_changed` as a changed page
-> is) — both as ACE does (locking.md §4). The baseline map is the record of what is held (a page with a baseline is a locked page). The OS
+> is) — both as ACE does (locking.md §6.2). The baseline map is the record of what is held (a page with a baseline is a locked page). The OS
 > lock belongs to the channel's own lock-file handle: `JetUserRegistration` counts the channel's holders of each
 > lock — its transaction, its statement, a result being read — under a lock of its own, takes the range when the
 > count leaves zero and releases it when it returns there. A refused lock is retried as ACE retries it (21
@@ -185,7 +185,7 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > they pass to its result and go when the result's reader is closed, before `COMMIT`; the write byte of a table a
 > transaction wrote while a result of the table was open stays with that result when the transaction ends; and a
 > rollback closes the results handed back inside the transaction it rolls back — see
-> [locking.md §4](../format/locking.md).
+> [locking.md §6.1](../format/locking.md#61-table-locks-regions-4-5-and-6).
 > What ships today is the deferred-write overlay, the write-conflict check on commit, process-local page locks,
 > the user registration, the commit slots, ACE's page write locks, its long-value read and write locks, its table
 > locks, its TDEF-first and page-1 discipline for counters and allocation, and page 1 and the AutoNumbers written
@@ -386,7 +386,7 @@ See the deferral note above.
   a user killed inside ACE's ~500 ms deferral after an autocommit `UPDATE` had written nothing — the
   update is lost and the file is not suspect. A kill between the two slot writes of a multi-page
   batch leaves the slot at `00 00`, and every later open — ACE's and LibRed's — is refused with
-  *"Unrecognized database format"*, [locking.md §6](../format/locking.md).)
+  *"Unrecognized database format"*, [locking.md §8.7](../format/locking.md#87-a-slot-below-00-01).)
   With the self-consistent manager, recovery is process-local (no cross-process crash
   interop claimed yet).
 
@@ -395,7 +395,7 @@ See the deferral note above.
 **What ACE does (measured: ACE 16 over OLE DB, its file calls traced).** ACE forces the OS
 cache to disk on a timer alone — `FlushFileBuffers` at the first of the connection's 5-second
 ticks that comes 2 seconds or more after its last batch, and never on a statement, on an
-explicit `COMMIT`, or at close ([locking.md §6](../format/locking.md)) — and it opens the file
+explicit `COMMIT`, or at close ([locking.md §8.2](../format/locking.md#82-the-waiting-batch)) — and it opens the file
 without write-through. Its durability is the OS file cache, that flush and the commit-byte
 protocol, nothing more. What its settings change is only *when* the write reaches the OS:
 
@@ -419,7 +419,7 @@ Two orderings hold in every mode, and they are the ones that matter for concurre
   the slot (`00 00`), the pages, the slot (counter + 1) ([page-00 §2.2](../format/page-00-database.md)). An
   explicit transaction writes nothing at all until its commit — apart from an `INSERT`'s
   TDEF page (its AutoNumber only) and page 1 (the run it reserved), written about 500 ms after the `INSERT`
-  ([locking.md §5](../format/locking.md)), or in the `COMMIT`'s batch when that comes first.
+  ([locking.md §8.3](../format/locking.md#83-the-early-write-inside-an-explicit-transaction)), or in the `COMMIT`'s batch when that comes first.
 - File growth is a 1-byte write at the last byte of the highest new page, then the new pages
   themselves; new pages — appended, or taken from the free pages inside the file — are written
   before a multi-page batch's leading slot write.
@@ -428,13 +428,13 @@ Two orderings hold in every mode, and they are the ones that matter for concurre
 **What LibRed does.** The same, deliberately: a commit publishes every page its transaction
 changed to the OS under the publish lock, and neither a commit nor a close forces them to disk —
 the channel's 5-second tick does, as ACE's (`PageChannel.FlushAtNextTick`). Each publication is one
-batch with ACE's slot writes around it (`PageChannel.PublishBatch`, [locking.md §6](../format/locking.md)):
+batch with ACE's slot writes around it (`PageChannel.PublishBatch`, [locking.md §8.1](../format/locking.md#81-commit-slots-and-batches)):
 the closing slot write goes to the OS at once, and with it everything the batch wrote. Never
 leave a header pointing at pages the OS has not been given. No structure is written that
 Access cannot parse — the commit-byte table and lock offsets are the only
 concurrency-visible state, exactly as Jet uses them.
 
-**The waiting batch** ([locking.md §5](../format/locking.md); `JetEngineSettings` holds ACE's settings under ACE's names).
+**The waiting batch** ([locking.md §8.2](../format/locking.md#82-the-waiting-batch); `JetEngineSettings` holds ACE's settings under ACE's names).
 The overlay has a second stage. A transaction's pages are private to it in the overlay until it commits; a
 statement's own transaction — an implicit commit, `CommitTransaction(flush: false)` — then commits them not to the
 file but into the channel's **waiting batch** (`PageChannel.PublishLater`): the page images, the images of them the
@@ -549,12 +549,12 @@ don't move.
   nothing in its overlay, publishes no batch and so never touches the commit slot; nor does a commit whose pages
   all hold what is committed (`PublishBatch` writes only a page it changes). A rollback's own writes — the counters
   it keeps, the global maps put right — are gathered in a transaction of their own and published as at most two
-  batches, the AutoNumbers drawn first, as ACE's failed statements write them ([locking.md §6](../format/locking.md)).
+  batches, the AutoNumbers drawn first, as ACE's failed statements write them ([locking.md §8.5](../format/locking.md#85-a-failed-statement)).
 - **Deadlock policy:** within a process there is a global writer lock (one writing statement at a time per
   file), so no two of its statements wait on each other. Against another user — another process's, or another
   connection of this one with a transaction open — two writers each holding a page the other wants do not
   deadlock forever: each waits out ACE's retries (about 2 s) and fails with 3218, as ACE itself does.
-- **`.ldb`/`.laccdb` lifecycle** — measured ([locking.md §1](../format/locking.md)): the lock file is named by
+- **`.ldb`/`.laccdb` lifecycle** — measured ([locking.md §2](../format/locking.md#2-the-lock-file)): the lock file is named by
   the database's format (`.laccdb` for an ACE file, `.ldb` for a Jet one, whatever the database's extension),
   created by the first shared user, deleted by every user that closes — the delete going through only when no
   other handle is open on it — and left behind by a kill and reused. LibRed follows it on Windows (a shared open
@@ -568,7 +568,7 @@ Each `PageChannel` — each `JetDatabase`, each ADO connection — that opens a 
 of its own: its own `JetUserRegistration`, so its own handle on the lock file, user number, record and commit
 slot. That is what ACE does: each OLE DB connection of a process opens the database and the lock file for itself
 and takes the next user number, and two of them refuse each other's pages and tables exactly as two processes do
-([locking.md §3, §5](../format/locking.md)).
+([locking.md §5.3, §8.4](../format/locking.md#53-each-connection-is-a-user)).
 
 Windows arbitrates byte-range locks between handles, not between processes, so with a handle per channel the
 operating system decides between two connections of one process as it decides between two processes, and no
@@ -579,7 +579,7 @@ left other processes seeing one user where ACE shows two.
 
 Each registered channel has a **page cache of its own** (`PageCache`), as each ACE connection has: it reads
 another connection's commit as it reads another process's, from the file — a page when its lock is newly taken,
-everything once its 5-second poll has seen the other's slot move ([locking.md §6](../format/locking.md)). Channels
+everything once its 5-second poll has seen the other's slot move ([locking.md §9](../format/locking.md#9-seeing-other-users-commits)). Channels
 that are no Jet user (off Windows) share one cache for each file, and read each other's commits at once.
 
 What the channels of a process still share:

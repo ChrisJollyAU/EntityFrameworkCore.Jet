@@ -6,7 +6,7 @@ namespace LibRed.IO;
 /// <summary>
 /// A bounded, write-through buffer pool of raw page bytes for one physical database file. A channel registered as a
 /// Jet user of the file has a pool of its own, as each ACE connection has a page cache of its own, two in one process
-/// included (measured, docs/format/locking.md §3): it reads another connection's commit when its own look at the
+/// included (measured, docs/format/locking.md §5.3): it reads another connection's commit when its own look at the
 /// commit slots finds that connection's slot moved, and not before. The channels that are no Jet user — off Windows,
 /// or with no lock file — <b>share one pool per file</b> (see <see cref="Acquire"/>), which is what keeps them
 /// coherent: one's committed writes are immediately visible to the others, while transaction-local overlay pages
@@ -72,7 +72,7 @@ internal sealed class PageCache : IDisposable
     private readonly Dictionary<int, LinkedListNode<Entry>> _map = [];
     private readonly LinkedList<Entry> _lru = new(); // first = most-recently-used
 
-    // How a registered user notices another user's commits (docs/format/locking.md §6): every user ends each batch of
+    // How a registered user notices another user's commits (docs/format/locking.md §9.1): every user ends each batch of
     // page writes by changing its own commit slot on page 0, so a slot other than this pool's user's own that differs
     // from what the user last saw means pages here may be behind the file (Poll). `_seenCommitTable`
     // is the table as it stood at the last poll, read each time through the channel's own handle — positionally, which

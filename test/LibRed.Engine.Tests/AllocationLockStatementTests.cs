@@ -7,7 +7,7 @@ using TestDatabases = LibRed.Core.Tests.TestDatabases;
 
 namespace LibRed.Engine.Tests;
 
-// An INSERT's counters and the global maps as ACE's locks keep them (docs/format/locking.md §4): the table's definition
+// An INSERT's counters and the global maps as ACE's locks keep them (docs/format/locking.md §6.2): the table's definition
 // page is locked before anything else the INSERT touches and read under the lock, so two users never draw one
 // AutoNumber; the global maps are changed only under page 1's lock, from an image read under it, so a page another user
 // reserved is never handed out. "The other user" is a second JetLockFile handle as user 2, and its writes are made to
@@ -256,10 +256,10 @@ public class AllocationLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
-    // An INSERT inside a transaction, as ACE's (measured, locking.md §5): the table's definition page is written with the
+    // An INSERT inside a transaction, as ACE's (measured, locking.md §8.3): the table's definition page is written with the
     // AutoNumber drawn and nothing else — not the row count, not the index counts — one more on the slot, and let go,
     // before COMMIT; the row's data page stays held. It is written about 500 ms after the statement, the page held until
-    // then. A ROLLBACK then leaves the file as it was but for that AutoNumber, as ACE's (locking.md §4).
+    // then. A ROLLBACK then leaves the file as it was but for that AutoNumber, as ACE's (locking.md §7.1).
     [Fact]
     public void In_a_transaction_an_INSERT_writes_its_AutoNumber_and_lets_the_definition_page_go_and_ROLLBACK_keeps_it()
     {
@@ -294,7 +294,7 @@ public class AllocationLockStatementTests
     }
 
     // Another user draws AutoNumbers, and deletes a row, while LibRed's transaction that inserted is open — as ACE lets
-    // another user do beside its own (measured, locking.md §5): LibRed's next INSERT in the transaction draws after
+    // another user do beside its own (measured, locking.md §8.3): LibRed's next INSERT in the transaction draws after
     // theirs, and its COMMIT adds its row count to the one the file then has and keeps their AutoNumber, as ACE's COMMIT
     // does. "The other user" takes the definition page's lock to write it, as ACE does.
     [Fact]
@@ -543,7 +543,7 @@ public class AllocationLockStatementTests
                 $"Page {page}, which the other user reserved and wrote, was written over.");
     }
 
-    // An INSERT inside a transaction that takes a new run of pages: as ACE (measured, locking.md §5), page 1 is written
+    // An INSERT inside a transaction that takes a new run of pages: as ACE (measured, locking.md §8.3), page 1 is written
     // with the run taken — bits cleared, nothing else — and one more on the slot, and let go, before COMMIT; the row's
     // data page stays held to COMMIT. It is written about 500 ms after the statement, page 1 held until then.
     [Fact]
@@ -572,7 +572,7 @@ public class AllocationLockStatementTests
         using JetLockFile other = OtherUserOf(copy.Path);
         Assert.True(ExclusiveIsFree(other, holder), "Page 1 is still locked.");
         Assert.False(ExclusiveIsFree(other, data), "The row's data page was let go before COMMIT.");
-        // Written with the AutoNumber drawn and let go too, in the same batch, as ACE's (locking.md §5).
+        // Written with the AutoNumber drawn and let go too, in the same batch, as ACE's (locking.md §8.3).
         Assert.True(ExclusiveIsFree(other, tdef), "The definition page is still locked.");
 
         engine.ExecuteNonQuery("COMMIT");
@@ -795,7 +795,7 @@ public class AllocationLockStatementTests
         database.BeginNested();
         engine.ExecuteNonQuery("INSERT INTO T (A, M) VALUES ('three', @m)", LongMemo);
         // The INSERT's early write — page 1 with the run taken, the AutoNumber — goes out about 500 ms after it; a
-        // ROLLBACK coming sooner would write it (locking.md §5).
+        // ROLLBACK coming sooner would write it (locking.md §8.3).
         TestDatabases.AwaitPageFree(copy.Path, holder);
         (int slot, byte[] page1) = (Slot(copy.Path, LibRedUser), ReadRaw(copy.Path, holder, format));
         HashSet<int> taken = [.. before.Except(MapPages(copy.Path, format.FreePagesMapPointerOffset))];
@@ -1166,7 +1166,7 @@ public class AllocationLockStatementTests
 
     // Once a statement of the transaction has grown or converted the free map — the file passing the pages its record
     // covers — the maps cannot be split from the rest of its change, and page 1 is written and let go only by the
-    // COMMIT (locking.md §5): not after that statement, not after one that leaves the maps as they were, which reads
+    // COMMIT (locking.md §8.3): not after that statement, not after one that leaves the maps as they were, which reads
     // and compares nothing of them (PageChannel.PublishAheadOfCommit), and not after one that takes more pages.
     [Fact]
     public void In_a_transaction_a_free_map_grown_is_held_to_COMMIT_through_the_statements_that_follow()
@@ -1299,7 +1299,7 @@ public class AllocationLockStatementTests
 
     // The other user's exclusive lock on a page nobody holds. The connection's last statement on its own holds the
     // pages it wrote, and a transaction's the definition page and page 1 of its early write, until its deferred write
-    // has gone out, about 500 ms after it (measured, locking.md §5): a test that takes one of them waits that out
+    // has gone out, about 500 ms after it (measured, locking.md §8.2): a test that takes one of them waits that out
     // first, and says so (TestDatabases.AwaitDeferredWrite, AwaitPageFree).
     private static void HoldExclusive(JetLockFile other, int page)
     {
@@ -1322,7 +1322,7 @@ public class AllocationLockStatementTests
     }
 
     // Nothing is locked, now. After a statement on its own that is so once its deferred write has gone out, about
-    // 500 ms after it (measured, locking.md §5): a test waits that out first, and says so
+    // 500 ms after it (measured, locking.md §8.2): a test waits that out first, and says so
     // (TestDatabases.AwaitDeferredWrite).
     private static void AssertNothingLocked(JetLockFile other, string path)
     {

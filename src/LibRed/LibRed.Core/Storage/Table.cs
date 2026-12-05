@@ -15,7 +15,7 @@ public sealed class Table
     /// <param name="catalog">The catalog it was found in.</param>
     /// <param name="locked">The table was opened for a statement (<see cref="JetDatabase.OpenTable"/>), which holds its
     /// table locks: writing it takes ACE's table-write locks too. False for the catalog's own reads and writes of its
-    /// tables, which ACE makes under page locks alone (locking.md §4).</param>
+    /// tables, which ACE makes under page locks alone (locking.md §6.4).</param>
     internal Table(PageChannel channel, TableDefinition definition, JetCatalog catalog, bool locked = false)
     {
         Channel = channel;
@@ -311,7 +311,7 @@ public sealed class Table
     /// table has a calculated column, whose expression may read them. ACE's
     /// <c>UPDATE</c> reads no long value its <c>SET</c> does not name, and its <c>DELETE</c> none it cannot lock: beside
     /// another user's lock on a chain's first page the one goes ahead at once and the other deletes the row and leaves
-    /// the chain (measured, locking.md §4).</summary>
+    /// the chain (measured, locking.md §6.5).</summary>
     /// <param name="set">The columns the rewrite sets, or null for a delete.</param>
     /// <param name="rules">The columns the caller reads besides, to hold the row to rules of its own that the table
     /// does not check — a statement's <c>CHECK</c>s and required columns, and the columns it names: read whatever
@@ -348,7 +348,7 @@ public sealed class Table
     /// again and has its old LVAL pages reclaimed. Every row this table object updates is built in one buffer, as ACE
     /// builds a statement's (RowCodec's <c>Encode</c>); a statement opens its own.</summary>
     /// <remarks>What is written follows the columns set, not the bytes that change, as ACE's <c>UPDATE</c> does
-    /// (measured, locking.md §4): the row's page, though the row comes out as it was; then, for each index on a column
+    /// (measured, locking.md §7.2): the row's page, though the row comes out as it was; then, for each index on a column
     /// set, in the table's index order, the leaf holding the row's entry, every page from the root down to it locked
     /// on the way; then each entry whose key changed is moved. Each such index counts a key moved, changed or not
     /// (<see cref="MoveIndexEntry"/>).
@@ -490,7 +490,7 @@ public sealed class Table
 
     /// <summary>Locks the page of the row at <paramref name="id"/>, which a statement is about to update or delete, as
     /// the write of the row locks it, and says whether the statement is to look at the row again: ACE reads the page
-    /// from the file under the lock and evaluates the statement on the row as read (measured, locking.md §6).</summary>
+    /// from the file under the lock and evaluates the statement on the row as read (measured, locking.md §9.3).</summary>
     /// <param name="id">The row, as the statement read it before the lock.</param>
     /// <param name="asRead">The row as read under the lock, every column of it, when the page so read is not the one
     /// the statement read the row of; null when the row is gone from it — another user deleted it.</param>
@@ -508,13 +508,13 @@ public sealed class Table
 
     /// <summary>Lets go of the page of the row at <paramref name="id"/> that <see cref="LockRow"/> locked, when the
     /// statement passes the row over and has written nothing on the page: ACE lets the page go at once (measured,
-    /// locking.md §6).</summary>
+    /// locking.md §9.3).</summary>
     public void PassOver(RowId id) => Channel.LetGoUnwritten(id.Page);
 
     /// <summary>States that rows of this table are about to be looked for as the children of a row of a relationship's
     /// parent that a statement deletes or re-keys — the table holding the relationship's foreign key.</summary>
     /// <remarks>The table is opened for writing, as ACE opens each child table to look, whether or not a child is then
-    /// found or a cascade writes one, and keeps it open so to the end of the transaction (measured, locking.md §4:
+    /// found or a cascade writes one, and keeps it open so to the end of the transaction (measured, locking.md §6.4:
     /// <i>The parent's side</i>); refused, with the table's name empty in ACE's error
     /// (<see cref="TableUse.Children"/>).</remarks>
     public void BeginChildSearch() => LockForWrite(TableUse.Children);
