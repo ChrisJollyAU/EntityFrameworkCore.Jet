@@ -1506,7 +1506,7 @@ For a row an `UPDATE` or a `DELETE` found through its cache:
 | The row, in the page as read under the lock | `UPDATE` | `DELETE` |
 | --- | --- | --- |
 | as another user changed it, still matching the `WHERE` | the `SET` is evaluated on the row as read (`SET A = A + 5` over another user's 21 gives 26; `SET N = N & '!'` over another user's `'bbb'` gives `'bbb!'`), and the index entries move from the key as read | deleted |
-| changed so that the `WHERE` no longer matches (the column changed, or the key the seek used) | passed over: the page let go at once, nothing written, 0 records | deleted all the same, 1 record: a `DELETE` does not ask again |
+| changed so that the `WHERE` no longer matches (the column changed, or the key the seek used) | passed over: the page let go at once, nothing written, 0 records; a later row on the page that still matches locks it again; a page the statement has already written a row of stays held, to the batch that writes it | deleted all the same, 1 record: a `DELETE` does not ask again |
 | deleted by another user | **3197**; the page let go | no error: the statement reports the row deleted (1 record) and writes nothing |
 | deleted, the data page already read again by an earlier statement and the index page still the cached one | **3197**, with no page lock taken | **3167** *"Record is deleted."* |
 
@@ -1667,10 +1667,12 @@ none of it.
 | The OS range-lock primitive | `JetLockFile` |
 | Registration, user locks, connection control, the probe | `JetUserRegistration` (`Connect`, `TakeUserNumber`, `PassConnectionControl`, `SetConnectionControl`, `TryLockOthers`, `Lock`, `RefusedOpen`) |
 | Opening the database by how the lock file answered | `PageChannel.Open` |
-| A connection's locks, a result's locks | `ConnectionLocks` (`LockPage`, `LockTable`, `ReadLongValue`, `KeepForRow`, `StatementBegins`, `TransactionEnded`, `RolledBack`, `ResultReading`), `TableUse`, `JetLockPurpose` |
-| Page locks and reads under them | `PageChannel.LockForWrite`, `LockForUpdate`, `LockOnTheWay`, `ReadUnderLock`, `LockThenRead`, `LockAtCommit`, `UnlockLater` |
-| Batches, slots, the waiting batch | `PageChannel.PublishBatch` (every batch and its slot writes), `PublishLater`, `WriteWaiting`, `PublishAheadOfCommit` |
-| The poll | `PageCache.Poll`, `PageChannel.Ticked`, `PageChannel.Poll` |
+| Which owner holds each lock | `LockLedger` (`Take`, `Move`, `MoveAll`, `Release`, `ReleaseAll`): the owners are the statement, the transaction, each of its frames, the rows a statement considers, the waiting batch, a result and its row, and a lock held across one call |
+| What a connection's table, key and long-value locks are taken for, and a result's | `ConnectionLocks` (`LockPage`, `LockTable`, `ReadLongValue`, `KeepForRow`, `StatementBegins`, `TransactionEnded`, `RolledBack`, `ResultReading`), `TableUse`, `JetLockPurpose` |
+| The running statement | `StatementScope` |
+| Page locks and reads under them | `PageChannel.LockForUpdate`, `LockOnTheWay`, `LockForRow`, `LetGoUnwritten`, `ReadUnderLock`, `LockThenRead`, `LockAtCommit`; the transaction's pages, `TransactionState` |
+| Batches, slots, the waiting batch | `BatchPublisher.PublishBatch` (every batch and its slot writes), `PublishLater`, `WriteWaiting`, `UnlockLater`; `PageChannel.PublishAheadOfCommit` |
+| The poll | `PageCache.Poll`, `BatchPublisher` (the tick), `PageChannel.Poll` |
 | Counters | `TdefCounters`, `PageChannel.CountAtStatementEnd`, `WriteCounts`, `KeepCountsOfFailure`, `RestoreKeptCounters` |
 | The look at the global maps | `PageAllocator.Look`, `ReturnReleasedPages`, `RollBackTo`; `PageChannel.WhileAlone`, `LookBeforeStatement`, `LookAtCommit` |
 | MSysObjects' definition page rewrite | `CatalogRewrite` (`RowAddedOrRemoved`, `UpdateThroughJoin`, `TableLocked`, `Close`) |
@@ -1743,11 +1745,14 @@ before its page was locked is read again under the lock when the page differs (`
 evaluates the `WHERE` and `SET` on it, as §9.3; no statement is run again. For a relocated row the page it was moved
 to is locked too, after the pointer's page, before anything of the row is read, and read under that lock
 (`DataPage.ResolveRelocation`, for the row's `UPDATE` and `DELETE`); `Table.LockRow` reads the row again when
-either page differs, as ACE locks and reads them (§7.2, §7.3). A row passed over, or found gone (§9.3), has its page
-let go at once (`PageChannel.LetGoUnwritten`); a relocated row's page it was moved to is kept (not measured, §12;
-§11.3). Inside a transaction the lock is taken when the page is first written, before its committed image is read as
-the commit's baseline, and held until the commit's batch has ended — for a statement on its own, until the waiting
-batch is written — or until the transaction, or the savepoint frame that first wrote the page, is rolled back. A
+either page differs, as ACE locks and reads them (§7.2, §7.3). The row's page is held for each row the statement locked
+it for (`PageChannel.LockForRow`), to the statement's end: a row passed over, or found gone (§9.3), has its page let go
+once the statement holds it for no other row (`PageChannel.LetGoUnwritten`); a relocated row's page it was moved to is
+kept (not measured, §12; §11.3). Inside a transaction the lock is taken when the page is first joined — written, or
+locked before it is read — before its committed image is read as the commit's baseline, and held until the commit's
+batch has ended — for a statement on its own, until the waiting batch is written — or until the transaction, or the
+savepoint frame that first locked it, is rolled back; a page whose image survives that rollback, written by a frame
+outside it, stays held. A
 page refused by one connection's lock is refused to another connection of the same process at the statement, with
 3218, not at `COMMIT`. A refused lock is retried as §4 says (`JetLockPurpose`), sleeping 100 ms between attempts and
 holding the statement's publish gate meanwhile, so the process's other statements on the file wait with it (only its
@@ -1899,8 +1904,8 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | An `UPDATE` of a referenced key | looks for the children before the new entry is placed | after |
 | A row failing two rules | refused by the first index in index order; a `CHECK` before any index | an `UPDATE`'s duplicate key is found before the row is written; a `CHECK` is evaluated after the row is written, its parents' bytes taken first |
 | A relocated row's `UPDATE` | locks a second data page with room and the usage-map page, writing neither | locks neither |
-| A row an `UPDATE` passes over, or a `DELETE` finds gone (§9.3) | works row by row: the page let go at once | locks every row's page before it writes any, one lock for the rows on a page: letting the page go can let go of it under another row still to be written there, whose write locks the page again and writes values evaluated on the row as read before — another user's change made meanwhile can be lost; a relocated row's page it was moved to is kept with the statement's other pages |
-| A `ROLLBACK` releasing | the table locks first | the pages, the bytes, then the table locks |
+| A row an `UPDATE` passes over, or a `DELETE` finds gone (§9.3) | works row by row: the page let go at once, unless the statement has written a row of it, and locked again for the next row on it | locks every row's page before it writes any, so a page is let go of a row passed over only once the statement holds it for no other row; a relocated row's page it was moved to is kept with the statement's other pages |
+| A `ROLLBACK` releasing | the table locks first | the referenced keys' bytes and the table locks as the first batch the rollback writes ends, then the pages; a failed `UPDATE`'s bytes go at once with them, not about 500 ms after |
 | Design change: order of the catalog tables' definition pages at the end and at `COMMIT` | follows no rule found | the order it first wrote a row of each |
 | Design change: a relationship's parent's design lock | after the catalog rows (at once for `DROP TABLE`) | before them |
 | Design change: a view or relationship | read byte of a view's source; MSysComplexColumns opened | neither |

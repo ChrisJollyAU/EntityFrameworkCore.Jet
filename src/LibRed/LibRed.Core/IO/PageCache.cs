@@ -45,7 +45,7 @@ internal sealed class PageCache : IDisposable
         // Shared for readers, exclusive for publication. Recursive so a writing statement can hold the exclusive
         // scope while each page write re-enters it; an attempted read→write upgrade is rejected explicitly below.
         public readonly ReaderWriterLockSlim PublishGate = new(LockRecursionPolicy.SupportsRecursion);
-        // The channels on the file that have a batch waiting to be written (PageChannel.PublishLater), for a statement
+        // The channels on the file that have a batch waiting to be written (BatchPublisher.PublishLater), for a statement
         // of another channel that holds the exclusive gate while it waits for a lock to write those whose wait is over
         // (WriteDue). Under its own lock.
         public readonly List<PageChannel> WaitingChannels = [];

@@ -648,6 +648,20 @@ internal sealed class JetUserRegistration : IDisposable
         public bool RangeHeld;
     }
 
+#if DEBUG
+    /// <summary>How many holders the connection has of each lock it holds, each shape apart: what its ledger checks its own
+    /// record against (<see cref="LockLedger.AssertBalanced"/>).</summary>
+    internal (HeldLock Lock, int Holders)[] HolderCounts()
+    {
+        lock (_heldGate)
+            return [.. _held.SelectMany(kv => new[]
+            {
+                (Lock: new HeldLock(kv.Key.Region, kv.Key.Page, Exclusive: false), kv.Value.Shared),
+                (Lock: new HeldLock(kv.Key.Region, kv.Key.Page, Exclusive: true), kv.Value.Exclusive),
+            }).Where(h => h.Item2 > 0)];
+    }
+#endif
+
     /// <summary>Deregisters as ACE does at close (measured): releases its group-5 byte when it bars new connections,
     /// however many times it barred them, then its group-1 byte when it holds one, then its user byte; closes the lock
     /// file — which frees a byte kept of a number it did not take — and deletes it, as every ACE user does whoever

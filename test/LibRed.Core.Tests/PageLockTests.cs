@@ -97,6 +97,55 @@ public class PageLockTests
         Assert.True(ExclusiveIsFree(other, 5));
     }
 
+    // The frame that first locked a page holds it, not the frame that first wrote it (locking.md §6.4, §8.4).
+    [Fact]
+    public void A_savepoint_rollback_keeps_a_page_locked_before_it_and_first_written_after_it()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+
+        using var channel = PageChannel.Open(copy.Path, readOnly: false);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        channel.BeginTransaction();
+        channel.LockForUpdate(5);
+        Savepoint savepoint = channel.CreateSavepoint();
+        WriteMarker(channel, 5, 0x52);
+
+        channel.RollbackToSavepoint(savepoint);
+        channel.ReleaseSavepoint(savepoint);
+        Assert.False(ExclusiveIsFree(other, 5));
+
+        channel.CommitTransaction();
+        Assert.True(ExclusiveIsFree(other, 5));
+    }
+
+    // A statement holds a row's page for each row it locked it for, and lets it go of a row passed over only once it holds
+    // it for no other: LibRed locks every row's page before it writes any (locking.md §11.3).
+    [Fact]
+    public void A_row_passed_over_lets_its_page_go_only_once_no_other_row_holds_it()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(TestDatabases.NorthwindAccdb, "libred-pagelock-");
+
+        using var channel = PageChannel.Open(copy.Path, readOnly: false);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        channel.BeginTransaction();
+        channel.WriteExclusive(() =>
+        {
+            channel.LockForRow(5);
+            channel.LockForRow(5);
+            channel.LetGoUnwritten(5);
+            Assert.False(ExclusiveIsFree(other, 5));
+            channel.LetGoUnwritten(5);
+            Assert.True(ExclusiveIsFree(other, 5));
+            return 0;
+        });
+        channel.CommitTransaction();
+        Assert.True(ExclusiveIsFree(other, 5));
+    }
+
     [Fact]
     public void A_write_outside_a_transaction_leaves_no_lock_behind()
     {

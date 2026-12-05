@@ -14,7 +14,7 @@ namespace LibRed.IO;
 /// <para>The locks other users see — other processes, and the other channels of this one — are not here. Each
 /// channel registered as a Jet user takes ACE's byte-range locks on the lock file (<c>docs/format/locking.md</c>):
 /// its user bytes in <see cref="JetUserRegistration"/>, and a write lock on each page it changes, taken by
-/// <see cref="PageChannel"/> when the page is first written and held until the batch that writes it ends or the
+/// <see cref="PageChannel"/> when the page is first locked and held until the batch that writes it ends or the
 /// change is rolled back, and the table locks of every table a statement uses
 /// (<see cref="PageChannel.LockTable"/>), through the table of its own locks <see cref="JetUserRegistration.Lock"/>
 /// keeps — see <c>docs/design/transactions.md</c>.</para>

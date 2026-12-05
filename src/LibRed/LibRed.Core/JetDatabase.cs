@@ -377,7 +377,7 @@ public sealed class JetDatabase : IDisposable
     }
 
     /// <summary>The system catalog, used to enumerate and resolve tables. Consulting it inside a scope is something
-    /// the scope's statement has asked for (<see cref="PageChannel.Asked"/>).</summary>
+    /// the scope's statement has asked for (<see cref="PageChannel.StatementSerial"/>).</summary>
     public JetCatalog Catalog
     {
         get

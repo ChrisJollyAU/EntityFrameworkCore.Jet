@@ -93,8 +93,6 @@ been through production use.
 - Jet 3 (Access 97) files are not supported.
 - **Validation rules authored in the Access UI are not enforced**: LibRed will accept a row that Access would
   have rejected.
-- **A column-level `CHECK`** (`Col LONG CHECK (Col > 0)`) is dropped — neither stored nor enforced. Declare it
-  at table level instead.
 
 ## Packages
 

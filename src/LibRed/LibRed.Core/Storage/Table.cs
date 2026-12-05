@@ -163,7 +163,7 @@ public sealed class Table
             return _cover;
         }
 
-        int depth = Channel.ScopeDepth;
+        int depth = Channel.Statement!.Depth;
         if (statement == _readStatement && depth >= _readDepth) return null;
         Channel.LockTable(Definition.DefinitionPage, Name, TableUse.Read, out OpenResult? none);   // the statement's
         (_readStatement, _readDepth) = (statement, depth);
@@ -510,18 +510,22 @@ public sealed class Table
     public bool LockRow(RowId id, out object?[]? asRead)
     {
         asRead = null;
-        Channel.LockForUpdate(id.Page);
+        Channel.LockForRow(id.Page);
         bool found = FindRow(id, toWrite: true, out _, out int rowPage);
+        // A relocated row's page it was moved to, which FindRow has locked: held for the row too, so that another row of the
+        // statement passed over on it does not let it go while this one is still to be written.
+        if (found && rowPage != id.Page) Channel.LockForRow(rowPage);
         if (!Channel.ReadAnew(id.Page) && !(found && Channel.ReadAnew(rowPage))) return false;
         asRead = GetRow(id);
         return true;
     }
 
     /// <summary>Lets go of the page of the row at <paramref name="id"/> that <see cref="LockRow"/> locked, when the
-    /// statement passes the row over and has written nothing on the page: ACE lets the page go at once (measured,
-    /// locking.md §9.3). A relocated row's page it was moved to is kept: another row of the statement may be on it,
-    /// locked and not yet written, and the page's lock has one holder for all of them (locking.md §11.3).</summary>
-    public void PassOver(RowId id) => Channel.LetGoUnwritten(id.Page);
+    /// statement passes the row over and has written nothing on the page, once the statement holds it for no other row:
+    /// ACE, row by row, lets the page go at once (measured, locking.md §9.3). A relocated row's page it
+    /// was moved to is kept, what ACE does with it not measured (locking.md §12).</summary>
+    public void PassOver(RowId id) =>
+        Channel.LetGoUnwritten(id.Page, FindRow(id, toWrite: false, out _, out int rowPage) && rowPage != id.Page ? rowPage : null);
 
     /// <summary>States that rows of this table are about to be looked for as the children of a row of a relationship's
     /// parent that a statement deletes or re-keys — the table holding the relationship's foreign key.</summary>

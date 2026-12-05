@@ -383,10 +383,12 @@ parser: the lexer/parser are pre-generated and committed under `LibRed.Sql/Gramm
 >
 > - **Where it lives:** `LibRed.Core/IO/JetLockLayout.cs` (the one copy of the lock offsets), `JetLockFile.cs`
 >   (the OS range-lock primitive), `JetUserRegistration.cs` (a connection's user, and the table of the locks it
->   holds), and the lock and publish paths in `PageChannel` / `PageCache` (`PublishBatch` is the one place a batch
->   and its slot writes go through, `PageCache.Poll` the one place the slots are read, `PageChannel.ReadUnderLock`
->   the read of a page as its lock is taken); beside them
->   `ConnectionLocks.cs` (the locks a connection holds, and a result's), `TdefCounters.cs`, `CatalogRewrite.cs` and
+>   holds), and the lock and publish paths in `PageChannel` / `BatchPublisher` / `PageCache`
+>   (`BatchPublisher.PublishBatch` is the one place a batch and its slot writes go through, `PageCache.Poll` the one
+>   place the slots are read, `PageChannel.ReadUnderLock` the read of a page as its lock is taken); beside them
+>   `LockLedger.cs` (which of a connection's statement, transaction frames, waiting batch and results holds each
+>   lock — the one record), `TransactionState.cs` (the open transaction's pages), `StatementScope.cs` (the running
+>   statement), `ConnectionLocks.cs` (when a connection takes its table, key and long-value locks, and a result's), `TdefCounters.cs`, `CatalogRewrite.cs` and
 >   `JetEngineSettings.cs` (ACE's settings by ACE's names). Locking is Core's alone: the Engine, ADO and EF layers
 >   hold none of it. One Jet user per connection — per `PageChannel`, each with its own lock-file
 >   handle — as each ACE connection is one, two in one process included (measured), each with a `PageCache` of its own;

@@ -90,7 +90,7 @@ internal sealed class CatalogRewrite(PageChannel channel)
     internal void TableLocked(bool write)
     {
         if (!_systemRowWritten || !channel.InTransaction) return;
-        if (channel.ScopeDepth > 0 && channel.ScopeTransactionDepth > 0) _dueAtPublish = true;
+        if (channel.Statement is { InCallersTransaction: true }) _dueAtPublish = true;
         else if (write && channel.Locks.TablesWrittenSince(channel.StatementFrameTableLocks) >= 2) Due(last: true);
     }
 
@@ -124,7 +124,7 @@ internal sealed class CatalogRewrite(PageChannel channel)
     }
 
     /// <summary>Whether the open transaction's batch writes <paramref name="page"/> as it is, changed or not
-    /// (<see cref="PageChannel.PublishBatch"/>).</summary>
+    /// (<see cref="BatchPublisher"/>).</summary>
     internal bool Writes(int page) => _pages.Contains(page);
 
     /// <summary>Once this Jet user has added or removed a row of a system table (<see cref="RowAddedOrRemoved"/>): locks

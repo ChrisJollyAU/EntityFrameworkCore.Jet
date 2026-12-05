@@ -301,6 +301,89 @@ public class PageLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
+    // Both of those on one page (measured, ACE 16, this table and these statements, two connections of one process, the
+    // first having read the table): of two rows an UPDATE found through its cache, the one another user changed so that
+    // the WHERE no longer matches is passed over, and the one changed so that it still matches is written from the row
+    // as read — 1 record, the first row passed over or the second.
+    [Theory]
+    [InlineData("XXXXXXXXXXXX", "ZZZZZZZZZZZZ", "XXXXXXXXXXXX", "ZZZZZZZZZZZZ!")]
+    [InlineData("ZZZZZZZZZZZZ", "XXXXXXXXXXXX", "ZZZZZZZZZZZZ!", "XXXXXXXXXXXX")]
+    public void An_UPDATE_passing_over_one_row_of_a_page_writes_the_other_from_the_row_as_read(
+        string otherSetsOne, string otherSetsTwo, string rowOne, string rowTwo)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = OpenLogged(copy.Path);
+        var engine = new QueryEngine(database);
+        int page = CreateTwoRows(engine, database);
+        Assert.Equal(RowOne, ValueOf(engine, 1));   // the page is cached
+
+        using JetLockFile other = OtherUserOf(copy.Path);
+        HoldExclusive(other, page);
+        int affected = -1;
+        Thread run = OnOwnThread(() => affected = engine.ExecuteNonQuery("UPDATE T SET A = A & '!' WHERE A <> 'XXXXXXXXXXXX'"));
+
+        Thread.Sleep(400);
+        Assert.True(run.IsAlive);
+        RewriteInFile(copy.Path, RowOne, otherSetsOne);
+        RewriteInFile(copy.Path, RowTwo, otherSetsTwo);
+        WriteSlot(copy.Path, OtherUser, (ushort)(Slot(copy.Path, OtherUser) + 1));
+        ReleaseExclusive(other, page);
+
+        run.Join();
+        Assert.Equal(1, affected);
+        Assert.Equal(rowOne, ValueOf(engine, 1));
+        Assert.Equal(rowTwo, ValueOf(engine, 2));
+        TestDatabases.AwaitDeferredWrite(database);
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // A statement that locked its rows' page and then failed lets go of it as it fails, on its own and inside a
+    // transaction (measured, ACE 16, locking.md §6.4).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_statement_that_locked_its_rows_and_failed_lets_go_of_their_page_at_once(bool inTransaction)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = OpenLogged(copy.Path);
+        var engine = new QueryEngine(database);
+        int page = CreateTwoRows(engine, database);
+        TestDatabases.AwaitDeferredWrite(database);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        if (inTransaction) engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.ThrowsAny<Exception>(() => engine.ExecuteNonQuery("UPDATE T SET Id = 2 WHERE Id >= 1"));
+        Assert.True(ExclusiveIsFree(other, page));
+        if (inTransaction) engine.ExecuteNonQuery("COMMIT");
+
+        AssertNothingLocked(other, copy.Path);
+        Assert.Equal(RowOne, ValueOf(engine, 1));
+        Assert.Equal(RowTwo, ValueOf(engine, 2));
+    }
+
+    // And one that succeeded in a transaction holds its rows' page to COMMIT (locking.md §6.4, §8.4).
+    [Fact]
+    public void A_transaction_holds_the_page_of_the_rows_a_statement_wrote_until_COMMIT()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = OpenLogged(copy.Path);
+        var engine = new QueryEngine(database);
+        int page = CreateTwoRows(engine, database);
+        TestDatabases.AwaitDeferredWrite(database);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Equal(2, engine.ExecuteNonQuery("UPDATE T SET A = A & '!'"));
+        Assert.False(ExclusiveIsFree(other, page));
+
+        engine.ExecuteNonQuery("COMMIT");
+        AssertNothingLocked(other, copy.Path);
+        Assert.Equal(RowOne + "!", ValueOf(engine, 1));
+    }
+
     // And for a row another user deleted (measured, ACE 16, locking.md §9.3): an UPDATE fails with 3197; a DELETE reports
     // the row deleted and writes nothing. The other user is a second connection of the process, whose DELETE holds the
     // page until its deferred write has gone out, while the first has the page cached with the row in it.
@@ -2044,6 +2127,53 @@ public class PageLockStatementTests
             Assert.Equal("MARKERBBBBBB", engine.ExecuteQuery($"SELECT Wide FROM BT WHERE Id = {marked}").Rows.Single()[0]);
             Assert.Equal(5, Convert.ToInt32(engine.ExecuteQuery($"SELECT Kv FROM BT WHERE Id = {id}").Rows.Single()[0]));
         }
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // A statement holds the page a relocated row was moved to for that row, so another of its rows passed over on that page
+    // does not let it go while the relocated row is still to be written: the row is written under the lock its page was
+    // read under (CLAUDE.md, lock before read; locking.md §11.2). The relocated row passed over itself, the page is kept,
+    // and the pass-over of the last other row on it lets it go.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_row_passed_over_on_the_page_a_relocated_row_was_moved_to_leaves_that_page_held(bool relocatedPassedOver)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = OpenLogged(copy.Path);
+        var engine = new QueryEngine(database);
+        int[] pages = CreateRoomOnThreePages(engine, database);
+        int id = database.ReadConsistent(() => Convert.ToInt32(   // a row on a full page
+            database.OpenTable("BT").Rows().WithIds().First(r => r.Id.Page == pages[3]).Values[0]));
+        Assert.Equal(1, engine.ExecuteNonQuery($"UPDATE BT SET Wide = String(250, 'y') WHERE Id = {id}"));
+        (int pointer, int moved) = TestDatabases.Relocation(database, "BT", id);
+        Assert.NotEqual(pointer, moved);
+        TestDatabases.AwaitDeferredWrite(database);
+        (RowId relocated, RowId besideIt) = database.ReadConsistent(() =>
+        {
+            var rows = database.OpenTable("BT").Rows().WithIds().ToList();
+            return (rows.Single(r => Convert.ToInt32(r.Values[0]) == id).Id,
+                rows.First(r => r.Id.Page == moved && Convert.ToInt32(r.Values[0]) != id).Id);
+        });
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        database.BeginTransaction();
+        database.WriteExclusive(() =>
+        {
+            Table bt = database.OpenTable("BT");
+            bt.LockRow(relocated, out _);
+            if (relocatedPassedOver)
+            {
+                bt.PassOver(relocated);
+                Assert.False(ExclusiveIsFree(other, moved));   // kept
+            }
+            bt.LockRow(besideIt, out _);
+            bt.PassOver(besideIt);
+            Assert.Equal(relocatedPassedOver, ExclusiveIsFree(other, moved));
+            return 0;
+        });
+        database.Rollback();
         AssertNothingLocked(other, copy.Path);
     }
 

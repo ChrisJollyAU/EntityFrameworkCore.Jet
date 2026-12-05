@@ -13,8 +13,9 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > **read-committed** isolation **without holding exclusive locks for the transaction's lifetime** — so the
 > writer-serialization / reader-blocking of strict 2PL (§4) is not needed for isolation, and EF's parallel
 > shared-store tests (each mutating inside a rolled-back transaction) no longer leak into concurrent readers.
-> The exclusive page lock is now held only for the duration of an individual committed page write, not the
-> whole transaction. Before publishing, commit compares every page's committed plaintext image with the image
+> The overlay is `TransactionState`'s page records. The in-process `ILockManager` page lock is held only for the
+> duration of an individual committed page write, not the whole transaction; a Jet user's page lock (§8) is held from
+> its first lock to the end of the batch that writes the page. Before publishing, commit compares every page's committed plaintext image with the image
 > from which that overlay page was first derived, under a per-file publish gate. Writers touching disjoint pages
 > may both commit; if another connection changed an overlapping data/index/TDEF/usage-map page, the stale commit
 > fails with a write conflict and remains open for rollback. This prevents silent lost updates without strict
@@ -75,24 +76,24 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > group-1 byte in row-level locking mode, the 64-byte record — and its close deregisters it and deletes the file,
 > which any other user's handle on it refuses
 > (`JetUserRegistration`, one per `PageChannel`: every connection is a Jet user of its own, see "Connections of
-> one process" below). And it does the **commit slots**: `PageChannel.PublishBatch`, which every publication goes through —
+> one process" below). And it does the **commit slots**: `BatchPublisher.PublishBatch`, which every publication goes through —
 > a commit's overlay and a write outside a transaction alike — writes appended pages, then `00 00` before two or
 > more existing pages, the pages, and the counter plus one, to slot *n* as shared user *n* or slot 0 holding the
 > file exclusively; page 0 is written only up to the table. A registered user's channel has a `PageCache` of
 > its own and reads the table on its tick, every 5 seconds from its open, as ACE's user does, and at no statement,
-> lock or commit (`PageChannel.Ticked`, `PageCache.Poll`); when a slot other than its own has moved
+> lock or commit (`BatchPublisher`'s tick, `PageCache.Poll`); when a slot other than its own has moved
 > (its own slot does not count, whoever wrote it), it drops every cached page and marks the schema changed. The exclusive holder's use of slot 0 follows the
 > shared rule unmeasured — its values cannot be sampled while it holds the file. And it takes **ACE's page write
-> locks**: a registered user locks each page already in the file when it is first written — in a transaction, at
-> the point its commit baseline is recorded, so the baseline is read under the lock; outside one, inside the
-> one-page publication — with ACE's exclusive range on the `.laccdb` handle, and lets go after the batch that
-> writes it has ended with its slot write, or when the transaction, or the savepoint frame that first wrote it, is
-> rolled back. An index page a write goes through on its way down to an entry is locked the same and joins the
+> locks**: a registered user locks each page already in the file when it first joins the transaction — written, or
+> locked before it is read, at the point its commit baseline is recorded, so the baseline is read under the lock;
+> outside a transaction, inside the one-page publication — with ACE's exclusive range on the `.laccdb` handle, and
+> lets go after the batch that writes it has ended with its slot write, or when the transaction, or the savepoint
+> frame that first locked it, is rolled back. An index page a write goes through on its way down to an entry is locked the same and joins the
 > overlay as the file has it (`PageChannel.LockOnTheWay`), so it is held and let go as a written page is and no
 > batch writes it; and a page an `UPDATE` writes for a row it matched, or for an index on a column it names, is
-> one the commit writes though it is as committed (`WritePage`'s `rewrite`, noted in `_changed` as a changed page
-> is) — both as ACE does (locking.md §6.2). The baseline map is the record of what is held (a page with a baseline is a locked page). The OS
-> lock belongs to the channel's own lock-file handle: `JetUserRegistration` counts the channel's holders of each
+> one the commit writes though it is as committed (`WritePage`'s `rewrite`, noted in `TransactionState.Changed` as a
+> changed page is) — both as ACE does (locking.md §6.2). `LockLedger` is the record of which of the connection's
+> owners holds each lock (locking.md §11.1). The OS lock belongs to the channel's own lock-file handle: `JetUserRegistration` counts the channel's holders of each
 > lock — its transaction, its statement, a result being read — under a lock of its own, takes the range when the
 > count leaves zero and releases it when it returns there. A refused lock is retried as ACE retries it (21
 > attempts, 100 ms apart, then ACE's 3218 *"Could not update; currently locked."*), with the statement's publish
@@ -143,7 +144,7 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > `KeepThroughRollback` recorded: each is published as its committed image with the AutoNumbers drawn (the counters
 > every rollback keeps) and nothing else, as ACE writes it, and let go — after a failed statement too, once its
 > savepoint is rolled back, as ACE's failed `INSERT` writes its AutoNumber early (measured). The page stays in the
-> overlay with the transaction's counting on it; `PageChannel._publishedEarly` keeps the image published, and the
+> overlay with the transaction's counting on it; its `PageRecord.PublishedEarly` keeps the image published, and the
 > AutoNumbers' kept entries take it as their baseline (nothing left for a rollback to write). The transaction's next
 > `LockForUpdate` of the page — an `INSERT`, a `DELETE`, a design lock (`LockTable`), a write — and its `COMMIT`
 > (`PublishTransaction`, before the conflict check) lock it again, read it as the file has it, and rebuild the
@@ -157,7 +158,7 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > region-2 lock at all until the commit (`PageChannel.LockAtCommit`, `LockLeftToCommit`): the table's own, which
 > the design lock keeps every other user from, is locked as any written page is — as the statement ends on its own,
 > at `COMMIT` inside a transaction — and a catalog table's, written for the counts of the rows the change added to
-> or removed from it, is registered as a page published early is (`_publishedEarly`, the image it was counted on),
+> or removed from it, is registered as a page published early is (`PageRecord.PublishedEarly`, the image it was counted on),
 > tried once at the commit, and its counting rebuilt on the page as the file has it then; held by another user
 > then, it is dropped from the batch and the counts are left as the file has them. Page 0, written by a statement
 > that raises the format version, is left the same way to where the statement locks it (after the pages its
@@ -274,12 +275,12 @@ public interface ILockManager
 
 The interface stays the **in-process** seam: `MonitorLockManager` behind it, and the test doubles. None of the
 cross-process work went into it. Claiming and releasing a user index is `JetUserRegistration`, whose number
-`PageChannel.UserNumber` exposes; the commit slot is part of publishing a batch (`PageChannel.PublishBatch`), and
-watching the other users' slots is the channel's 5-second tick (`PageChannel.Ticked`, `PageCache.Poll`); the
-page write locks and the table locks are `JetUserRegistration.Lock` / `Unlock` — the page locks taken by
-`PageChannel.LockForWrite` when a page is first written and let go at commit, rollback, savepoint rollback and the
-end of a write outside a transaction, the table locks by `PageChannel.LockTable` and let go at the end of the
-transaction or the statement.
+`PageChannel.UserNumber` exposes; the commit slot is part of publishing a batch (`BatchPublisher.PublishBatch`), and
+watching the other users' slots is the channel's 5-second tick (`BatchPublisher`, `PageCache.Poll`); the
+page write locks and the table locks are `JetUserRegistration.Lock` / `Unlock`, each held by an owner in the
+connection's `LockLedger` — the page locks taken by `PageChannel.LockForUpdate` when a page first joins the transaction,
+held by the frame that took them and let go at commit, rollback, that frame's rollback and the end of a write outside
+a transaction, the table locks by `PageChannel.LockTable` and let go at the end of the transaction or the statement.
 See the deferral note above.
 
 - **`SelfConsistentLockManager` (initial):** page locks via `FileStream.Lock` on the
@@ -314,8 +315,10 @@ See the deferral note above.
 ### L2 — Transaction manager
 
 > **Superseded in part.** `Transaction` is per connection as designed, but it holds overlay state rather than
-> before-images: a savepoint frame snapshots the overlay, rollback discards it, and there is no truncation or
-> lock release to do. The frame stack below is the original sketch.
+> before-images: a savepoint frame snapshots the overlay, rollback discards it, and there is no truncation to do.
+> A savepoint frame does own the page locks first taken in it (`LockLedger`'s frame owners), as the sketch below
+> has it: a rollback to the savepoint lets go of those whose page no older frame keeps an image of. The frame stack
+> below is the original sketch.
 
 `Transaction` is **per connection** (EF holds several connections on one shared
 `PageChannel`; a single global undo log was the original bug). Contents:
@@ -427,8 +430,8 @@ Two orderings hold in every mode, and they are the ones that matter for concurre
 
 **What LibRed does.** The same, deliberately: a commit publishes every page its transaction
 changed to the OS under the publish lock, and neither a commit nor a close forces them to disk —
-the channel's 5-second tick does, as ACE's (`PageChannel.FlushAtNextTick`). Each publication is one
-batch with ACE's slot writes around it (`PageChannel.PublishBatch`, [locking.md §8.1](../format/locking.md#81-commit-slots-and-batches)):
+the channel's 5-second tick does, as ACE's (`BatchPublisher`). Each publication is one
+batch with ACE's slot writes around it (`BatchPublisher.PublishBatch`, [locking.md §8.1](../format/locking.md#81-commit-slots-and-batches)):
 the closing slot write goes to the OS at once, and with it everything the batch wrote. Never
 leave a header pointing at pages the OS has not been given. No structure is written that
 Access cannot parse — the commit-byte table and lock offsets are the only
@@ -437,7 +440,7 @@ concurrency-visible state, exactly as Jet uses them.
 **The waiting batch** ([locking.md §8.2](../format/locking.md#82-the-waiting-batch); `JetEngineSettings` holds ACE's settings under ACE's names).
 The overlay has a second stage. A transaction's pages are private to it in the overlay until it commits; a
 statement's own transaction — an implicit commit, `CommitTransaction(flush: false)` — then commits them not to the
-file but into the channel's **waiting batch** (`PageChannel.PublishLater`): the page images, the images of them the
+file but into the channel's **waiting batch** (`BatchPublisher.PublishLater`): the page images, the images of them the
 file holds, and the page write locks, which stay held. The transaction is over — its table locks go, its allocator
 and counter state are the session's — and only the writing is left. Until it is done:
 

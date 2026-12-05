@@ -20,7 +20,7 @@ public readonly record struct Savepoint(int Index);
 /// them.</param>
 /// <param name="Allocation">The allocator's state, to roll it back to.</param>
 /// <param name="ChangedCount">How many page changes the transaction had noted for its COMMIT to write
-/// (<c>PageChannel._changed</c>): a rollback to the frame forgets the later ones.</param>
+/// (<c>TransactionState.Changed</c>): a rollback to the frame forgets the later ones.</param>
 internal readonly record struct FrameMark(int PageCount, int ReleaseCount = 0, int DependencyCount = 0,
     int TableLockCount = 0, int StatementCountCount = 0, PageAllocator.AllocationState? Allocation = null,
     int ChangedCount = 0);

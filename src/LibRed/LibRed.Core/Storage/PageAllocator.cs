@@ -1129,7 +1129,7 @@ internal sealed class PageAllocator
     /// clear, by another user's shared reservation or owner group, which is taken from the map before it is
     /// written (page-05 §9) — as a second ACE user's pages land past the first's reserved, unwritten run (measured).
     /// So a gap is never a malformed map: its pages join the transaction as zero pages, which its batch never writes
-    /// (<see cref="PageChannel.PublishBatch"/>).</summary>
+    /// (<see cref="BatchPublisher"/>).</summary>
     private void EnsurePhysicalAllocation(int page)
     {
         // A page past the largest file is in no database: ACE refuses to allocate it and leaves the file as it was
