@@ -354,13 +354,15 @@ it (verified; pages 1,489–1,494 into a 69-byte record starting at page 0 give 
 - **Move its window.** A record that marks no page, asked for pages that all lie past its window, takes the
   lowest of them rounded down to a multiple of 8 as its start page and keeps its length, as every inline map is
   re-based (§9): a table's two pages at the end of a 718-page file give start page 712 in a record still 69
-  bytes long. It is then lengthened from there when the pages
+  bytes long; pages 664–669 give start page 664 and the same 69 bytes, though lengthening would have taken only 89.
+  It is then lengthened from there when the pages
   run on past the moved window — pages 716–717 and 1,320–1,321 give start page 712 and an 85-byte record.
 - **Lengthen it.** A record that marks a page, or is asked for a page inside its window too, keeps its start page
   and grows, never shrinks, to the shortest that covers the highest page released: 5 header bytes plus
   `roundUp(⌈(highest + 1 − start) / 8⌉, 4)` bitmap bytes — a table on pages 414–615 gives an 85-byte record from
-  page 0; page 569 a 77-byte record, page 728 a 97-byte one. The record grows only while its holder keeps
-  **4 bytes free**, the same limit as the free map's growth below.
+  page 0; page 569 a 77-byte record, page 728 a 97-byte one; pages below 512 released with pages up to 1,969 a
+  253-byte one. The record grows only while its holder keeps **4 bytes free**, the same limit as the free map's
+  growth below.
 - **Move its window instead**, when that is too long: the start page becomes the lowest page released rounded
   down to a multiple of 8, and the record is sized the same way from there — pages 32,819–33,825 released into a
   69-byte record starting at page 0 give start page 32,816 and a 133-byte record.
@@ -435,6 +437,15 @@ undone writes are never on disk — inside a transaction ACE writes only the res
 about 500 ms after the statement that reserved it and before `COMMIT`; a `ROLLBACK` writes nothing, and the run,
 with the pages the undone writes took, goes back to the free map at close ([locking.md §8.4](locking.md#84-commit-and-rollback))
 — beside another user, the pages the undone writes took go to the released map instead (§9.1 above).
+A refused row has stored its long values by then: ACE checks a Required column, a `ValidationRule` and an index that
+disallows Null once the row's long values are on their pages, on `INSERT` and `UPDATE` alike, so a refused row's
+chained value takes its pages from the reservation and a later statement of the session goes past them, as after a
+refused CHECK (measured). **A failed statement's single-page long values are the exception:** the pages they took from
+the reservation go back into it, so the session's next request — a single-page value, a chained one's first page —
+takes them again. That holds for every single-page value the statement wrote, the rows of an `INSERT … SELECT` it
+finished before the refused one included, and for a statement failing inside a user transaction; a chained value's
+pages, written in the same row or not, and the pages of a `ROLLBACK` (single-page values included) stay taken
+(measured).
 This is allocation policy, not an on-disk requirement; see `docs/design/page-allocation.md`.
 
 > LibRed allocates **through** this map (the `PageChannel`'s single `PageAllocator`, which also owns file growth), found as ACE finds it — through page 0's `0x18`
@@ -478,12 +489,15 @@ This is allocation policy, not an on-disk requirement; see `docs/design/page-all
 > file of 1,761 pages carries a 229-byte record, covering 1,792 — and a page freed above the original 512-page
 > window is marked in it like any other. A page the map has no bit for is therefore a malformed map, not an
 > ordinary state, and cannot be recorded as free: nothing else remembers it, so a writer that drops it there
-> loses it for good.
+> loses it for good. LibRed refuses to free such a page into an inline map (`InvalidDataException`); in a
+> reference-form map, a page in a range that has no bitmap page is left unrecorded.
 >
 > **Release at close.** The frees ACE holds go through `Release`, which keeps the page in a list on the handle
 > — staged with the open transaction, kept on commit, dropped on rollback or on a rollback to a savepoint
 > taken before it. A chained long value's pages, the page an `UPDATE` took unwritten and a rewritten definition's
-> old continuation pages are staged the same way, marked for the free map (`Release(page, atLook: true)`), and the
+> old continuation pages are staged the same way, marked for the free map (`Release(page, atLook: true)`) — so
+> are the pages of a calculated Memo's old result when an `UPDATE` recomputes it, a packed page it empties
+> included — and the
 > pages a rollback's undone writes took wait in the allocator: each is set in the free map by the session's next
 > look at the maps that is granted (`PageAllocator.Look`), made where ACE makes it — as a statement on its own
 > begins, as an `INSERT`, `UPDATE` or `DELETE` on its own that gave pages back ends, as a statement on its own
@@ -502,7 +516,9 @@ This is allocation policy, not an on-disk requirement; see `docs/design/page-all
 > does. While a look stays refused LibRed asks again as each statement begins, ends or fails, not at the further
 > points inside a statement at which ACE asks; and a write
 > made through the Core API in a transaction with no savepoint looks as that transaction commits, a caller ACE does
-> not have.
+> not have. And a page a recomputed calculated Memo's result emptied is not taken by a later `INSERT`'s long values
+> in the same session in ACE, which extends the file instead; LibRed takes it. With a plain Memo written the same
+> values the two agree.
 >
 > **Global-map growth.** The inline growth rule in §9 applies, but ACE leaves **4 bytes free in the
 > holder page** before promoting the global map to reference form. With a 69-byte companion row,
@@ -584,5 +600,6 @@ and how close a LibRed drop lands to an ACE one are in [page-08](page-08-release
 
 Deleting the last live row on a table's data page, or the last value that shared a packed long-value page,
 releases the page and stamps it **`0x09`**, clearing it from the owning maps here — the table's for a data
-page, the column's for a long-value one. A table's **first** data page is the exception and is never
-released. That mechanism, and the page it leaves behind, are in [page-09](page-09-released-data.md).
+page, the column's for a long-value one. An emptied data page that is the lowest its table's free-pages map
+marks is the exception and is kept. That mechanism, and the page it leaves behind, are in
+[page-09](page-09-released-data.md).

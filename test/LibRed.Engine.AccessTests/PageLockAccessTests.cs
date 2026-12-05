@@ -852,6 +852,11 @@ public class PageLockAccessTests
                 differing = [.. differing.Where(i => !Enumerable.Range(Math.Max(0, i - 3), 4).Any(at => at + 4 <= aceFile.Length
                     && stamps.Contains((BitConverter.ToInt32(aceFile, at), BitConverter.ToInt32(libRedFile, at)))))];
             }
+            // A Date/Time Extended column's fractional precision, at 0x0C of its descriptor on a definition page: ACE's SQL
+            // DDL writes 0, LibRed Access's 7 by decision, as a 0 has ACE's own UPDATE drop every fraction (measured;
+            // appendix-structures.md, column descriptor).
+            differing = [.. differing.Where(i => !(aceFile[i / pageSize * pageSize] == 0x02 && i % pageSize >= 0x0C
+                && aceFile[i] == 0 && libRedFile[i] == 7 && libRedFile[i - 0x0C] == 0x14 && aceFile[i - 0x0C] == 0x14))];
             string where = string.Join(", ", differing.Take(40).Select(i => $"page {i / pageSize} 0x{i % pageSize:X3}"));
             Assert.All(differing, i => Assert.True(
                 aceFile[i / pageSize * pageSize] == 0x01 && BitConverter.ToInt32(aceFile, i / pageSize * pageSize + 4) == 2,

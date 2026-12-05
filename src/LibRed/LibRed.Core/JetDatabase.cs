@@ -33,7 +33,7 @@ public sealed class JetDatabase : IDisposable
 
         // Find MSysObjects via the page-0 bootstrap pointer: its page is also its own MSysObjects Id, but that row
         // can only be read once the table has been found.
-        _catalog = new JetCatalog(channel, DefinitionPage.CatalogRootPage);
+        _catalog = new JetCatalog(channel, DefinitionPage);
         if (channel.UserNumber is not null) _catalog.ReadAtConnect();
     }
 
@@ -81,7 +81,7 @@ public sealed class JetDatabase : IDisposable
     /// <summary>Reads and decodes the table definition (TDEF) page at <paramref name="pageNumber"/>.</summary>
     public TableDefinition ReadTableDefinition(int pageNumber)
     {
-        var tdef = new TableDefinition();
+        var tdef = new TableDefinition { Names = Catalog.Names };
         tdef.Read(_channel, pageNumber);
         return tdef;
     }
@@ -111,8 +111,8 @@ public sealed class JetDatabase : IDisposable
     /// in it. Defaults to General-Legacy (LCID 1033, version 0), which is what the engine writes; pass
     /// <see cref="Collation.General"/> for the order Access 2010+ offers as "General".
     /// <para>
-    /// Any order <see cref="Collation.IsIndexKeyEncodable"/> accepts can be created — 417 configurations
-    /// (405 at version 0, and the twelve orders that have a version-1 table), the
+    /// Any order <see cref="Collation.IsIndexKeyEncodable"/> accepts can be created — 422 configurations
+    /// (410 at version 0, and the twelve orders that have a version-1 table), the
     /// two General orders, every locale in <c>JetLocaleTailoring</c> and the CJK orders, each verified by having ACE build an
     /// index in the created file and agree on the keys (<c>CreatedDatabaseCollationAccessTests</c>). It
     /// cannot be otherwise: the system-table indexes are built here, in this order, so creating a database
@@ -511,7 +511,7 @@ public sealed class JetDatabase : IDisposable
         IReadOnlyList<RelationshipSpec>? relationships = null,
         IReadOnlyList<UniqueIndexSpec>? uniqueConstraints = null,
         IReadOnlyList<(string Column, string DefaultSql)>? columnDefaults = null,
-        IReadOnlyList<(string Name, string Expression, IReadOnlyList<(string Table, IReadOnlyList<string> Columns)> Reads)>? checkConstraints = null,
+        IReadOnlyList<(string Name, string Expression, IReadOnlyList<(string Table, IReadOnlyList<string> Columns)> Reads, int DeclaredAfter)>? checkConstraints = null,
         string? primaryKeyName = null,
         int primaryKeyDeclaredAfter = 0,
         TableType tableType = TableType.User)
@@ -609,8 +609,9 @@ public sealed class JetDatabase : IDisposable
     }
 
     /// <summary>Sets or clears a column's Required (NOT NULL) property — ALTER TABLE … ALTER COLUMN … NOT NULL /
-    /// NULL. Adds the <c>Required</c> LvProp property when <paramref name="required"/>, removes it otherwise;
-    /// the engine enforces it on insert and ACE reads it byte-faithfully (verified).</summary>
+    /// NULL. Sets the <c>Required</c> LvProp property to <paramref name="required"/> — adding it to make a column
+    /// required, setting a present one to 0 as DAO's <c>Field.Required = False</c> does to make it nullable; the
+    /// engine enforces it on insert and ACE reads it byte-faithfully (verified).</summary>
     public void SetColumnRequired(string table, string column, bool required)
     {
         new Catalog.SchemaEditor(_channel, Catalog, Collation).SetColumnRequired(table, column, required);
@@ -772,7 +773,7 @@ public sealed class JetDatabase : IDisposable
     /// <summary>Opens a table directly from its TDEF page, bypassing the catalog — used during database
     /// creation to seed the system tables before they self-register in <c>MSysObjects</c>.</summary>
     internal Storage.Table OpenTableAt(int tdefPage, string name, bool isSystem = true) =>
-        new(_channel, Catalog.ReadTableDefinition(tdefPage, name, isSystem, out _), Catalog);
+        new(_channel, Catalog.ReadTableDefinition(tdefPage, name, isSystem, out _), Catalog, databaseCollation: null);
 
     /// <summary>The other database files this one's statements reached through an IN externaldatabase clause, by
     /// <see cref="FileIdentity.Key"/>: one handle each, writable once anything has written there. Every handle opened
@@ -867,7 +868,7 @@ public sealed class JetDatabase : IDisposable
     // The two halves every open of a table by name is made of: the definition the name finds, and the table over it.
     private TableDefinition Find(string name) => Catalog.FindTable(name) ?? throw MissingTable(name);
 
-    private Table Opened(TableDefinition definition) => new(_channel, definition, Catalog, locked: true);
+    private Table Opened(TableDefinition definition) => new(_channel, definition, Catalog, Collation, locked: true);
 
     private static ArgumentException MissingTable(string name) => new(
         $"The Microsoft Access database engine cannot find the input table or query '{name}'. Make sure it "

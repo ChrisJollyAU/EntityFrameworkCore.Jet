@@ -13,13 +13,17 @@ public sealed class Table
     /// <param name="channel">The channel the table is read and written through.</param>
     /// <param name="definition">The table's definition.</param>
     /// <param name="catalog">The catalog it was found in.</param>
+    /// <param name="databaseCollation">The database's collation — a calculated column's text compares in it (see
+    /// RowInserter). Required, so a writer cannot leave it out by accident; null only for a system table.</param>
     /// <param name="locked">The table was opened for a statement (<see cref="JetDatabase.OpenTable"/>), which holds its
     /// table locks: writing it takes ACE's table-write locks too. False for the catalog's own reads and writes of its
     /// tables, which ACE makes under page locks alone (locking.md §6.4).</param>
-    internal Table(PageChannel channel, TableDefinition definition, JetCatalog catalog, bool locked = false)
+    internal Table(PageChannel channel, TableDefinition definition, JetCatalog catalog, Collation? databaseCollation,
+        bool locked = false)
     {
         Channel = channel;
         _catalog = catalog;
+        _databaseCollation = databaseCollation;
         Definition = definition;
         UsageMap = new UsageMap(channel, definition);
         _locked = locked;
@@ -28,6 +32,7 @@ public sealed class Table
     internal PageChannel Channel { get; }
     private readonly JetCatalog _catalog;
     private readonly bool _locked;
+    private readonly Collation? _databaseCollation;
     public TableDefinition Definition { get; }
     internal UsageMap UsageMap { get; }
 
@@ -294,9 +299,12 @@ public sealed class Table
     /// <param name="defaults">The table's all-defaults record, which a statement's row is written over, and
     /// <paramref name="order"/>, the columns the statement names in its own order — together what decides the
     /// record's slack (spec §5). Both null for a row written with no defaults.</param>
-    /// <param name="order">See <paramref name="defaults"/>.</param>
-    /// <param name="validate">The caller's own checks of the row, run once its ids are drawn and before anything is
-    /// written — so a row they refuse still uses up its AutoNumber, as ACE's does (measured).</param>
+    /// <param name="order">See <paramref name="defaults"/>. Only these columns are held to their declared width: a
+    /// column the statement does not name holds its default, which a BIGBINARY column stores whole past its width
+    /// (verified vs ACE). Null holds every column to it.</param>
+    /// <param name="validate">The caller's own checks of the row, run once its ids are drawn and its long values are on
+    /// their pages, before the row is written — so a row they refuse still uses up its AutoNumber, and the pages its long
+    /// values took stay held for the session, as ACE's do (measured).</param>
     /// <param name="reference">The caller's check of the reference the row makes through one of the table's
     /// relationships — a logical index whose <see cref="LogicalIndexDef.ForeignKeyType"/> is outgoing — returning why
     /// the row is refused, or null. Run for each relationship once the row is written, as the row's key is about to go
@@ -304,7 +312,8 @@ public sealed class Table
     /// refuses a missing one (measured: the refused row has taken its page and the index pages ahead).</param>
     public void Insert(object?[] values, object?[]? defaults = null, IReadOnlyList<int>? order = null,
         Action<object?[]>? validate = null, Func<object?[], LogicalIndexDef, string?>? reference = null) =>
-        Write(() => new RowInserter(Channel, Definition).Insert(values, updateIndexes: true, defaults, order, validate, reference));
+        Write(() => new RowInserter(Channel, Definition, _databaseCollation)
+            .Insert(values, updateIndexes: true, defaults, order, validate, reference));
 
     /// <summary>Every column but the calculated ones — what rewriting or deleting a row reads of it. A calculated
     /// result is never a key and never the caller's to change, and the rewrite carries it over or recomputes it
@@ -364,9 +373,13 @@ public sealed class Table
     /// table's relationships, as <see cref="Insert"/>'s is, returning why the row is refused, or null: run for each
     /// relationship whose index has a column set — the others are not checked, as ACE checks only the foreign keys an
     /// <c>UPDATE</c> names — once the row's page and every such index's path are locked, and before the entry of that
-    /// relationship's index is moved, where ACE looks the parent up (measured).</para></remarks>
+    /// relationship's index is moved, where ACE looks the parent up (measured).</para>
+    /// <para>A column set is held to its declared width, refreshes a calculated column that reads it, and has a
+    /// memo/OLE value re-materialised with its old LVAL pages reclaimed (verified vs ACE: <c>SET M = M</c> writes a
+    /// memo's chain again). <paramref name="validate"/> is the caller's checks of the row, run as <see cref="Insert"/>
+    /// runs its own: once the written long values are on their pages, before the row is rewritten.</para></remarks>
     public void Update(RowId id, object?[] values, IReadOnlySet<int> setColumns,
-        Func<object?[], LogicalIndexDef, string?>? reference = null)
+        Func<object?[], LogicalIndexDef, string?>? reference = null, Action<object?[]>? validate = null)
     {
         Write(() =>
         {
@@ -383,8 +396,8 @@ public sealed class Table
                     ? !oldBytes.AsSpan().SequenceEqual(newBytes) : !Equals(original[i], values[i]))
                     set.Add(i);
 
-            var writer = new RowInserter(Channel, Definition);
-            writer.Update(id, values, set, _updateBuffer ??= new byte[Channel.Format.PageSize]);
+            var writer = new RowInserter(Channel, Definition, _databaseCollation);
+            writer.Update(id, values, set, _updateBuffer ??= new byte[Channel.Format.PageSize], validate: validate);
             IndexDef[] indexes = [.. Definition.RealIndexes.Where(i => i.Columns.Any(c => set.Contains(c.Column.Index)))];
             var tree = new IndexTree(Channel, Definition);
             foreach (IndexDef index in indexes)
@@ -413,8 +426,8 @@ public sealed class Table
         new IndexTree(Channel, Definition).MoveEntry(index, oldValues, newValues, id);
         // An IGNORE NULL index the row was absent from never counted it, so has nothing to count out. A table opened
         // for a statement has its moves counted as the statement ends, as its deleted rows are (Delete).
-        if (!(index.IgnoreNulls && IndexTree.HasNullKey(index, oldValues)))
-            new RowInserter(Channel, Definition).CountKeyMoved(index, atStatementEnd: _locked);
+        if (!IndexTree.LeavesOut(index, oldValues))
+            new RowInserter(Channel, Definition, _databaseCollation).CountKeyMoved(index, atStatementEnd: _locked);
     }
 
     /// <summary>Deletes the row at <paramref name="id"/>: its space reclaimed, its entry removed from every index, its
@@ -433,7 +446,7 @@ public sealed class Table
             {
                 if (values[complex.OwnerTable.RequireColumn(complex.ColumnName).Index] is not { } raw) continue;
                 int recordId = Convert.ToInt32(raw, System.Globalization.CultureInfo.InvariantCulture);
-                var flat = new Table(Channel, complex.FlatTable, _catalog);
+                var flat = new Table(Channel, complex.FlatTable, _catalog, _databaseCollation);
                 int linkColumn = complex.OwnerLink.Index;
                 foreach ((RowId flatId, _) in flat.RowsWithKey([linkColumn], [recordId], row =>
                     row[linkColumn] is { } link
@@ -442,7 +455,7 @@ public sealed class Table
             }
             // A table opened for a statement has its rows counted as the statement ends; a complex column's flat table,
             // opened here, counts each as it goes (RowInserter.Delete).
-            new RowInserter(Channel, Definition).Delete(id, values, atStatementEnd: _locked);
+            new RowInserter(Channel, Definition, _databaseCollation).Delete(id, values, atStatementEnd: _locked);
         });
     }
 
@@ -450,7 +463,7 @@ public sealed class Table
     /// <see cref="RowInserter.Truncate"/>. Rows are not visited, so nothing a row reaches is followed — a complex
     /// column's flat rows included, which ACE leaves too: the caller keeps to tables that no relationship names as
     /// its parent and that hold no CHECK constraint.</summary>
-    public void Truncate() => Write(() => new RowInserter(Channel, Definition).Truncate());
+    public void Truncate() => Write(() => new RowInserter(Channel, Definition, _databaseCollation).Truncate());
 
     private void Write(Action action)
     {

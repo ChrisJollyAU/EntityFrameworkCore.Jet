@@ -210,8 +210,8 @@ public sealed class PageChannel : IDisposable
                 throw new InvalidDataException(JetUserRegistration.UnrecognizedFormatMessage(path));
             int databaseKey = DatabaseDefinitionPage.ReadDatabaseKey(page0, format);
             // ACE (.accdb) may use Agile (XML descriptor) or the older Office "Standard"/CryptoAPI scheme (binary
-            // descriptor), tried in that order; the pre-ACE Jet 3/4 formats use the legacy RC4 scheme keyed by the database
-            // key alone.
+            // descriptor), each with a password, tried in that order; the pre-ACE Jet 4 format (.mdb and the .mdw workgroup
+            // file) uses the legacy RC4 scheme keyed by the database key alone (no password).
             IPageCodec? codec = format.IsAccdb
                 ? (IPageCodec?)AgileEncryption.TryCreate(page0, databaseKey, password, format)
                     ?? OfficeStandardEncryption.TryCreate(page0, databaseKey, password, format)
@@ -221,6 +221,20 @@ public sealed class PageChannel : IDisposable
             // than decode ciphertext as plaintext.
             if (databaseKey != 0 && codec is null)
                 throw new NotSupportedException("The database is encrypted with an unsupported scheme.");
+
+            // An .mdb's database password guards the open alone — its pages stay plaintext — so it is checked here,
+            // where the .accdb codecs check theirs. As ACE: the supplied password must equal the stored one exactly
+            // (case and spaces count), none or an empty one is refused like a wrong one, and a file with no password
+            // opens whatever password is given.
+            if (!format.IsAccdb)
+            {
+                string stored = System.Text.Encoding.Unicode
+                    .GetString(DatabaseDefinitionPage.ReadPassword(page0, format)).TrimEnd('\0');
+                if (stored.Length != 0 && !string.Equals(stored, password, StringComparison.Ordinal))
+                    throw string.IsNullOrEmpty(password)
+                        ? new InvalidOperationException("Not a valid password.")
+                        : new UnauthorizedAccessException("Not a valid password.");
+            }
 
             return new PageChannel(stream, format, readOnly, exclusive, path, codec, locks, user);
         }
@@ -1627,7 +1641,7 @@ public sealed class PageChannel : IDisposable
                     // A statement that failed on its own looks at the maps at once for the pages its undone writes took, as
                     // ACE's does: while the look is refused, once for each table it has open — the last after the definition
                     // pages of the counts it keeps (measured). A ROLLBACK leaves them to the session's next look.
-                    if (failedOnly && allocation is not null) Allocator.RollBackTo(allocation);
+                    if (failedOnly && allocation is not null) Allocator.RollBackTo(allocation, failed);
                     for (int table = 1; failedOnly && failed && table < tables && Allocator.IsLookDue; table++) Allocator.Look();
                     RestoreKeptCounters(failed, onCommitted: true, failedOnly);
                     if (failedOnly && failed && Allocator.IsLookDue) Allocator.Look();
@@ -1697,7 +1711,7 @@ public sealed class PageChannel : IDisposable
             if (mark.Allocation is { } allocation)
             {
                 Allocator.LockGlobalMapsFor(allocation);
-                Allocator.RollBackTo(allocation);
+                Allocator.RollBackTo(allocation, failed);
             }
             // Before the pages the frames first locked are let go: a kept counter goes back onto a TDEF page among them, which
             // is then written again without waiting for another user.

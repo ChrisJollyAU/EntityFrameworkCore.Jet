@@ -42,16 +42,24 @@ internal sealed class PageAllocator
     // Whether pages have been given back — pending above, or held to close (PageChannel.ReleaseAtClose) — since the
     // session last looked at the maps.
     private bool _lookDue;
+    // The pages single-page long values have taken, in the order taken (TookForSingleValue): a failed statement's go
+    // back into the reservation (RollBackTo).
+    private readonly List<int> _singleValuePages = [];
 
     /// <summary>Session allocation state captured with a transaction or savepoint's page images. <c>TakenEarly</c> is
-    /// how many pages the transaction had taken in an early publication then.</summary>
+    /// how many pages the transaction had taken in an early publication then, and <c>SingleValuePages</c> how many
+    /// pages single-page long values had taken by then.</summary>
     internal sealed record AllocationState(int Start, uint Bits, int BitmapSlot, Dictionary<(int Row, int Page), int> Owners,
         Dictionary<(int Row, int Page), (int Start, byte Bits)> Groups, Dictionary<(int Row, int Page), int> OtherGroups,
-        Dictionary<(int Row, int Page), (int Page, int Held)> DataGroups, int TakenEarly);
+        Dictionary<(int Row, int Page), (int Page, int Held)> DataGroups, int TakenEarly, int SingleValuePages);
 
     internal AllocationState State =>
         new(_reservationStart, _reservationBits, _bitmapSlot, new(_owners), new(_groups), new(_otherGroups), new(_dataGroups),
-            _takenEarly.Count);
+            _takenEarly.Count, _singleValuePages.Count);
+
+    /// <summary>Notes that <paramref name="page"/>, just allocated, holds a single-page long value (see
+    /// <see cref="RollBackTo"/>).</summary>
+    internal void TookForSingleValue(int page) => _singleValuePages.Add(page);
 
     /// <summary>
     /// Rolls the session's allocation back to <paramref name="state"/>, as ACE rolls back a transaction: all of it
@@ -59,12 +67,15 @@ internal sealed class PageAllocator
     /// reservation are not taken again and not given back here: ACE's rollback locks and writes nothing, and gives them
     /// to the global free map the next time the session looks at the maps (<see cref="Look"/>) — so they wait in
     /// <see cref="_pending"/> — and what the reservation still holds stays held, its bits clear (measured).
+    /// A statement that <paramref name="failed"/> is the exception for the pages its single-page long values took from
+    /// the reservation: those go back into it, and the session's next request takes them again — where a chained
+    /// value's pages, a ROLLBACK's and a row's stay taken (measured).
     /// Called once the undone writes are discarded, so the global map is again the one
     /// <paramref name="state"/> was taken with — but for the pages taken since in an early publication (see
     /// <see cref="TakenEarly"/>), which are clear in it because this session took them: those the reservation and the
     /// groups still hold stay held, and the rest, taken for the undone writes, wait with the others.
     /// </summary>
-    internal void RollBackTo(AllocationState state)
+    internal void RollBackTo(AllocationState state, bool failed)
     {
         int start = _reservationStart;
         uint bits = _reservationBits, before = state.Start == start ? state.Bits : 0;
@@ -76,6 +87,11 @@ internal sealed class PageAllocator
         // the rollback undid, and goes with it.
         if (Enumerable.Range(0, 32).Any(bit => (bits & 1u << bit) != 0 && FreeBit(start + bit, free) is null))
             (start, bits, before) = (state.Start, state.Bits, state.Bits);
+        int noted = Math.Min(state.SingleValuePages, _singleValuePages.Count);
+        if (failed)
+            foreach (int page in _singleValuePages.Skip(noted))
+                if (page >= start && page < start + 32) bits |= 1u << (page - start);
+        _singleValuePages.RemoveRange(noted, _singleValuePages.Count - noted);
         _reservationStart = start;
         _reservationBits = bits;
         _bitmapSlot = state.BitmapSlot;
@@ -400,6 +416,7 @@ internal sealed class PageAllocator
         _groups.Clear();
         _otherGroups.Clear();
         _dataGroups.Clear();
+        _singleValuePages.Clear();
     }
 
     /// <summary>Returns an owner group's held pages to the free map — or, with <paramref name="toReservation"/>, to
@@ -659,10 +676,11 @@ internal sealed class PageAllocator
 
     /// <summary>
     /// Sizes the released-pages map for <paramref name="pages"/> the way ACE's close does, before they are merged.
-    /// An inline record that already covers them is left alone. Otherwise it is lengthened, keeping its start
-    /// page, to the shortest that covers the highest page — the header, then the bitmap in whole growth steps —
-    /// as long as its holder keeps <see cref="JetFormatBase.UsageMapHolderReserve"/> bytes free. When that is too
-    /// long, the window moves instead: the start becomes the lowest page released rounded down to a byte, and the
+    /// An inline record that already covers them is left alone. Otherwise, when its window reaches the lowest page
+    /// released, it is lengthened, keeping its start page, to the shortest that covers the highest page — the
+    /// header, then the bitmap in whole growth steps — as long as its holder keeps
+    /// <see cref="JetFormatBase.UsageMapHolderReserve"/> bytes free. When it does not, or that is too long, the
+    /// window moves instead: the start becomes the lowest page released rounded down to a byte, and the
     /// record is sized from there. When even that is too long, the record is grown at its old start to cover the
     /// highest released page it can reach, the released pages it covers are marked in it, and it is converted to
     /// reference form: a bitmap page is allocated for each range holding a released page, in range order, and a

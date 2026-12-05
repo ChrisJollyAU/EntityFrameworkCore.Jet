@@ -182,11 +182,17 @@ LibRed takes and honours ACE's page write locks, long-value read locks and table
 | locking.md §8.4 | **A reading statement waiting for a lock** lets the process's publish gate go for each wait in LibRed, so that the batch holding the lock can be written; another connection's `COMMIT` on another thread can then run meanwhile. ACE's `COMMIT` beside a waiting *writing* statement does not run until it has failed (measured, locking.md §8.4); beside a waiting reader it is not measured. | Two connections of one process (`connect b`): `main` holds a chained memo's first page in a transaction (`UPDATE … SET Notes`), a thread on `b` reads the memo, and `main` commits from another thread — needs a threaded command in the tool. |
 | locking.md §8.2 | **`ExclusiveAsyncDelay`, `UserCommitSync` and the settings per connection.** `JetEngineSettings` holds ACE's defaults for the whole of Core. `UserCommitSync` off (measured: a `COMMIT` then waits as a lone statement does, and the next statement on its own does not write it first) is not offered; `ExclusiveAsyncDelay` — an exclusive connection with `FlushTransactionTimeout` 0 — is not measured. | `jetlockscenario copy.accdb --exclusive` cannot set a session property; it needs the tool's first connection opened through ADO. |
 
+The catalog:
+
+| Claim (doc:line) | What is open | How to settle |
+|---|---|---|
+| system-catalog (owner matching) | Which pairs of LvProp blocks naming one column make ACE refuse every insert ("Invalid argument."), where others merge. LibRed merges every pair. | Respell owners in an ACE-built file and vary each block's properties one at a time: full width against case, and DefaultValue, Required and AllowZeroLength in either block. |
+
 ## 2. Engine/catalog surface — ACE answers in one statement each
 
 | where | claim | instrument | probe |
 |---|---|---|---|
-| page-02c:151 | Create-time DEFAULT validation (LibRed rejects at INSERT). | measured, not yet implemented | ACE at CREATE / ADD COLUMN: `[A]` → "The database engine does not recognize either the field 'A' in a validation expression, or the default value in the table 'T'."; bare `A` into a LONG → "Type mismatch"; `Sum(1)`, `Count(*)`, `Foo()` (and `DCount(…)` in ADD COLUMN) → "Unknown function 'Sum' in validation expression or default value on 'T.C'."; a subquery, and `DCount('*','X')` in CREATE (its comma, inferred), → "Syntax error in CREATE/ALTER TABLE statement." Needs the evaluator to answer "is this function known" without running it. |
+| page-02c ("Rejection timing") | Create-time DEFAULT validation: LibRed refuses at declaration a default it can evaluate and its column cannot take, and the rest at INSERT. | measured, partly implemented | ACE at CREATE / ADD COLUMN: `[A]` → "The database engine does not recognize either the field 'A' in a validation expression, or the default value in the table 'T'."; bare `A` into a LONG → "Type mismatch"; `Sum(1)`, `Count(*)`, `Foo()` (and `DCount(…)` in ADD COLUMN) → "Unknown function 'Sum' in validation expression or default value on 'T.C'."; a subquery, and `DCount('*','X')` in CREATE (its comma, inferred), → "Syntax error in CREATE/ALTER TABLE statement." Needs the evaluator to answer "is this function known" without running it. |
 
 ## 3. Reserved / undecoded fields — one parameterised poke probe
 
