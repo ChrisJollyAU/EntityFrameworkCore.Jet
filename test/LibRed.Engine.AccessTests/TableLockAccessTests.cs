@@ -18,9 +18,6 @@ public class TableLockAccessTests
     // How often each side runs one statement again on a 3211 or 3218 before the test gives up on it.
     private const int MaxAttempts = 10;
 
-    // ACE refreshes another user's pages from the file on its own interval (PageTimeout, 5 s by default).
-    private static readonly TimeSpan AceSees = TimeSpan.FromSeconds(7);
-
     private static string Northwind => Path.Combine(AppContext.BaseDirectory, "Data", "Northwind.accdb");
 
     private static string InUse(string table) =>
@@ -53,7 +50,7 @@ public class TableLockAccessTests
             }
 
             engine.ExecuteNonQuery(designChanges[0]);
-            Assert.True(Poll(AceSees, () => AceColumns(ace).SequenceEqual(["Id", "A", "C"])),
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => AceColumns(ace).SequenceEqual(["Id", "A", "C"])),
                 $"ACE reads the columns {string.Join(", ", AceColumns(ace))}.");
             Assert.Equal("ace", Value(ace, 2));
             // ACE is not asked to read T after this: LibRed's CREATE INDEX appends the index's root page, and ACE then
@@ -91,7 +88,7 @@ public class TableLockAccessTests
             Exec(ace, "ALTER TABLE T ADD COLUMN C INTEGER");
             Assert.Equal("libred", Value(ace, 1));
 
-            Assert.True(Poll(AceSees, () => engine.ExecuteQuery("SELECT * FROM T").ColumnNames.SequenceEqual(["Id", "A", "C"])),
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => engine.ExecuteQuery("SELECT * FROM T").ColumnNames.SequenceEqual(["Id", "A", "C"])),
                 $"LibRed reads the columns {string.Join(", ", engine.ExecuteQuery("SELECT * FROM T").ColumnNames)}.");
             Assert.Equal(["libred", "row2"], Values(engine, 2));
         }
@@ -139,7 +136,7 @@ public class TableLockAccessTests
             }
             engine.ExecuteNonQuery("ALTER TABLE CN ADD COLUMN Y INTEGER");
             // LibRed has PN's pages cached, and reads ACE's DELETE once its poll has seen ACE's slot move.
-            Assert.True(Poll(AceSees, () => LibRedCount(engine, "PN") == 1), "LibRed does not read ACE's DELETE.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => LibRedCount(engine, "PN") == 1), "LibRed does not read ACE's DELETE.");
         }
         finally { TemporaryDatabase.Delete(path); }
     }
@@ -158,19 +155,19 @@ public class TableLockAccessTests
 
             engine.ExecuteNonQuery("CREATE TABLE N (Id INTEGER)");
             engine.ExecuteNonQuery("INSERT INTO N (Id) VALUES (7)");
-            Assert.True(Poll(AceSees, () => AceCount(ace, "N") == 1), "ACE does not see LibRed's new table.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => AceCount(ace, "N") == 1), "ACE does not see LibRed's new table.");
             engine.ExecuteNonQuery("DROP TABLE N");
-            Assert.True(Poll(AceSees, () => AceCount(ace, "N") is null), "ACE still sees LibRed's dropped table.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => AceCount(ace, "N") is null), "ACE still sees LibRed's dropped table.");
 
             // ACE's turn. Each ACE statement is followed by an ACE read: an autocommit statement can keep its write
             // until ACE's next statement (locking.md §8.2).
             Exec(ace, "CREATE TABLE M (Id INTEGER)");
             Exec(ace, "INSERT INTO M (Id) VALUES (8)");
             Assert.Equal(1, AceCount(ace, "M"));
-            Assert.True(Poll(AceSees, () => LibRedCount(engine, "M") == 1), "LibRed does not see ACE's new table.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => LibRedCount(engine, "M") == 1), "LibRed does not see ACE's new table.");
             Exec(ace, "DROP TABLE M");
             Assert.Null(AceCount(ace, "M"));
-            Assert.True(Poll(AceSees, () => LibRedCount(engine, "M") is null), "LibRed still sees ACE's dropped table.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => LibRedCount(engine, "M") is null), "LibRed still sees ACE's dropped table.");
         }
         finally { TemporaryDatabase.Delete(path); }
     }
@@ -250,7 +247,7 @@ public class TableLockAccessTests
                     + $"LibRed: {libRedFailure?.Message}{Environment.NewLine}{Log()}");
 
                 Assert.Equal(expected, engine.ExecuteQuery("SELECT * FROM T").ColumnNames);
-                Assert.True(Poll(AceSees, () => AceColumns(ace).SequenceEqual(expected)),
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => AceColumns(ace).SequenceEqual(expected)),
                     $"ACE reads the columns {string.Join(", ", AceColumns(ace))}.");
                 Assert.Equal(2, LibRedCount(engine, "T"));
                 Assert.Equal(2, AceCount(ace, "T"));
@@ -294,7 +291,7 @@ public class TableLockAccessTests
             }
 
             Exec(ace, "ALTER TABLE T ADD COLUMN C INTEGER");
-            Assert.True(Poll(AceSees, () => engine.ExecuteQuery("SELECT * FROM T").Rows.ToList() is { Count: 50 }
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => engine.ExecuteQuery("SELECT * FROM T").Rows.ToList() is { Count: 50 }
                 && engine.ExecuteQuery("SELECT * FROM T").ColumnNames.SequenceEqual(["Id", "A", "C"])),
                 "LibRed does not read ACE's new column.");
         }
@@ -327,7 +324,7 @@ public class TableLockAccessTests
             }
 
             engine.ExecuteNonQuery("ALTER TABLE T ADD COLUMN C INTEGER");
-            Assert.True(Poll(AceSees, () => AceColumns(ace).SequenceEqual(["Id", "A", "C"])),
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => AceColumns(ace).SequenceEqual(["Id", "A", "C"])),
                 $"ACE reads the columns {string.Join(", ", AceColumns(ace))}.");
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -430,16 +427,5 @@ public class TableLockAccessTests
         command.CommandText = sql;
         command.Transaction = transaction;
         command.ExecuteNonQuery();
-    }
-
-    private static bool Poll(TimeSpan limit, Func<bool> done)
-    {
-        var clock = Stopwatch.StartNew();
-        while (true)
-        {
-            if (done()) return true;
-            if (clock.Elapsed > limit) return false;
-            Thread.Sleep(100);
-        }
     }
 }

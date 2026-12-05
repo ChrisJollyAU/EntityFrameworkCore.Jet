@@ -18,9 +18,6 @@ public class PageLockAccessTests
     // How often each side runs one statement again on a 3218 before the test gives up on it.
     private const int MaxAttempts = 10;
 
-    // ACE refreshes another user's pages from the file on its own interval (PageTimeout, 5 s by default).
-    private static readonly TimeSpan AceSees = TimeSpan.FromSeconds(7);
-
     private static string Northwind => Path.Combine(AppContext.BaseDirectory, "Data", "Northwind.accdb");
 
     [Fact]
@@ -50,7 +47,7 @@ public class PageLockAccessTests
 
             Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'libred' WHERE Id = 1"));
             Assert.Equal(["libred", "ace"], Values(engine, 2));
-            Assert.True(Poll(AceSees, () => Value(ace, 1) == "libred"), "ACE did not read LibRed's update.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Value(ace, 1) == "libred"), "ACE did not read LibRed's update.");
             Assert.Equal("ace", Value(ace, 2));
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -79,7 +76,7 @@ public class PageLockAccessTests
 
             Assert.Equal("libred", Value(ace, 1));
             Assert.Equal("ace", Value(ace, 2));
-            Assert.True(Poll(AceSees, () => Values(engine, 2).SequenceEqual(["libred", "ace"])),
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Values(engine, 2).SequenceEqual(["libred", "ace"])),
                 "LibRed did not read ACE's update.");
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -140,7 +137,7 @@ public class PageLockAccessTests
             Assert.Equal(1, engine.ExecuteNonQuery("UPDATE T SET A = 'libred' WHERE Id = 1"));
 
             Assert.Equal(["libred", "ace"], Values(engine, 2));
-            Assert.True(Poll(AceSees, () => Value(ace, 1) == "libred"), "ACE did not read LibRed's update.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Value(ace, 1) == "libred"), "ACE did not read LibRed's update.");
             Assert.Equal("ace", Value(ace, 2));
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -173,9 +170,9 @@ public class PageLockAccessTests
             Assert.InRange(wait.ElapsedMilliseconds, 200, 1900);
             Assert.Equal(slot + 1, TestDatabases.CommitSlot(path, user));   // LibRed's batch is in the file
 
-            Assert.True(Poll(AceSees, () => Values(engine, 2).SequenceEqual(["libred", "ace"])),
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Values(engine, 2).SequenceEqual(["libred", "ace"])),
                 $"LibRed reads: {string.Join(", ", Values(engine, 2))}");
-            Assert.True(Poll(AceSees, () => Value(ace, 1) == "libred"), "ACE did not read LibRed's update.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Value(ace, 1) == "libred"), "ACE did not read LibRed's update.");
             Assert.Equal("ace", Value(ace, 2));
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -277,9 +274,9 @@ public class PageLockAccessTests
 
                 string[] expected = [.. Enumerable.Range(1, half).Select(i => $"ace{i}"),
                     .. Enumerable.Range(half + 1, half).Select(i => $"libred{i}")];
-                Assert.True(Poll(AceSees, () => Values(engine, rows).SequenceEqual(expected)),
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Values(engine, rows).SequenceEqual(expected)),
                     $"LibRed reads: {string.Join(", ", Values(engine, rows))}");
-                Assert.True(Poll(AceSees, () => AceValues(ace, rows).SequenceEqual(expected)),
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => AceValues(ace, rows).SequenceEqual(expected)),
                     $"ACE reads: {string.Join(", ", AceValues(ace, rows))}");
             }
 
@@ -322,7 +319,7 @@ public class PageLockAccessTests
                 transaction.Commit();
             }
 
-            Assert.True(Poll(AceSees, () => Memo(engine) == AceMemo), "LibRed did not read ACE's update.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Memo(engine) == AceMemo), "LibRed did not read ACE's update.");
             Assert.Equal(AceMemo, AceMemoValue(ace));
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -351,7 +348,7 @@ public class PageLockAccessTests
 
             UpdateMemo(ace, AceMemo);
             Assert.Equal(AceMemo, AceMemoValue(ace));
-            Assert.True(Poll(AceSees, () => Memo(engine) == AceMemo), "LibRed did not read ACE's update.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Memo(engine) == AceMemo), "LibRed did not read ACE's update.");
         }
         finally { TemporaryDatabase.Delete(path); }
     }
@@ -409,7 +406,7 @@ public class PageLockAccessTests
             Assert.InRange(wait.ElapsedMilliseconds, 100, 1900);
 
             Assert.Equal(AceMemo, Memo(engine));
-            Assert.True(Poll(AceSees, () => AceMemoValue(ace) == AceMemo), "ACE did not read LibRed's update.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => AceMemoValue(ace) == AceMemo), "ACE did not read LibRed's update.");
         }
         finally { TemporaryDatabase.Delete(path); }
     }
@@ -1064,7 +1061,7 @@ public class PageLockAccessTests
             Assert.Equal(2, Convert.ToInt32(Scalar(ace, "SELECT COUNT(*) FROM AceMade"), System.Globalization.CultureInfo.InvariantCulture));
             // The table ACE made after LibRed connected is not in LibRed's catalog until its poll, as one LibRed makes is
             // not in ACE's (3078 meanwhile, measured both ways).
-            Assert.True(Poll(AceSees, () =>
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () =>
             {
                 try
                 {
@@ -1109,8 +1106,8 @@ public class PageLockAccessTests
             Assert.True(aceHeldIt, "ACE's INSERT did not hold MSysObjects' definition page after it returned.");
             Assert.InRange(wait.ElapsedMilliseconds, 0, 1000);
 
-            Assert.True(Poll(AceSees, () => Value(ace, 3) == "libred"), "ACE did not read LibRed's row.");
-            Assert.True(Poll(AceSees, () => Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM AceMade").Rows.Single()[0],
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Value(ace, 3) == "libred"), "ACE did not read LibRed's row.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM AceMade").Rows.Single()[0],
                 System.Globalization.CultureInfo.InvariantCulture) == 1), "LibRed did not read ACE's row.");
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -1155,7 +1152,7 @@ public class PageLockAccessTests
             Assert.Equal(99, RowA(engine, neighbour));
             Assert.Equal(5, RowA(engine, 3));
             TestDatabases.AwaitDeferredWrite(database);
-            Assert.True(Poll(AceSees, () => AceRowA(ace, 3) == 5), "ACE did not read LibRed's update.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => AceRowA(ace, 3) == 5), "ACE did not read LibRed's update.");
             Assert.Equal(99, AceRowA(ace, neighbour));
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -1186,7 +1183,7 @@ public class PageLockAccessTests
             Exec(ace, $"UPDATE R SET A = 99 WHERE Id = {neighbour}");
             Assert.Equal(5, AceRowA(ace, 3));
             Assert.Equal(99, AceRowA(ace, neighbour));
-            Assert.True(Poll(AceSees, () => RowA(engine, neighbour) == 99), "LibRed did not read ACE's update.");
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => RowA(engine, neighbour) == 99), "LibRed did not read ACE's update.");
             Assert.Equal(5, RowA(engine, 3));
         }
         finally { TemporaryDatabase.Delete(path); }
@@ -1343,16 +1340,5 @@ public class PageLockAccessTests
         command.CommandText = sql;
         command.Transaction = transaction;
         command.ExecuteNonQuery();
-    }
-
-    private static bool Poll(TimeSpan limit, Func<bool> done)
-    {
-        var clock = Stopwatch.StartNew();
-        while (true)
-        {
-            if (done()) return true;
-            if (clock.Elapsed > limit) return false;
-            Thread.Sleep(100);
-        }
     }
 }

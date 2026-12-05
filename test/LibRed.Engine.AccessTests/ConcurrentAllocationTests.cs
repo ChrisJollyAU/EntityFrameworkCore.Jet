@@ -1,5 +1,6 @@
 using System.Data.OleDb;
 using LibRed;
+using LibRed.Core.Tests;
 using LibRed.Crypto;
 using LibRed.Engine;
 using Xunit;
@@ -84,6 +85,8 @@ public class ConcurrentAllocationTests
         Assert.Equal(3, Identity(second));
         second.ExecuteNonQuery("COMMIT");
 
+        // The first reads the second's commit at its poll, as ACE's first connection does (locking.md §9.1).
+        TestDatabases.AwaitPoll(() => first.ExecuteQuery("SELECT Id FROM ConcurrentAlloc").Rows.Count() == 2);
         var rows = first.ExecuteQuery("SELECT Id, K FROM ConcurrentAlloc ORDER BY Id").Rows.ToArray();
         Assert.Equal(2, rows.Length);
         Assert.Equal((1, "first"), (Convert.ToInt32(rows[0][0]), (string)rows[0][1]!));

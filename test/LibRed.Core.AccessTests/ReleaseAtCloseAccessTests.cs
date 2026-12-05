@@ -95,7 +95,7 @@ public class ReleaseAtCloseAccessTests : TempDatabaseTest
                 AceRefreshes(ace);
             }
 
-            Assert.True(Poll(() => MapsOf(path) is var maps && maps.Released.Count == 0 && maps.Free.IsSupersetOf(chains[0])),
+            Assert.True(TestDatabases.WaitUntil(TimeSpan.FromSeconds(5), () => MapsOf(path) is var maps && maps.Released.Count == 0 && maps.Free.IsSupersetOf(chains[0])),
                 "ACE's close did not move the chain into the free map.");
             using var reopened = JetDatabase.Open(path, readOnly: false);
             TestDatabases.AssertPageOwnership(reopened);
@@ -122,7 +122,7 @@ public class ReleaseAtCloseAccessTests : TempDatabaseTest
                     delete.CommandText = "DELETE FROM Doc WHERE Id = 1";
                     Assert.Equal(1, delete.ExecuteNonQuery());
                 }
-                Assert.True(Poll(() => MapsOf(path).Released.IsSupersetOf(chains[0])), "ACE's close did not park its chain.");
+                Assert.True(TestDatabases.WaitUntil(TimeSpan.FromSeconds(5), () => MapsOf(path).Released.IsSupersetOf(chains[0])), "ACE's close did not park its chain.");
 
                 using (var db = JetDatabase.Open(path, readOnly: false))
                 {
@@ -136,7 +136,7 @@ public class ReleaseAtCloseAccessTests : TempDatabaseTest
                 AceRefreshes(stays);
             }
 
-            Assert.True(Poll(() => MapsOf(path) is var maps && maps.Released.Count == 0
+            Assert.True(TestDatabases.WaitUntil(TimeSpan.FromSeconds(5), () => MapsOf(path) is var maps && maps.Released.Count == 0
                 && maps.Free.IsSupersetOf(chains[0]) && maps.Free.IsSupersetOf(chains[1])),
                 "ACE's last close did not move both chains into the free map.");
         }
@@ -196,17 +196,6 @@ public class ReleaseAtCloseAccessTests : TempDatabaseTest
         using OleDbCommand command = ace.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM Doc";
         return Convert.ToInt32(command.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture);
-    }
-
-    private static bool Poll(Func<bool> done)
-    {
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        while (!done())
-        {
-            if (clock.Elapsed > TimeSpan.FromSeconds(5)) return false;
-            Thread.Sleep(200);
-        }
-        return true;
     }
 
     /// <summary>The pages whose free bit differs between the two engines, with each page's type, owner and free

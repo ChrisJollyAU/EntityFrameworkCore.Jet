@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Data.OleDb;
-using System.Diagnostics;
 using LibRed.Catalog;
 using Xunit;
 
@@ -15,8 +14,6 @@ public class CommitSlotAccessTests
 {
     private static readonly Formats.JetFormatBase Format = TestDatabases.FormatOf(TestDatabases.NorthwindAccdb);
 
-    // ACE refreshes another user's pages from the file on its own interval (PageTimeout, 5 s by default).
-    private static readonly TimeSpan AceSees = TimeSpan.FromSeconds(7);
     // ACE writes an autocommit statement's pages, and the slot that ends them, about 500 ms after it returns.
     private static readonly TimeSpan AceWrites = TimeSpan.FromSeconds(3);
 
@@ -51,13 +48,13 @@ public class CommitSlotAccessTests
 
                         Insert(database, libRedId, "libred");
                         libRedBatches++;
-                        Assert.True(Poll(AceSees, () => Count(ace, $"SELECT COUNT(*) FROM LA WHERE Id = {libRedId} AND Who = 'libred'") == 1),
-                            $"ACE did not read LibRed's row {libRedId} within {AceSees.TotalSeconds} s.");
+                        Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Count(ace, $"SELECT COUNT(*) FROM LA WHERE Id = {libRedId} AND Who = 'libred'") == 1),
+                            $"ACE did not read LibRed's row {libRedId} within {TestDatabases.AceSees.TotalSeconds} s.");
 
                         int aceSlot = Slot(path, 2);
                         Exec(ace, $"INSERT INTO LA (Id, Who) VALUES ({aceId}, 'ace')");
                         aceInserts++;
-                        Assert.True(Poll(AceWrites, () => Slot(path, 2) != aceSlot),
+                        Assert.True(TestDatabases.WaitUntil(AceWrites, () => Slot(path, 2) != aceSlot),
                             $"ACE's slot did not move within {AceWrites.TotalSeconds} s of its insert.");
 
                         // At LibRed's poll, as ACE reads LibRed's row at its own above: before it, the page as cached.
@@ -161,7 +158,7 @@ public class CommitSlotAccessTests
             using (OleDbConnection ace = AceTestDatabase.Open(acePath))
             {
                 Exec(ace, "UPDATE Shippers SET Phone = '1' WHERE ShipperID = 1");
-                Assert.True(Poll(AceWrites, () => Slot(acePath, 2) != 0xFFFF), "ACE's slot did not move.");
+                Assert.True(TestDatabases.WaitUntil(AceWrites, () => Slot(acePath, 2) != 0xFFFF), "ACE's slot did not move.");
             }
 
             using (JetDatabase database = JetDatabase.Open(libRedPath, readOnly: false))
@@ -207,17 +204,6 @@ public class CommitSlotAccessTests
 
     private static string? WhoOf(JetDatabase database, int id) =>
         (string?)database.OpenTable("LA").Rows().SingleOrDefault(r => (int)r[0]! == id)?[1];
-
-    private static bool Poll(TimeSpan limit, Func<bool> done)
-    {
-        var clock = Stopwatch.StartNew();
-        while (true)
-        {
-            if (done()) return true;
-            if (clock.Elapsed > limit) return false;
-            Thread.Sleep(100);
-        }
-    }
 
     private static int Count(OleDbConnection connection, string sql)
     {

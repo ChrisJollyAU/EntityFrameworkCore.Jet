@@ -45,6 +45,8 @@ public class TransactionSavepointAndEncryptionAccessTests
                 Assert.Equal(10, reader.OpenTable("EncryptedCommit").Rows().Count());
 
                 writer.Commit();
+                // The reader reads the writer's commit at its poll, as ACE's second connection does (locking.md §9.1).
+                TestDatabases.AwaitPoll(() => reader.OpenTable("EncryptedCommit").Rows().Count() == 900);
                 Table readerTable = reader.OpenTable("EncryptedCommit");
                 IndexDef pk = readerTable.Definition.Indexes.Single(i => i.IsPrimaryKey);
                 IndexDef ixK = readerTable.Definition.Indexes.Single(i => i.Name == "IX_K");

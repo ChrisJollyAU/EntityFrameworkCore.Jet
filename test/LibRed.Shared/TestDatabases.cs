@@ -167,15 +167,25 @@ internal static class TestDatabases
     /// <summary>Waits until <paramref name="seen"/> says a connection has read another user's commit, which it does
     /// once its poll has found that user's slot moved — every <c>PageTimeout</c> from its open, as ACE's is
     /// (measured, locking.md §9.1) — and asserts that it comes within one period.</summary>
-    public static void AwaitPoll(Func<bool> seen)
+    public static void AwaitPoll(Func<bool> seen) =>
+        Assert.True(WaitUntil(IO.JetEngineSettings.PageTimeout + TimeSpan.FromSeconds(1), seen),
+            "The connection did not read another user's commit within one poll.");
+
+    /// <summary>How long a test gives ACE, or LibRed, to read another user's commit: its refresh of another user's
+    /// pages comes every <c>PageTimeout</c> (5 s by default), and this leaves two seconds over.</summary>
+    public static readonly TimeSpan AceSees = IO.JetEngineSettings.PageTimeout + TimeSpan.FromSeconds(2);
+
+    /// <summary>Asks <paramref name="done"/> until it says true or <paramref name="limit"/> has passed: whether it said
+    /// true in time.</summary>
+    public static bool WaitUntil(TimeSpan limit, Func<bool> done)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        while (!seen())
+        while (!done())
         {
-            Assert.True(clock.Elapsed < IO.JetEngineSettings.PageTimeout + TimeSpan.FromSeconds(1),
-                "The connection did not read another user's commit within one poll.");
+            if (clock.Elapsed > limit) return false;
             Thread.Sleep(50);
         }
+        return true;
     }
 
     /// <inheritdoc cref="AwaitDeferredWrite(string, int[])"/>

@@ -18,9 +18,6 @@ public class AllocationLockAccessTests
     private const int Rows = 100;
     private const int MaxAttempts = 20;
 
-    // ACE refreshes another user's pages from the file on its own interval (PageTimeout, 5 s by default).
-    private static readonly TimeSpan AceSees = TimeSpan.FromSeconds(7);
-
     private static string Northwind => Path.Combine(AppContext.BaseDirectory, "Data", "Northwind.accdb");
 
     private static readonly string LongMemo = new('m', 3000);
@@ -61,8 +58,8 @@ public class AllocationLockAccessTests
 
                 engine.ExecuteNonQuery("COMMIT");
                 Exec(ace, "INSERT INTO T (Who) VALUES ('ace')");
-                Assert.True(Poll(AceSees, () => Count(ace) == 3), "ACE did not read every row.");
-                Assert.True(Poll(AceSees, () => Ids(engine).Length == 3), "LibRed did not read ACE's row.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Count(ace) == 3), "ACE did not read every row.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Ids(engine).Length == 3), "LibRed did not read ACE's row.");
                 // The id ACE's refused INSERT drew is never issued, as beside an ACE transaction (measured: the other
                 // user's refused INSERT drew 202 beside the transaction's 201, and the transaction's COMMIT kept it).
                 Assert.Equal([1, 2, 4], Ids(engine));
@@ -108,12 +105,12 @@ public class AllocationLockAccessTests
                     transaction.Commit();
                 }
 
-                Assert.True(Poll(AceSees, () => Ids(engine).Length == 2), "LibRed did not read ACE's row.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Ids(engine).Length == 2), "LibRed did not read ACE's row.");
                 Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO T (Who) VALUES ('libred')"));
                 // The id LibRed's refused INSERT drew is never issued, as another ACE user's is not.
                 Assert.Equal([1, 2, 4], Ids(engine));
                 Assert.Equal(["first", "ace", "libred"], Whos(engine, "T"));
-                Assert.True(Poll(AceSees, () => Count(ace) == 3), "ACE did not read LibRed's row.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Count(ace) == 3), "ACE did not read LibRed's row.");
             }
             AssertOpensCleanly(path, 3);
         }
@@ -144,9 +141,9 @@ public class AllocationLockAccessTests
                 Assert.True(clock.ElapsedMilliseconds < 1000, $"ACE's INSERT took {clock.ElapsedMilliseconds} ms.");
 
                 engine.ExecuteNonQuery("COMMIT");
-                Assert.True(Poll(AceSees, () => Count(ace) == 2), "ACE did not read LibRed's row.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Count(ace) == 2), "ACE did not read LibRed's row.");
                 // ACE's write may be held until its next statement (locking.md §8.2): Count gave it one.
-                Assert.True(Poll(AceSees, () => Count(ace) >= 0 && Whos(engine, "U").Length == 1), "LibRed did not read ACE's row.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Count(ace) >= 0 && Whos(engine, "U").Length == 1), "LibRed did not read ACE's row.");
                 Assert.Equal(["ace"], Whos(engine, "U"));
                 Assert.Equal(RunOfPagesLength, MemoLength(engine, "T", "libred"));
             }
@@ -179,7 +176,7 @@ public class AllocationLockAccessTests
                     Assert.True(clock.ElapsedMilliseconds < 1000, $"LibRed's INSERT took {clock.ElapsedMilliseconds} ms.");
                     transaction.Commit();
                 }
-                Assert.True(Poll(AceSees, () => Whos(engine, "T").Length == 2), "LibRed did not read ACE's row.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Whos(engine, "T").Length == 2), "LibRed did not read ACE's row.");
                 Assert.Equal(["libred"], Whos(engine, "U"));
             }
             AssertOpensCleanly(path, 2, uRows: 1);
@@ -212,9 +209,9 @@ public class AllocationLockAccessTests
                 Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO T (Who, A) VALUES ('after', @a)", RunOfPages));
 
                 // ACE's write may be held until its next statement (locking.md §8.2): each poll gives it one.
-                Assert.True(Poll(AceSees, () => Count(ace) >= 0 && Whos(engine, "U").Length == 2), "LibRed did not read ACE's rows.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Count(ace) >= 0 && Whos(engine, "U").Length == 2), "LibRed did not read ACE's rows.");
                 Assert.Equal(["first", "after"], Whos(engine, "T"));
-                Assert.True(Poll(AceSees, () => Count(ace) == 2), "ACE did not read LibRed's row.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Count(ace) == 2), "ACE did not read LibRed's row.");
             }
             AssertOpensCleanly(path, 2, uRows: 2);
         }
@@ -452,8 +449,8 @@ public class AllocationLockAccessTests
                 Assert.True(aceFailure is null && libRedFailure is null,
                     $"ACE: {aceFailure?.Message}{Environment.NewLine}LibRed: {libRedFailure}{Environment.NewLine}{Log()}");
 
-                Assert.True(Poll(AceSees, () => Ids(engine).Length == 2 * Rows), $"LibRed reads {Ids(engine).Length} rows.");
-                Assert.True(Poll(AceSees, () => Count(ace) == 2 * Rows), $"ACE reads {Count(ace)} rows.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Ids(engine).Length == 2 * Rows), $"LibRed reads {Ids(engine).Length} rows.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Count(ace) == 2 * Rows), $"ACE reads {Count(ace)} rows.");
                 int[] ids = Ids(engine);
                 Assert.Equal(ids.Length, ids.Distinct().Count());
                 Assert.Equal(Rows, CountOf(engine, "libred"));
@@ -543,8 +540,8 @@ public class AllocationLockAccessTests
                 Assert.True(aceFailure is null && libRedFailure is null,
                     $"ACE: {aceFailure?.Message}{Environment.NewLine}LibRed: {libRedFailure}{Environment.NewLine}{Log()}");
 
-                Assert.True(Poll(AceSees, () => Ids(engine).Length == Rows), $"LibRed reads {Ids(engine).Length} rows.");
-                Assert.True(Poll(AceSees, () => Count(ace) == Rows), $"ACE reads {Count(ace)} rows.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Ids(engine).Length == Rows), $"LibRed reads {Ids(engine).Length} rows.");
+                Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Count(ace) == Rows), $"ACE reads {Count(ace)} rows.");
             }
             AssertOpensCleanly(path, Rows);
         }
@@ -656,16 +653,5 @@ public class AllocationLockAccessTests
         using OleDbCommand command = ace.CreateCommand();
         command.CommandText = sql;
         command.ExecuteNonQuery();
-    }
-
-    private static bool Poll(TimeSpan limit, Func<bool> done)
-    {
-        var clock = Stopwatch.StartNew();
-        while (true)
-        {
-            if (done()) return true;
-            if (clock.Elapsed > limit) return false;
-            Thread.Sleep(100);
-        }
     }
 }
