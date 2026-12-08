@@ -2404,6 +2404,75 @@ public class PageLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
+    // A ROLLBACK of a CREATE TABLE keeps MSysObjects' row count one higher and MSysACEs' two, and writes neither: each
+    // goes with the session's next write of its page. ACE 16 (measured, the file calls traced, this table and these
+    // statements, S made and given a row in an earlier session): the ROLLBACK writes page 1 and its slot and leaves both
+    // counts as they were; an INSERT INTO S then writes MSysObjects' definition page with its count one higher, in its
+    // batch, and the close MSysACEs' with its count two higher; an UPDATE in place writes neither and the close both;
+    // after two such rollbacks a third CREATE TABLE's COMMIT writes them three and six higher. The slot moves by one at
+    // the first ROLLBACK and not at a second, by two at the INSERT and at the UPDATE — the look at the maps, then the
+    // batch — by one at each later BEGIN TRANSACTION, which looks, and by one at the COMMIT.
+    [Theory]
+    [InlineData("INSERT INTO S VALUES (201, 1)", 1, 0, 2)]
+    [InlineData("UPDATE S SET V = 2 WHERE Id = 1", 0, 0, 2)]
+    [InlineData("COMMIT", 3, 6, 3)]
+    public void A_ROLLBACK_of_a_CREATE_TABLE_leaves_the_counts_it_keeps_to_the_next_write_of_each_catalog_definition_page(
+        string next, int objectsAfter, int acesAfter, int slots)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE S (Id LONG CONSTRAINT pkS PRIMARY KEY, V LONG)");
+            setup.ExecuteNonQuery("INSERT INTO S VALUES (1, 1)");
+        }
+
+        JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int objects = CatalogDefinition(database, "MSysObjects"), aces = CatalogDefinition(database, "MSysACEs");
+        int user = database.Channel.UserNumber!.Value, pageSize = PageSize(copy.Path), rowCount = database.Channel.Format.TdefRowCountOffset;
+        (int Objects, int Aces) Rows()
+        {
+            byte[] file = FileBytes(copy.Path);
+            return (BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(objects * pageSize + rowCount)),
+                BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(aces * pageSize + rowCount)));
+        }
+        (int Objects, int Aces) before = Rows();
+        int slot = Slot(copy.Path, user);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("CREATE TABLE ZZ (Id LONG CONSTRAINT pkZZ PRIMARY KEY, V LONG)");
+        engine.ExecuteNonQuery("ROLLBACK");
+        Assert.Equal(before, Rows());
+        Assert.Equal(slot + 1, Slot(copy.Path, user));
+
+        if (next == "COMMIT")
+        {
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            engine.ExecuteNonQuery("CREATE TABLE Z2 (Id LONG CONSTRAINT pkZ2 PRIMARY KEY, V LONG)");
+            Assert.Equal(slot + 2, Slot(copy.Path, user));
+            engine.ExecuteNonQuery("ROLLBACK");
+            Assert.Equal(before, Rows());
+            Assert.Equal(slot + 2, Slot(copy.Path, user));
+            engine.ExecuteNonQuery("BEGIN TRANSACTION");
+            engine.ExecuteNonQuery("CREATE TABLE Z3 (Id LONG CONSTRAINT pkZ3 PRIMARY KEY, V LONG)");
+            engine.ExecuteNonQuery("COMMIT");
+        }
+        else
+        {
+            Assert.Equal(1, engine.ExecuteNonQuery(next));
+            TestDatabases.AwaitDeferredWrite(database);
+        }
+        Assert.Equal((before.Objects + objectsAfter, before.Aces + acesAfter), Rows());
+        Assert.Equal(slot + 1 + slots, Slot(copy.Path, user));
+
+        database.Dispose();
+        int created = next == "COMMIT" ? 3 : 1;
+        Assert.Equal((before.Objects + created, before.Aces + 2 * created), Rows());
+        Assert.Equal(slot + 2 + slots, Slot(copy.Path, user));
+    }
+
     // Once switched on, an ADD COLUMN rewrites MSysObjects' definition page exactly when the table already has a Memo
     // column, whatever column it adds (measured, ACE 16: BIT, LONG and a second MEMO on a Memo table all did; BIT and LONG on
     // an OLE table and on a table with no long-value column did not, nor did adding the first MEMO, and the next ADD COLUMN

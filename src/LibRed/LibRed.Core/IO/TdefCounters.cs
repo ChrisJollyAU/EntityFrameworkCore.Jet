@@ -62,11 +62,44 @@ internal sealed class TdefCounters
     /// refused at, whose counting a failure does not keep.</summary>
     internal void Refuse() => _pending.Clear();
 
-    /// <summary>Forgets every counter: the transaction they were noted in has ended.</summary>
+    // What a ROLLBACK kept of MSysObjects' and MSysACEs' counts and has not written: by page and offset, how far the
+    // counter is to move when the page is next written (Carry). The session's, not a transaction's.
+    private readonly Dictionary<(int Page, int Offset), int> _carried = [];
+
+    /// <summary>Forgets every counter: the transaction they were noted in has ended. What is carried stays.</summary>
     internal void Clear()
     {
         _kept.Clear();
         _pending.Clear();
+    }
+
+    /// <summary>Leaves a count a <c>ROLLBACK</c> keeps to the session's next write of <paramref name="page"/>, which
+    /// moves the counter at <paramref name="offset"/> by <paramref name="change"/> more: ACE's <c>ROLLBACK</c> of a
+    /// design change writes nothing, and the counts of MSysObjects and MSysACEs it keeps go with the next batch that
+    /// writes each page — a statement's, a <c>COMMIT</c>'s or the close's — those of several rollbacks together
+    /// (measured, locking.md §7.4).</summary>
+    internal void Carry(int page, int offset, int change) =>
+        _carried[(page, offset)] = unchecked(_carried.GetValueOrDefault((page, offset)) + change);
+
+    /// <summary><paramref name="image"/>, a batch's image of <paramref name="page"/>, with the counts carried to the
+    /// page's next write (<see cref="Carry"/>) added; <paramref name="image"/> itself when none is.</summary>
+    internal byte[] WithCarried(int page, byte[] image)
+    {
+        byte[]? counted = null;
+        foreach (((int carried, int offset), int change) in _carried)
+        {
+            if (carried != page) continue;
+            counted ??= (byte[])image.Clone();
+            BinaryPrimitives.WriteInt32LittleEndian(counted.AsSpan(offset), unchecked(
+                BinaryPrimitives.ReadInt32LittleEndian(counted.AsSpan(offset)) + change));
+        }
+        return counted ?? image;
+    }
+
+    /// <summary>A batch has taken <paramref name="page"/> with what was carried to it: nothing is carried to it now.</summary>
+    internal void CarriedWritten(int page)
+    {
+        foreach ((int Page, int Offset) key in _carried.Keys.Where(k => k.Page == page).ToArray()) _carried.Remove(key);
     }
 
     /// <summary>The pages counters are noted on — the transaction's tables' definition pages — kept ones first.</summary>

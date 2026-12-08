@@ -1231,15 +1231,17 @@ public sealed class PageChannel : IDisposable
         var batch = new PageBatch { PageCount = CommittedPageCount };
         foreach (int page in pages)
         {
-            byte[] image = imageOf(page);
+            byte[] written = imageOf(page);
             byte[]? baseline = baselineOf(page);
+            // The counts a ROLLBACK left to this page's next write go with it (TdefCounters.Carry).
+            byte[] image = Counters.WithCarried(page, written);
             if (baseline is not null && SamePage(page, baseline, image) && !CatalogRewrite.Writes(page)
                 && changed?.Invoke(page) != true)
                 continue;
             batch.Images[page] = image;
             batch.Baselines[page] = baseline;
             if (baseline is null || _taken.Contains(page)) batch.New.Add(page);
-            if (parsedOf(page) is { } parsed) batch.Parsed[page] = parsed;
+            if (ReferenceEquals(image, written) && parsedOf(page) is { } parsed) batch.Parsed[page] = parsed;
             batch.PageCount = Math.Max(batch.PageCount, page + 1);
         }
         return batch;
@@ -1249,15 +1251,25 @@ public sealed class PageChannel : IDisposable
     private bool PublishNow(PageBatch batch, bool synchronous = false)
     {
         bool wrote = _publisher.PublishNow(batch, synchronous);
-        foreach (int page in batch.Images.Keys) _taken.Remove(page);
+        Published(batch);
         return wrote;
     }
 
     // A batch left to wait: its pages are the committed file's to this channel from now on.
     private bool PublishLater(PageBatch batch, IReadOnlyList<LockOwner>? alsoLocked = null)
     {
-        foreach (int page in batch.Images.Keys) _taken.Remove(page);
+        Published(batch);
         return _publisher.PublishLater(batch, alsoLocked);
+    }
+
+    // The batch's pages are new no longer, and carry what a ROLLBACK left to their next write (Gather).
+    private void Published(PageBatch batch)
+    {
+        foreach (int page in batch.Images.Keys)
+        {
+            _taken.Remove(page);
+            Counters.CarriedWritten(page);
+        }
     }
 
     /// <summary>Notes that the allocator handed out <paramref name="page"/>.</summary>
@@ -1373,6 +1385,13 @@ public sealed class PageChannel : IDisposable
             // since an early publication let it go — and takes the change, as after the transaction's rollback.
             bool ontoCommitted = onCommitted || _tx.Find(page) is not { Image: not null };
             if (page >= PageCount || ontoCommitted && baseline is null) continue;
+            // A Jet user's ROLLBACK writes the AutoNumbers drawn and no count: what it keeps of MSysObjects' and MSysACEs'
+            // goes with the session's next write of each page, as ACE's does (measured, locking.md §7.4).
+            if (onCommitted && !failed && _user is not null && !IsAutoNumber(offset))
+            {
+                Counters.Carry(page, offset, unchecked(value - baseline!.Value));
+                continue;
+            }
             // Looked at first with no lock, as a rollback that keeps nothing takes none; a counter to write has its page locked
             // and read again under the lock, the change put on top of the page as the file has it then.
             for (bool locked = false; ; locked = true)
@@ -1894,11 +1913,16 @@ public sealed class PageChannel : IDisposable
         byte[] published = (byte[])baseline.Clone();
         foreach (int offset in Counters.KeptThroughEveryRollback(page))
         {
-            if (offset != _format.TdefLastAutoNumberOffset && offset != _format.TdefComplexAutoNumberOffset) return null;
+            if (!IsAutoNumber(offset)) return null;
             image.AsSpan(offset, sizeof(int)).CopyTo(published.AsSpan(offset));
         }
         return published;
     }
+
+    // Whether the counter at <offset> of a definition page is an AutoNumber — the table's, or its complex columns' — and
+    // not a count of rows or index entries.
+    private bool IsAutoNumber(int offset) =>
+        offset == _format.TdefLastAutoNumberOffset || offset == _format.TdefComplexAutoNumberOffset;
 
     // ----- Close.
 

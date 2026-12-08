@@ -1003,8 +1003,11 @@ no rule found (`CREATE INDEX` 2, T; `ADD COLUMN` T; `DROP COLUMN` T, 2; `ALTER C
 4, 2, 3). A `DROP INDEX`'s usage-map page is the `COMMIT`'s too; a `DROP TABLE`'s M and T are the statement's. Every
 design change in a transaction writes nothing before `COMMIT`. A `ROLLBACK` lets the region-4 window go first, then
 the pages, and writes nothing; the counts of MSysObjects and MSysACEs the rolled-back statement keeps (a `CREATE
-TABLE`: MSysObjects' row count and index counts one higher, MSysACEs' two) are written with a later batch of pages 2
-and 3 — the next statement that rewrites page 2, or the close. A later statement of the transaction on a table whose
+TABLE`: MSysObjects' row count and index counts one higher, MSysACEs' two) go with the session's next write of each
+page: page 2's with the next statement that rewrites it (§7.5) or the next `COMMIT` that writes it, page 3's with the
+next `COMMIT` that writes it, and either at the close — an `INSERT` after the `ROLLBACK` writes page 2 one higher and
+leaves page 3 to the close, an `UPDATE` in place leaves both to the close. The counts of several rollbacks add up:
+after two, a third `CREATE TABLE`'s `COMMIT` writes page 2 three higher and page 3 six. A later statement of the transaction on a table whose
 design it has changed takes no table lock of it: an `INSERT` after a `CREATE INDEX` on its table locks its data and
 index pages alone.
 
@@ -1859,7 +1862,10 @@ statement's rollback, in a batch of its own inside the statement (what else ACE'
 writes on that page is not measured; LibRed takes the row count back). A failed statement is undone whole and writes only what the rollback must keep, in at
 most two batches: the AutoNumbers drawn, then the maps put right and the counting a failure keeps (a `DELETE` or
 `INSERT` refused at a later row counts the rows it had finished with, and of a row a relationship refused the index
-entries alone; the engine says which rows stand, `JetDatabase.AcceptCounters`). It flushes the file when ACE does: at
+entries alone; the engine says which rows stand, `JetDatabase.AcceptCounters`). A `ROLLBACK` writes the AutoNumbers
+drawn and no count: what it keeps of MSysObjects' and MSysACEs' counts is carried to the session's next batch that
+writes each page (`TdefCounters.Carry`, §7.4), and is lost with a session that never writes the page again — one whose
+close is refused it. It flushes the file when ACE does: at
 the first of the channel's 5-second ticks that comes 2 seconds or more after its last batch.
 
 A write the file refuses (§8.6) is tried once with nobody to tell — by the timer, or by another connection while it
@@ -1920,7 +1926,6 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | A failed design change's `COMMIT` | a failed `DROP CONSTRAINT` writes nothing; a failed `ADD CONSTRAINT … FOREIGN KEY` has written its catalog rows (counts on pages 2, 3, 5 stay, both definition pages written); a unique index refused over duplicates and an `ALTER COLUMN` refused at a value write the definition page and page 1; a `CREATE TABLE`/`VIEW` of a name in use takes and lets go of locks | a failed `DROP CONSTRAINT` rewrites page 2; the others write nothing, the foreign key refused before its rows are written; the name in use takes nothing |
 | A design change on its own refused the table's definition page | returns with no error, nothing changed | 3218 after its round |
 | A design change refused the catalog row's page | goes on without it, or (storing a property) fails after two rounds | 3218 after one round |
-| A `ROLLBACK` of a design change | writes nothing; the kept counts go with a later batch of pages 2 and 3 | writes the kept counts at the `ROLLBACK`, in a batch of their own (its slot one higher than ACE's from then on) |
 | Cascading `UPDATE` and page 2 | locks it after the first parent row's children | as the statement ends |
 | A `DELETE` giving pages back | locks page 1 once, after the definition page | as each row's chain goes |
 | Order of a batch's existing pages | not ascending; rule not known | ascending |
