@@ -564,12 +564,18 @@ public class TableLockStatementTests
     // once it has. ACE 16 (measured, Mode=Read, the file calls traced): UPDATE and DELETE take the table's region-4
     // byte, the region-6 lock and the region-5 byte, then fail with 3073 and 3086 and let them go; beside another
     // handle's region-6 window they fail the same after one round of retries, and beside its region-4 window with
-    // 3008 after two.
+    // 3008 after two. Its INSERT (measured, this table and statement) opens the table once — the region-4 byte, the
+    // region-6 lock, the region-5 byte — and fails with 3073; beside another handle's region-6 window it fails with
+    // 3211 after one round, and beside its region-5 or region-4 window with 3008 after one round, as a read-write
+    // user's INSERT does.
     [Theory]
     [InlineData(6, "UPDATE W SET Kv = 1 WHERE Id = 1", "Operation must use an updateable query.", 1900, 3800)]
     [InlineData(6, "DELETE FROM W WHERE Id = 1", "Could not delete from specified tables.", 1900, 3800)]
     [InlineData(5, "UPDATE W SET Kv = 1 WHERE Id = 1", "Operation must use an updateable query.", 1900, 3800)]
     [InlineData(4, "UPDATE W SET Kv = 1 WHERE Id = 1", null, 3900, 12_000)]
+    [InlineData(6, "INSERT INTO W (Id, Kv) VALUES (2, 2)", "The database engine could not lock table 'W' because it is already in use by another person or process.", 1900, 3800)]
+    [InlineData(5, "INSERT INTO W (Id, Kv) VALUES (2, 2)", null, 1900, 3800)]
+    [InlineData(4, "INSERT INTO W (Id, Kv) VALUES (2, 2)", null, 1900, 3800)]
     public void A_read_only_users_write_opens_its_table_as_a_writers_does_before_it_is_refused(
         int region, string write, string? error, int least, int most)
     {

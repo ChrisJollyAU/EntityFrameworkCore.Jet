@@ -239,7 +239,7 @@ holder's name, and the lock-file record is not read.
 | `ALTER TABLE` / `CREATE INDEX` / `DROP TABLE` on a table another user holds — its open reader, its transaction | *"The database engine could not lock table '\<name\>' because it is already in use by another person or process."* — **3211**, after one round. Once the other user lets go the same statement succeeds |
 | A design change of a table the connection itself has in use — its own open reader, or its open transaction having written it | **3211** at once, no retries; on an exclusive open too (§6.1) |
 | `SELECT`, `UPDATE`, `DELETE` of a table another user holds for a design change | *"The table '\<name\>' is already opened exclusively by another user, or it is already open through the user interface and cannot be manipulated programmatically."* — **3008**, after two rounds (42 attempts at the shared table-read byte and nothing else, about 4.4 s). An `INSERT` into it — which opens the table once — 3008 after one round |
-| A write of a table whose region-5 (table-write) or region-6 (deny-write) window another user holds | after one round: an `INSERT` **3008** beside region 5 and **3211** beside region 6; an `UPDATE` **3073** *"Operation must use an updateable query."* and a `DELETE` **3086** *"Could not delete from specified tables."* beside either, a read-only user's too. A `SELECT` is refused by neither |
+| A write of a table whose region-5 (table-write) or region-6 (deny-write) window another user holds | after one round: an `INSERT` **3008** beside region 5 and **3211** beside region 6, a read-only user's too; an `UPDATE` **3073** *"Operation must use an updateable query."* and a `DELETE` **3086** *"Could not delete from specified tables."* beside either, a read-only user's too. A `SELECT` is refused by neither |
 | A read-only user's `UPDATE`, `DELETE` or `INSERT` | **3073**, **3086**, **3073**, once the table is open for writing (§6.1) |
 | A `DELETE` of a parent row, or an `UPDATE` naming its referenced key — with a cascade or none, a child there or not — beside another user's hold of a child table's window | after one round: region 4 and region 5 **3008**; region 6 *"You tried to lock table '' while opening it, but the table cannot be locked because it is currently in use. Wait a moment, and then try the operation again."* — **3009**; the table's name empty |
 | `CREATE TABLE` beside another user's hold of MSysComplexColumns' window | after one round: region 6 **3211**, regions 5 and 4 **3008**, naming the table being created |
@@ -587,7 +587,8 @@ with the same lifetimes. Its `UPDATE`, `DELETE` and `INSERT` open their target a
 byte (twice for an `UPDATE` and a `DELETE`), the region-6 lock and the region-5 byte — and then fail, with
 **3073**, **3086** and **3073**, letting the bytes go, inside a transaction at its end; beside another user's hold
 of the table's region-6 or region-5 window the `UPDATE` and the `DELETE` fail the same after one round, and beside
-its region-4 window with 3008 after two.
+its region-4 window with 3008 after two. Its `INSERT` beside a held window fails as a read-write user's does, after
+one round: **3211** beside region 6, **3008** beside region 5 and beside region 4.
 
 ### 6.2 Page write locks (region 2)
 
@@ -2008,7 +2009,7 @@ Unmeasured, and so not stated as fact above:
   `FlushTransactionTimeout` 0); whether a recordset's `Update` made while a batch waits is written by the
   connection's next SQL statement in every case.
 - Table locks: what a user's region-6 exclusive attempt does when it collides with another user's momentary one or a
-  DAO deny-write holder; table locks under DAO deny-read / deny-write opens; what a read-only user's `INSERT`, and a
-  statement's write of a complex column's flat table, report beside a held region 5 or 6; which other statements
+  DAO deny-write holder; table locks under DAO deny-read / deny-write opens; what a statement's write of a complex
+  column's flat table reports beside a held region 5 or 6; which other statements
   probe the other users' bytes; what an `INSERT` into a table with a complex column takes of MSysComplexColumns and
   the flat table against LibRed's.
