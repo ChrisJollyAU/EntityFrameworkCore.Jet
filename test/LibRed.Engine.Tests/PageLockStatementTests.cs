@@ -2618,6 +2618,79 @@ public class PageLockStatementTests
         Assert.Equal(slot + 2 + slots, Slot(copy.Path, user));
     }
 
+    // The counts a rollback keeps of MSysObjects and MSysACEs, step by step: each step with the row count of each
+    // definition page and the user's commit slot after it, as the change from the session's start. ACE 16 (measured,
+    // this table and these statements, 1.5 s after each, S made and given a row in an earlier session):
+    // - a nested transaction's rollback of a CREATE TABLE writes nothing, and the outer COMMIT both counts;
+    // - the outer ROLLBACK after it leaves them to the next write of each page, as a ROLLBACK of its own does;
+    // - a rolled-back DROP TABLE keeps the counts one and two lower, a rolled-back CREATE VIEW one and two higher;
+    // - MSysObjects' definition page held by another user at the close: its count is lost, MSysACEs' written;
+    // - held at the INSERT that would write it and let go: the close writes it.
+    [Theory]
+    [InlineData("BEGIN TRANSACTION|0|0|0;BEGIN TRANSACTION|0|0|0;CREATE TABLE ZZ (Id LONG CONSTRAINT pkZZ PRIMARY KEY, V LONG)|0|0|1;"
+        + "ROLLBACK|0|0|1;COMMIT|1|2|2;INSERT INTO S VALUES (201, 1)|1|2|3;close|1|2|4")]
+    [InlineData("BEGIN TRANSACTION|0|0|0;BEGIN TRANSACTION|0|0|0;CREATE TABLE ZZ (Id LONG CONSTRAINT pkZZ PRIMARY KEY, V LONG)|0|0|1;"
+        + "ROLLBACK|0|0|1;ROLLBACK|0|0|1;INSERT INTO S VALUES (201, 1)|1|0|3;close|1|2|4")]
+    [InlineData("BEGIN TRANSACTION|0|0|0;DROP TABLE S|0|0|0;ROLLBACK|0|0|0;INSERT INTO S VALUES (201, 1)|-1|0|1;close|-1|-2|2")]
+    [InlineData("BEGIN TRANSACTION|0|0|0;CREATE VIEW VZ AS SELECT Id FROM S|0|0|0;ROLLBACK|0|0|0;INSERT INTO S VALUES (201, 1)|1|0|1;close|1|2|2")]
+    [InlineData("BEGIN TRANSACTION|0|0|0;CREATE TABLE ZZ (Id LONG CONSTRAINT pkZZ PRIMARY KEY, V LONG)|0|0|1;ROLLBACK|0|0|1;hold;close|0|2|2")]
+    [InlineData("BEGIN TRANSACTION|0|0|0;CREATE TABLE ZZ (Id LONG CONSTRAINT pkZZ PRIMARY KEY, V LONG)|0|0|1;ROLLBACK|0|0|1;hold;"
+        + "INSERT INTO S VALUES (201, 1)|0|0|3;release|0|0|3;close|1|2|4")]
+    public void The_catalog_counts_a_rollback_keeps_go_with_each_definition_pages_next_write_step_by_step(string script)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE S (Id LONG CONSTRAINT pkS PRIMARY KEY, V LONG)");
+            setup.ExecuteNonQuery("INSERT INTO S VALUES (1, 1)");
+        }
+
+        JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int objects = CatalogDefinition(database, "MSysObjects"), aces = CatalogDefinition(database, "MSysACEs");
+        int user = database.Channel.UserNumber!.Value, pageSize = PageSize(copy.Path), rowCount = database.Channel.Format.TdefRowCountOffset;
+        (int Objects, int Aces, int Slot) Now()
+        {
+            byte[] file = FileBytes(copy.Path);
+            return (BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(objects * pageSize + rowCount)),
+                BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(aces * pageSize + rowCount)), Slot(copy.Path, user));
+        }
+        (int Objects, int Aces, int Slot) before = Now();
+        JetLockFile? other = null;
+        try
+        {
+            foreach (string[] step in script.Split(';').Select(s => s.Split('|')))
+            {
+                switch (step[0])
+                {
+                    case "hold":
+                        HoldExclusive(other = OtherUserOf(copy.Path), objects);
+                        continue;
+                    case "release":
+                        ReleaseExclusive(other!, objects);
+                        break;
+                    case "close":
+                        database.Dispose();
+                        break;
+                    default:
+                        engine.ExecuteNonQuery(step[0]);
+                        Thread.Sleep(1000);   // what waits about 500 ms after a statement is written, in a transaction too
+                        break;
+                }
+                (int Objects, int Aces, int Slot) now = Now();
+                Assert.Equal($"{step[0]}: {step[1]}, {step[2]}, {step[3]}",
+                    $"{step[0]}: {now.Objects - before.Objects}, {now.Aces - before.Aces}, {now.Slot - before.Slot}");
+            }
+        }
+        finally
+        {
+            other?.Dispose();
+            database.Dispose();
+        }
+    }
+
     // Once switched on, an ADD COLUMN rewrites MSysObjects' definition page exactly when the table already has a Memo
     // column, whatever column it adds (measured, ACE 16: BIT, LONG and a second MEMO on a Memo table all did; BIT and LONG on
     // an OLE table and on a table with no long-value column did not, nor did adding the first MEMO, and the next ADD COLUMN

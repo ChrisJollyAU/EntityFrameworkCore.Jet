@@ -1017,7 +1017,12 @@ TABLE`: MSysObjects' row count and index counts one higher, MSysACEs' two) go wi
 page: page 2's with the next statement that rewrites it (§7.5) or the next `COMMIT` that writes it, page 3's with the
 next `COMMIT` that writes it, and either at the close — an `INSERT` after the `ROLLBACK` writes page 2 one higher and
 leaves page 3 to the close, an `UPDATE` in place leaves both to the close. The counts of several rollbacks add up:
-after two, a third `CREATE TABLE`'s `COMMIT` writes page 2 three higher and page 3 six. A later statement of the transaction on a table whose
+after two, a third `CREATE TABLE`'s `COMMIT` writes page 2 three higher and page 3 six. A rolled-back `DROP TABLE`
+keeps them one and two lower, a rolled-back `CREATE VIEW` one and two higher, the same way. A nested transaction's
+rollback of a `CREATE TABLE` writes nothing either: the outer `COMMIT` writes both counts, and an outer `ROLLBACK`
+leaves them to the next write of each page. Page 2 held by another user when a statement would write it is left out
+(§7.5) and its count stays for the next write, the close's included; held at the close, the count is lost — page 3's
+is written. A later statement of the transaction on a table whose
 design it has changed takes no table lock of it: an `INSERT` after a `CREATE INDEX` on its table locks its data and
 index pages alone.
 
@@ -1874,8 +1879,8 @@ most two batches: the AutoNumbers drawn, then the maps put right and the countin
 `INSERT` refused at a later row counts the rows it had finished with, and of a row a relationship refused the index
 entries alone; the engine says which rows stand, `JetDatabase.AcceptCounters`). A `ROLLBACK` writes the AutoNumbers
 drawn and no count: what it keeps of MSysObjects' and MSysACEs' counts is carried to the session's next batch that
-writes each page (`TdefCounters.Carry`, §7.4), and is lost with a session that never writes the page again — one whose
-close is refused it. It flushes the file when ACE does: at
+writes each page (`TdefCounters.Carry`, §7.4), and is lost, as ACE's is, with a session whose close is refused the
+page. It flushes the file when ACE does: at
 the first of the channel's 5-second ticks that comes 2 seconds or more after its last batch.
 
 A write the file refuses (§8.6) is tried once with nobody to tell — by the timer, or by another connection while it
