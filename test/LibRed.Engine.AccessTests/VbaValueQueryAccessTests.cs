@@ -120,6 +120,12 @@ public class VbaValueQueryAccessTests(ITestOutputHelper output) : AceQueryParity
         // An aggregate's name too: ſum is no Sum.
         "SELECT ſum(Qty) FROM O",
         "SELECT Max(IsNull(A)) & '' FROM G",
+        // A number written with a leading point, its type and value; after a keyword with no space; after a column or a
+        // parenthesis, where it is no number.
+        "SELECT .5, -.5, .5E-1, .5e2, .0, .00, -.0, 0.0 FROM M WHERE Id = 1",
+        "SELECT VarType(.5), VarType(-.5), VarType(.5E-1), VarType(.5e2), VarType(.0), VarType(.00), VarType(-.0), VarType(0.0) FROM M WHERE Id = 1",
+        "SELECT 7 Mod.5e1, (Not.5) & '', (0 Or.5) & '', (1 And.5) & '', VarType(7 Mod.5e1) FROM M WHERE Id = 1",
+        "SELECT [Qty].5 FROM M WHERE Id = 1", "SELECT (1).5 FROM M WHERE Id = 1",
     ];
 
     [Theory]

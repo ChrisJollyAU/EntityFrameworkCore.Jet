@@ -1612,6 +1612,19 @@ public class CalculatedColumnAccessTests(ITestOutputHelper output)
         ("PIifColWr", DbBoolean,  0, "IIf([Qty]>=0,[Qty],0) = \"7.0\""),          // an IIf returning the column, written text
         ("PColColTx", DbBoolean,  0, "[A] = [Qty]"),                            // a number column beside a text column
         ("PCurEqTxt", DbBoolean,  0, "[Price] = Left(\"1.00005\",7)"),
+        // A number written with a leading point.
+        ("PLeadPt",   DbDouble,   0, ".5*[Qty]"),
+        ("PLeadPtE",  DbDouble,   0, ".5e2+[Qty]"),
+        ("PLeadNeg",  DbDouble,   0, "-.5+[Qty]"),
+        ("PLeadExp",  DbDouble,   0, ".5E-1*[Qty]"),
+        // Text beside a Null: each text, each operator, and text past a Double.
+        ("PTxNSub",   DbDouble,   0, "\"abc\" - [Qty]"),
+        ("PTxNDiv",   DbDouble,   0, "\"abc\" / [Qty]"),
+        ("PTxNAdd",   DbDouble,   0, "\"abc\" + [Qty]"),
+        ("PTxNEmpty", DbDouble,   0, "\"\" * [Qty]"),
+        ("PTxNSpace", DbDouble,   0, "\" \" * [Qty]"),
+        ("PTxNDate",  DbDouble,   0, "\"1/1/2020\" * [Qty]"),
+        ("PTxNBig",   DbDouble,   0, "\"1e400\" * [Qty]"),
     ];
 
     [Fact]
@@ -1755,6 +1768,15 @@ public class CalculatedColumnAccessTests(ITestOutputHelper output)
                 "PAtMinus row 1", "PAtMinus row 2", "PAtMinus row 3", "PAtMinus row 5",
                 "PIifLitTx row 1", "PIifLitTx row 2", "PIifLitTx row 3", "PIifLitTx row 4", "PIifLitTx row 5",
                 "PIifColWr row 3", "PIifColWr row 4",
+                // Text that is not a number beside a number or a Null, under -, / and *: an error on every row, the Null
+                // row too; under + the Null row is Null.
+                "PTxNSub row 1", "PTxNSub row 2", "PTxNSub row 3", "PTxNSub row 4", "PTxNSub row 5",
+                "PTxNDiv row 1", "PTxNDiv row 2", "PTxNDiv row 3", "PTxNDiv row 4", "PTxNDiv row 5",
+                "PTxNAdd row 1", "PTxNAdd row 2", "PTxNAdd row 3", "PTxNAdd row 5",
+                "PTxNEmpty row 1", "PTxNEmpty row 2", "PTxNEmpty row 3", "PTxNEmpty row 4", "PTxNEmpty row 5",
+                "PTxNSpace row 1", "PTxNSpace row 2", "PTxNSpace row 3", "PTxNSpace row 4", "PTxNSpace row 5",
+                "PTxNDate row 1", "PTxNDate row 2", "PTxNDate row 3", "PTxNDate row 4", "PTxNDate row 5",
+                "PTxNBig row 1", "PTxNBig row 2", "PTxNBig row 3", "PTxNBig row 4", "PTxNBig row 5",
             ], aceCannotReadItself);
             // What ACE refuses to write, a Text result whose expression raises an error, pinned the same way: a '$' form
             // over Null, String$ of the empty string, Choose past its arms over Null, and a Boolean plus text that is not

@@ -243,7 +243,13 @@ not fixed-length is refused.
 **ACE compares the stored bytes, not the instant.** An indexed `=` and `ORDER BY` both go by the 42 bytes, so the
 same instant stored at precision 0 and at 7 is two different values to ACE: an `=` seek finds only the one its
 literal encodes to (precision 7), and `ORDER BY` puts a precision-0 value before every precision-7 value of the
-same day. Without an index, `=` and a range over the column fail with *"Internal error"* in ACE. Core indexes
+same day, and an indexed `IN (#…#)` seeks the same way. Without an index, `=`, a range, `BETWEEN` and `IN` against a
+date or a legacy Date/Time column match by the instant, both precisions alike, and a text comparand is read as
+`CDate` reads it, in the regional settings — under en-AU `'3/4/2021 5:06:07'` is 3 April (verified over OLE DB and
+DAO). Two Date/Time Extended values are compared
+by their bytes: `=` between columns, and `IN` over a subquery of the column, match only the same field, and `<`
+between two tables' columns is *"Data type mismatch in criteria expression"*. LibRed's engine compares and orders by
+the instant throughout and refuses a text comparand; these are open differences. Core indexes
 the stored bytes. A scalar seek builds a precision-7 key. A seek using the original field matches its exact
 representation. Core retains the original field when a projected column value is copied directly from
 one row to another. A `TableCursor` with `StoredDateTimes = true` returns the 42 bytes explicitly.
@@ -258,7 +264,10 @@ precision 0, ACE's OLE DB provider stores the 16-byte `DBTIMESTAMP` it converts 
 hour, minute and second as little-endian uint16, the fraction in nanoseconds as a uint32 — followed by 26 zero
 bytes, in place of the text: 2021-03-04 05:06:07 is `E5070300 04000500 06000700 00000000` (verified; the month is
 right on this path, and a fraction is rounded to the second). ACE evaluates nothing over such a value — `Year`,
-`Hour` and the rest fail — though the row's other columns read. Both ASCII forms extend beyond byte 16, where the
+`Hour` and the rest fail — though the row's other columns read. Once the column holds one, every predicate over the
+column fails for the whole query, an `=` or range against a date included: *"Internal error"* over OLE DB, and over
+DAO *"This expression is typed incorrectly"* (*"Internal error"* for `<` against a legacy Date/Time column);
+`ORDER BY` still runs (verified). Both ASCII forms extend beyond byte 16, where the
 struct's padding begins. LibRed reads the date in the struct.
 
 On a column of precision 1 through 7 the same Recordset write stores the ASCII form instead, with day number

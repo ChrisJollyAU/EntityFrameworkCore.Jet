@@ -66,6 +66,9 @@ public class ValidationRuleEnforcementAccessTests(ITestOutputHelper output)
     [InlineData(Long, "T.V: <>5 And <>6", "INSERT INTO T VALUES (5, 0)", "INSERT INTO T VALUES (7, 0)")]
     [InlineData(Long, "T.V: Not In (1, 2)", "INSERT INTO T VALUES (1, 0)", "INSERT INTO T VALUES (3, 0)")]
     [InlineData(Text, "T.V: Not Like 'a%'", "INSERT INTO T VALUES ('ab', 0)", "INSERT INTO T VALUES ('b', 0)")]
+    // A number with a leading point; text beside a Null.
+    [InlineData("CREATE TABLE T (V DOUBLE, W LONG)", "T.V: > .5", "INSERT INTO T VALUES (0.25, 0)", "INSERT INTO T VALUES (1, 0)")]
+    [InlineData(Long, "T: 'abc' * [V] Is Null", "INSERT INTO T VALUES (NULL, 0)", "INSERT INTO T VALUES (1, 0)")]
     // A table's rule.
     [InlineData("CREATE TABLE T (A LONG, B LONG)", "T: [A] < [B] ## A must be below B", "INSERT INTO T VALUES (1, 2)", "INSERT INTO T VALUES (2, 1)", "INSERT INTO T VALUES (NULL, 1)")]
     [InlineData("CREATE TABLE T (A LONG, B LONG)", "T: [A] < [B]", "INSERT INTO T VALUES (2, 1)")]
