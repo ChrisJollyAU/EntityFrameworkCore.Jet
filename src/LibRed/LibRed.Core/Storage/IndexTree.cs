@@ -150,7 +150,7 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// No rebalancing of an underfull leaf, and a stale separator (if the removed entry was a leaf's maximum)
     /// stays a valid upper bound, so later descents still route correctly — matching Access's lazy delete. A
     /// leaf the delete leaves <b>empty</b> is the exception: Access takes it out of the tree, and so does this
-    /// (see <see cref="UnlinkEmptyLeaf"/>).
+    /// (see <see cref="Unlink"/>).
     /// </summary>
     public void RemoveEntry(IndexDef index, object?[] values, RowId rowId)
     {
@@ -178,68 +178,78 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
         // Dropping an entry can only keep or widen what the rest share, so the stored length stays valid. It keeps
         // it down to one entry, and is written even when emptied, before it leaves the tree (measured: a range
         // DELETE leaves a leaf at prefix 3 with one entry, and an emptied one, freed, holding none at prefix 3). An
-        // emptied leaf that stays in the tree is an empty index page, which carries no prefix.
+        // emptied leaf that stays in the tree — only the root does — is an empty index page, which carries no prefix.
         WriteOrThrow(leafPage,
             Build(PageType.LeafIndexPage, page.Previous, page.Next, tail: 0, level: 0, entries,
                 page.Compressed), parsed: entries.Count > 0 ? page : null);
-        if (entries.Count == 0 && !UnlinkEmptyLeaf(index, path, page))
+        if (entries.Count == 0 && !Unlink(index, path, path.Count - 1, page.Previous, page.Next, PageType.LeafIndexPage))
             WriteOrThrow(leafPage, Build(PageType.LeafIndexPage, page.Previous, page.Next, tail: 0, level: 0, entries, 0));
     }
 
     /// <summary>
-    /// Takes a leaf whose last entry has just been removed out of the tree: past it in the leaf chain, its
-    /// separator gone from the parent node, and the page itself back to the allocator — written empty by the caller
-    /// first. Returns false when the leaf has to stay.
+    /// Takes the page at <paramref name="level"/> of <paramref name="path"/> — a leaf whose last entry has just
+    /// been removed, or a node whose last child has just left — out of the tree: past it in its level's sibling
+    /// chain, its pointer gone from the parent node, and the page itself back to the allocator. A leaf is written
+    /// empty by the caller first, a node with its child-tail cleared by the call for the child it lost. Returns
+    /// false for the root, which has to stay.
     /// </summary>
     /// <remarks>
-    /// <para>This is what ACE does. Measured on a two-leaf tree whose low leaf was emptied by a range delete:
-    /// the surviving leaf comes back with <c>prev = 0</c>, the node keeps only its child-tail pointer with no
-    /// separator entries left, and the emptied page is no longer reachable from the root.</para>
-    /// <para>Two shapes keep their empty leaf. A leaf that <b>is</b> the root has nowhere to go — an index with
-    /// no rows is exactly one empty leaf. And a leaf that is its parent's only remaining child cannot be
-    /// unlinked without leaving the parent pointing at nothing, a node shape ACE has not been observed to
-    /// write; an empty leaf is a valid one, so the tree keeps it rather than inventing that.</para>
+    /// <para>This is what ACE does (§10.4d). Measured on a two-leaf tree whose low leaf was emptied by a range
+    /// delete: the surviving leaf comes back with <c>prev = 0</c>, the node keeps only its child-tail pointer with
+    /// no separator entries left — at the prefix it was stored at — and the emptied page is no longer reachable
+    /// from the root.</para>
+    /// <para>A page that is its parent's <b>only</b> remaining child takes the parent with it: the parent is written
+    /// with child-tail 0 and leaves its own parent the same way, its neighbours' links closing over it. When that
+    /// parent is the root, the root has nothing left under it and becomes an empty leaf.</para>
     /// </remarks>
-    private bool UnlinkEmptyLeaf(IndexDef index, List<int> path, ParsedIndexPage leaf)
+    private bool Unlink(IndexDef index, List<int> path, int level, int previous, int next, PageType type)
     {
-        if (path.Count < 2) return false;
+        if (level == 0) return false;
 
-        int leafPage = path[^1];
-        int parentPage = path[^2];
+        int pageNumber = path[level];
+        int parentPage = path[level - 1];
         CheckedPage parent = ReadMutationPage(parentPage, PageType.IntermediateIndexPage);
         (List<Entry> entries, int tail) = Parse(parent);
 
-        int slot = entries.FindIndex(e => e.Trailer == leafPage);
+        bool parentLeaves = false;
+        int slot = entries.FindIndex(e => e.Trailer == pageNumber);
         if (slot >= 0)
         {
             entries.RemoveAt(slot);
         }
-        else if (tail == leafPage)
+        else if (tail == pageNumber && entries.Count > 0)
         {
             // The tail has no key bound of its own, so the last separator's child takes its place and that
-            // separator's key — an upper bound on the leaf now leaving — goes with it.
-            if (entries.Count == 0) return false;
+            // separator's key — an upper bound on the page now leaving — goes with it.
             tail = entries[^1].Trailer;
             entries.RemoveAt(entries.Count - 1);
+        }
+        else if (tail == pageNumber)
+        {
+            // Its only child: the node is written once more with no child at all, as an emptied leaf is written
+            // holding no entry, and then leaves the tree itself (measured).
+            tail = 0;
+            parentLeaves = true;
         }
         else
         {
             throw new InvalidDataException(
-                $"Index '{index.Name}': node {parentPage} does not point at leaf {leafPage}.");
+                $"Index '{index.Name}': node {parentPage} does not point at page {pageNumber}.");
         }
 
-        if (leaf.Previous != 0)
-            SetSiblingLink(leaf.Previous, _channel.Format.IndexNextPageOffset, leaf.Next, PageType.LeafIndexPage);
-        if (leaf.Next != 0)
-            SetSiblingLink(leaf.Next, _channel.Format.IndexPrevPageOffset, leaf.Previous, PageType.LeafIndexPage);
+        if (previous != 0)
+            SetSiblingLink(previous, _channel.Format.IndexNextPageOffset, next, type);
+        if (next != 0)
+            SetSiblingLink(next, _channel.Format.IndexPrevPageOffset, previous, type);
 
-        // Dropping a separator only shrinks the node, so Build never overflows, and the node keeps its prefix
-        // as a leaf does on a delete (see RemoveEntry). A leaf's parent is one level above the leaves by
-        // definition.
-        WriteOrThrow(parentPage, Build(PageType.IntermediateIndexPage, parent.Previous, parent.Next, tail, level: 1,
-            entries, parent.CompressedByteCount));
+        // Dropping a pointer only shrinks the node, so Build never overflows, and the node keeps its prefix as a
+        // leaf does on a delete (see RemoveEntry) — even with no entry left, as ACE stores it.
+        WriteOrThrow(parentPage, Build(PageType.IntermediateIndexPage, parent.Previous, parent.Next, tail,
+            level: path.Count - level, entries, parent.CompressedByteCount));
+        ReleaseIndexPage(index, pageNumber);
 
-        ReleaseIndexPage(index, leafPage);
+        if (parentLeaves && !Unlink(index, path, level - 1, parent.Previous, parent.Next, PageType.IntermediateIndexPage))
+            EmptyRoot(parentPage);
         return true;
     }
 
@@ -265,10 +275,17 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
             foreach (int page in new UsageMap(_channel, _table).PagesInMap(index.UsageMap.Row, index.UsageMap.Page).ToList())
                 if (page != index.RootPage) ReleaseIndexPage(index, page);
 
+        EmptyRoot(index.RootPage);
+    }
+
+    /// <summary>Makes the root an empty leaf over its old entry bytes (§10.4c) — what <see cref="Empty"/> leaves,
+    /// and what a root node becomes when the last page under it leaves the tree (see <see cref="Unlink"/>).</summary>
+    private void EmptyRoot(int rootPage)
+    {
         JetFormatBase format = _channel.Format;
-        byte[] root = _channel.ReadPage(index.RootPage).Span.ToArray();
+        byte[] root = _channel.ReadPage(rootPage).Span.ToArray();
         EmptyLeaf(format, _table.DefinitionPage).AsSpan(0, format.IndexEntryDataOffset).CopyTo(root);
-        _channel.WritePage(index.RootPage, root);
+        _channel.WritePage(rootPage, root);
     }
 
     internal static bool HasNullKey(IndexDef index, object?[] values) =>
@@ -1229,8 +1246,10 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
             start = end;
         }
 
-        if (ranges.Count == 0 && compressed != 0)
-            throw new InvalidDataException($"Empty index page {pageNumber} declares a compressed prefix.");
+        // A node that has lost every separator keeps the prefix it was stored at over its child-tail alone, as ACE
+        // writes it (§10.4d); a leaf in the tree with no entry is stored without one.
+        if (ranges.Count == 0 && compressed != 0 && type == PageType.LeafIndexPage)
+            throw new InvalidDataException($"Empty index leaf {pageNumber} declares a compressed prefix.");
         if (ranges.Count > 0 && compressed > ranges[0].End - ranges[0].Start)
             throw new InvalidDataException(
                 $"Index page {pageNumber} compressed prefix {compressed} exceeds its first entry.");
