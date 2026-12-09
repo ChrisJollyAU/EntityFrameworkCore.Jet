@@ -288,9 +288,9 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
     /// only when its expression is explicitly FALSE; NULL/unknown passes. A row a cascade wrote is refused in ACE's
     /// words for a cascade, and an expression that cannot be evaluated — a division by zero, an overflow, a type
     /// mismatch — with ACE's error for that rather than the evaluator's own.</summary>
-    private void EnforceCheckConstraints(TableDefinition definition, object?[] values, bool cascaded) =>
+    private void EnforceCheckConstraints(TableDefinition definition, object?[] values, bool cascaded, Action<Expression>? reading = null) =>
         Enforce(definition, values, cascaded,
-            [.. definition.CheckConstraints.Select(c => new StoredRule(c.Name, c.Name, definition.Name, null, c.Expression, null))]);
+            [.. definition.CheckConstraints.Select(c => new StoredRule(c.Name, c.Name, definition.Name, null, c.Expression, null))], reading);
 
     /// <summary>Rejects a row written against a column's or the table's <c>ValidationRule</c>: on INSERT every column's,
     /// on UPDATE only those of the columns it writes, and the table's on both, in that order (all verified vs ACE). Called
@@ -333,8 +333,11 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
 
     /// <summary>Rejects <paramref name="values"/> where a rule is explicitly FALSE; NULL/unknown passes. A row a cascade
     /// wrote is refused in ACE's words for a cascade, and an expression that cannot be evaluated — a division by zero, an
-    /// overflow, a type mismatch — with ACE's error for that rather than the evaluator's own (all verified).</summary>
-    private void Enforce(TableDefinition definition, object?[] values, bool cascaded, List<StoredRule> rules)
+    /// overflow, a type mismatch — with ACE's error for that rather than the evaluator's own (all verified).
+    /// <paramref name="reading"/> is handed each rule as it is about to be evaluated, to put into
+    /// <paramref name="values"/> what the rule reads and the caller has not read yet: a failure of it is the rule's.</summary>
+    private void Enforce(TableDefinition definition, object?[] values, bool cascaded, List<StoredRule> rules,
+        Action<Expression>? reading = null)
     {
         if (rules.Count == 0) return;
         // A runner of its own, not the statement's: that one keeps a subquery's answer once it has worked it out, as
@@ -363,6 +366,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             object? holds;
             try
             {
+                reading?.Invoke(parsed);
                 holds = new ExpressionEvaluator(scope, runner, _parameters, _session, kind).Evaluate(parsed);
             }
             catch (Exception e) when (ExpressionEvaluator.IsExpressionError(e))
@@ -865,8 +869,19 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             : (row, relationship) => EnforceReferentialIntegrity(table.Name, row, relationship.Name, changed), Validate);
         stillToWrite?.Remove((table.Definition.DefinitionPage, id));
 
-        // The updated row must still satisfy every CHECK constraint.
-        EnforceCheckConstraints(table.Definition, values, cascaded);
+        // The updated row must still satisfy every CHECK constraint. A long value a CHECK names that the statement
+        // neither set nor read (CompleteRows) is read as that CHECK is evaluated, as ACE reads it: refused by another
+        // user's lock, the error is the CHECK's, naming it (measured, locking.md §6.5).
+        EnforceCheckConstraints(table.Definition, values, cascaded, rule =>
+        {
+            ColumnDef[] without = [.. table.Definition.Columns.Where(c => c.Type is JetDataType.Memo or JetDataType.Ole
+                && !c.IsCalculated && values[c.Index] is null && !changed.Contains(c.Index))];
+            if (without.Length == 0) return;
+            HashSet<string>? names = Planning.ColumnPruning.ReferencedNames(rule, _database.Catalog.Names);
+            int[] unread = [.. without.Where(c => names?.Contains(c.Name) != false).Select(c => c.Index)];
+            if (unread.Length == 0 || table.GetRow(id, table.DecodeOnly(unread)) is not { } read) return;
+            foreach (int column in unread) values[column] = read[column];
+        });
 
         // Parent side, once the row holds its new key: a changed referenced-key column triggers each relationship's
         // ON UPDATE action (CASCADE rewrites the children, NO ACTION rejects if any exist). After the write, so a
@@ -2243,20 +2258,33 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
     /// or recomputes it, without ever reading it — so a row whose result cannot be read, a cached error or one ACE
     /// will not evaluate, can still be updated or deleted, as in ACE.</para>
     /// </summary>
-    private void CompleteRows(List<(RowId Id, object?[] Values)[]> joinRows, List<SourceTable> tables, IEnumerable<int> targets)
+    /// <param name="joinRows">The joined rows.</param>
+    /// <param name="tables">The statement's tables.</param>
+    /// <param name="targets">The tables written, each with the columns an UPDATE's SET names of it, or null for a
+    /// DELETE.</param>
+    private void CompleteRows(List<(RowId Id, object?[] Values)[]> joinRows, List<SourceTable> tables,
+        IReadOnlyDictionary<int, HashSet<int>?> targets)
     {
-        int[] pruned = [.. targets.Distinct().Where(t =>
+        int[] pruned = [.. targets.Keys.Where(t =>
             tables[t].Table is { } table && Planning.ColumnPruning.Mask(table.Definition, _readNames) is not null)];
         if (pruned.Length == 0) return;
         // What the table reads of a row to write it, and what this statement's own rules look at besides
-        // (Table.ReadToWrite): a column that may not be Null, every stored column of a table with a CHECK, and the
-        // columns the statement names.
+        // (Table.ReadToWrite): the columns the statement names. An UPDATE reads no long value for a column that may not
+        // be Null, as ACE's reads none, and one a CHECK names only as that CHECK is evaluated (UpdateRow; measured,
+        // locking.md §6.5). A DELETE reads a column that may not be Null and every stored column of a table with a
+        // CHECK.
         Dictionary<int, bool[]> written = pruned.ToDictionary(ti => ti, ti =>
         {
             Table table = tables[ti].Table!;
+            HashSet<int>? set = targets[ti];
+            // The columns a cascade of this statement may set of a row it is still to write count as set too
+            // (SetChildKey): the table then reads what moving their index entries takes.
+            if (set is not null)
+                foreach (ForeignKey fk in ForeignKeysOf(table.Name).Where(f => f.CascadeUpdate))
+                    set.UnionWith(EndsOf(fk).ChildColumns);
             bool check = table.Definition.CheckConstraints.Count > 0;
-            return table.ReadToWrite(set: null, rules: table.Definition.Columns
-                .Where(c => !c.IsCalculated && (check || !c.IsNullable) || _readNames!.Contains(c.Name))
+            return table.ReadToWrite(set, rules: table.Definition.Columns
+                .Where(c => set is null && !c.IsCalculated && (check || !c.IsNullable) || _readNames!.Contains(c.Name))
                 .Select(c => c.Index));
         });
 
@@ -2265,7 +2293,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             foreach (int ti in pruned)
             {
                 if (IsNullExtended(combo[ti]) || !done.Add(combo[ti].Values)) continue;
-                object?[] full = tables[ti].Table!.GetRow(combo[ti].Id, written[ti])
+                object?[] full = tables[ti].Table!.ReadRowToWrite(combo[ti].Id, targets[ti], written[ti])
                     ?? throw new InvalidOperationException($"Row {combo[ti].Id} of '{tables[ti].Table!.Name}' vanished while it was being read.");
                 Array.Copy(full, combo[ti].Values, full.Length);
             }
@@ -2385,7 +2413,8 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         foreach (int ti in targets.Select(t => t.TableIndex).Distinct()) TargetTable(tables, ti).BeginUpdate(joins: tables.Count > 1);
         List<(RowId Id, object?[] Values)[]> joinRows = JoinRows(
             tables, kinds, ons, groupBases, statement.From, statement.Where, asWritten: statement.From is NamedTable, columns);
-        CompleteRows(joinRows, tables, targets.Select(t => t.TableIndex));
+        CompleteRows(joinRows, tables, targets.GroupBy(t => t.TableIndex)
+            .ToDictionary(g => g.Key, HashSet<int>? (g) => [.. g.Select(t => t.Column.Index)]));
 
         // Apply SETs to the shared value arrays; snapshot each touched row's original bytes on first touch.
         var dirty = new Dictionary<(string, RowId), (Table Table, RowId Id, object?[] Original, object?[] Values)>();
@@ -2552,7 +2581,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
 
         List<(RowId Id, object?[] Values)[]> joinRows = JoinRows(
             tables, kinds, ons, groupBases, statement.From, statement.Where, asWritten: false, columns);
-        CompleteRows(joinRows, tables, [ti]);
+        CompleteRows(joinRows, tables, new Dictionary<int, HashSet<int>?> { [ti] = null });
 
         var deleted = new Dictionary<RowId, object?[]>();
         int withoutRow = 0;

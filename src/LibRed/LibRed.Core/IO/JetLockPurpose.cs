@@ -64,6 +64,12 @@ internal sealed class JetLockPurpose
     public static readonly JetLockPurpose LongValueRead =
         new(exclusive: false, LockAttempts, static _ => JetUserRegistration.CouldNotReadMessage);
 
+    /// <summary>A chained long value a write reads only to key an index entry that holds it — an <c>UPDATE</c> setting
+    /// another column of the index, a <c>DELETE</c> of the row: the same byte; refused with 3709 after one round of
+    /// retries (measured).</summary>
+    public static readonly JetLockPurpose LongValueKey =
+        new(exclusive: false, LockAttempts, static _ => JetUserRegistration.SearchKeyNotFoundMessage);
+
     /// <summary>A chained long value read for the first row of a statement's result, read after the statement
     /// returned: the same byte; refused with 3624 after three rounds of retries, back to back — the one ACE's reader
     /// makes as it opens on its first row and the two of the row's fetch (measured: 63 attempts, about 6.6 s).</summary>

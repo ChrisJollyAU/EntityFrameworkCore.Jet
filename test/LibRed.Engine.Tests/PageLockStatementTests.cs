@@ -1888,6 +1888,120 @@ public class PageLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
+    // An UPDATE reads a chained memo its SET does not name only where a rule of the row needs the value. ACE 16
+    // (measured, the file calls traced, these tables and this statement, row (2, 1, the chained memo), another handle
+    // holding the chain's first page exclusively): with an index on the memo, with the memo NOT NULL, with a calculated
+    // column reading it and with a CHECK that does not name it, UPDATE … SET Tag = 2 takes no lock on the chain and
+    // succeeds at once (1.5 to 19 ms).
+    [Theory]
+    [InlineData("CREATE TABLE MI (Id LONG CONSTRAINT pkMI PRIMARY KEY, Tag LONG, Notes MEMO)", "CREATE INDEX ixMI ON MI (Notes)", "MI")]
+    [InlineData("CREATE TABLE MN (Id LONG CONSTRAINT pkMN PRIMARY KEY, Tag LONG, Notes MEMO NOT NULL)", null, "MN")]
+    [InlineData("CREATE TABLE MK (Id LONG CONSTRAINT pkMK PRIMARY KEY, Tag LONG, Notes MEMO, L LONG AS (Len([Notes])))", null, "MK")]
+    [InlineData("CREATE TABLE MC2 (Id LONG CONSTRAINT pkMC2 PRIMARY KEY, Tag LONG, Notes MEMO, CONSTRAINT ckMC2 CHECK (Tag > 0))", null, "MC2")]
+    public void An_UPDATE_reads_no_chained_memo_it_does_not_set_for_an_index_a_required_column_a_calculated_column_or_another_columns_CHECK(
+        string create, string? index, string table)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery(create);
+        if (index is not null) engine.ExecuteNonQuery(index);
+        engine.ExecuteNonQuery($"INSERT INTO {table} (Id, Tag, Notes) VALUES (2, 1, @p)", new Dictionary<string, object?> { ["@p"] = Chained });
+        TestDatabases.AwaitDeferredWrite(database);
+        int first = Assert.Single(HoldingText(copy.Path, '币'));
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        HoldExclusive(other, first);
+        var wait = Stopwatch.StartNew();
+        Assert.Equal(1, engine.ExecuteNonQuery($"UPDATE {table} SET Tag = 2 WHERE Id = 2"));
+        Assert.True(wait.ElapsedMilliseconds < 1000, $"The UPDATE took {wait.ElapsedMilliseconds} ms.");
+        ReleaseExclusive(other, first);
+        Assert.Equal(2, Convert.ToInt32(engine.ExecuteQuery($"SELECT Tag FROM {table} WHERE Id = 2").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    // Where a statement reads a chained memo it does not set — for a CHECK that names it, or to key an index entry
+    // again — and another user holds the chain's first page exclusively, it fails after one round of retries with the
+    // error of what asked for the value. ACE 16 (measured, the file calls traced, these tables and statements, row
+    // (2, 1, the chained memo)): the CHECK's 3802, naming the first CHECK that names the memo; 3709 for the entry of an
+    // index on (Tag, Notes) an UPDATE of Tag keys again; 3709 for a DELETE of a row whose memo an index has. The row is
+    // left as it was.
+    [Theory]
+    [InlineData("CREATE TABLE MC (Id LONG CONSTRAINT pkMC PRIMARY KEY, Tag LONG, Notes MEMO, CONSTRAINT ckMC CHECK (Len(Notes) > 0))",
+        null, "UPDATE MC SET Tag = 2 WHERE Id = 2", "Error evaluating ckMC CHECK constraint. ckMC")]
+    [InlineData("CREATE TABLE MD (Id LONG CONSTRAINT pkMD PRIMARY KEY, Tag LONG, Notes MEMO, CONSTRAINT ckMD1 CHECK (Tag > 0), CONSTRAINT ckMD2 CHECK (Len(Notes) > 0))",
+        null, "UPDATE MD SET Tag = 2 WHERE Id = 2", "Error evaluating ckMD2 CHECK constraint. ckMD2")]
+    [InlineData("CREATE TABLE MI2 (Id LONG CONSTRAINT pkMI2 PRIMARY KEY, Tag LONG, Notes MEMO)",
+        "CREATE INDEX ixMI2 ON MI2 (Tag, Notes)", "UPDATE MI2 SET Tag = 2 WHERE Id = 2", "The search key was not found in any record.")]
+    [InlineData("CREATE TABLE MI (Id LONG CONSTRAINT pkMI PRIMARY KEY, Tag LONG, Notes MEMO)",
+        "CREATE INDEX ixMI ON MI (Notes)", "DELETE FROM MI WHERE Id = 2", "The search key was not found in any record.")]
+    public void A_chained_memo_read_for_a_CHECK_or_an_index_key_and_refused_fails_with_the_CHECKs_or_the_keys_error(
+        string create, string? index, string statement, string error)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery(create);
+        if (index is not null) engine.ExecuteNonQuery(index);
+        string table = statement.Split(' ')[statement.StartsWith("DELETE", StringComparison.Ordinal) ? 2 : 1];
+        engine.ExecuteNonQuery($"INSERT INTO {table} (Id, Tag, Notes) VALUES (2, 1, @p)", new Dictionary<string, object?> { ["@p"] = Chained });
+        TestDatabases.AwaitDeferredWrite(database);
+        int first = Assert.Single(HoldingText(copy.Path, '币'));
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        HoldExclusive(other, first);
+        var wait = Stopwatch.StartNew();
+        Assert.Equal(error, Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(statement)).Message);
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 3800);
+        ReleaseExclusive(other, first);
+        Assert.Equal("2,1,5000", string.Join(",", engine.ExecuteQuery($"SELECT Id, Tag, Len(Notes) FROM {table}").Rows.Single()));
+    }
+
+    // Where an UPDATE that does not set a memo keys an index entry holding it again, the memo is read and stays. ACE 16
+    // (measured, these tables, rows and statements): the self-referencing TS with an index on (P, Notes), whose second
+    // row's P a cascade sets while the statement is still to write that row, ends as (11, Null, 5, 'root') and
+    // (12, 11, 5, the 5000 characters), found by P = 11; MX with an index on (Tag, Notes) ends as (2, 2, the 5000
+    // characters), found by Tag = 2, and its DELETE leaves no row. The calculated column of MXK is LibRed's own case:
+    // ACE's OLE DB provider writes no row of a table DAO gave such a column.
+    [Fact]
+    public void An_UPDATE_keying_an_index_or_computing_a_column_from_a_memo_it_does_not_set_keeps_the_memo()
+    {
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        var chained = new Dictionary<string, object?> { ["@p"] = Chained };
+        string Rows(string sql) => string.Join(" ; ", engine.ExecuteQuery(sql).Rows.Select(r => string.Join(",", r)));
+
+        engine.ExecuteNonQuery("CREATE TABLE TS (Id LONG CONSTRAINT pkTS PRIMARY KEY, P LONG, Tag LONG, Notes MEMO, CONSTRAINT fkTS FOREIGN KEY (P) REFERENCES TS (Id) ON UPDATE CASCADE)");
+        engine.ExecuteNonQuery("CREATE INDEX ixTS ON TS (P, Notes)");
+        engine.ExecuteNonQuery("INSERT INTO TS (Id, P, Tag, Notes) VALUES (1, NULL, 1, 'root')");
+        engine.ExecuteNonQuery("INSERT INTO TS (Id, P, Tag, Notes) VALUES (2, 1, 1, @p)", chained);
+        Assert.Equal(2, engine.ExecuteNonQuery("UPDATE TS SET Id = Id + 10, Tag = 5"));
+        Assert.Equal("11,,5,4 ; 12,11,5,5000", Rows("SELECT Id, P, Tag, Len(Notes) FROM TS ORDER BY Id"));
+        Assert.Equal("12", Rows("SELECT Id FROM TS WHERE P = 11"));
+
+        engine.ExecuteNonQuery("CREATE TABLE MX (Id LONG CONSTRAINT pkMX PRIMARY KEY, Tag LONG, Notes MEMO)");
+        engine.ExecuteNonQuery("CREATE INDEX ixMX ON MX (Tag, Notes)");
+        engine.ExecuteNonQuery("INSERT INTO MX (Id, Tag, Notes) VALUES (2, 1, @p)", chained);
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE MX SET Tag = 2 WHERE Id = 2"));
+        Assert.Equal("2,2,5000", Rows("SELECT Id, Tag, Len(Notes) FROM MX WHERE Tag = 2"));
+        // Through the Core API, the column that differs not said to be set: the entry is still keyed again.
+        Table mx = database.OpenTable("MX");
+        (RowId id, object?[] row) = mx.Rows().WithIds().Single();
+        row[1] = 3;
+        mx.Update(id, row, new HashSet<int>());
+        Assert.Equal("", Rows("SELECT Id FROM MX WHERE Tag = 2"));
+        Assert.Equal("2,3,5000", Rows("SELECT Id, Tag, Len(Notes) FROM MX WHERE Tag = 3"));
+        Assert.Equal(1, engine.ExecuteNonQuery("DELETE FROM MX WHERE Id = 2"));
+        Assert.Equal("0", Rows("SELECT COUNT(*) FROM MX"));
+
+        engine.ExecuteNonQuery("CREATE TABLE MXK (Id LONG CONSTRAINT pkMXK PRIMARY KEY, Tag LONG, Notes MEMO, L LONG AS (Len([Notes])+[Tag]))");
+        engine.ExecuteNonQuery("INSERT INTO MXK (Id, Tag, Notes) VALUES (2, 1, @p)", chained);
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE MXK SET Tag = 2 WHERE Id = 2"));
+        Assert.Equal("2,5002,5000", Rows("SELECT Tag, L, Len(Notes) FROM MXK"));
+    }
+
     // A writer of a chained memo takes its shared byte on the chain's first page and then the exclusive lock on top of
     // it (measured: DELETE and every UPDATE naming the column lock the user's byte, then the upgrade): refused the
     // upgrade by another user's shared byte, it holds its own byte while it waits.

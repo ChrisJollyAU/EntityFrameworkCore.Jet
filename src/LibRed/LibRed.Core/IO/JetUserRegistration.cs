@@ -67,6 +67,10 @@ internal sealed class JetUserRegistration : IDisposable
     /// page (measured, locking.md §4.2).</summary>
     public const string CouldNotReadMessage = "Could not read the record; currently locked by another user.";
 
+    /// <summary>ACE's error 3709, for a chained long value an index entry is keyed from, refused its shared byte on the
+    /// chain's first page (<see cref="JetLockPurpose.LongValueKey"/>).</summary>
+    public const string SearchKeyNotFoundMessage = "The search key was not found in any record.";
+
     /// <summary>ACE's error 3202, for an <c>UPDATE</c> replacing a chained long value refused the exclusive lock on the
     /// old chain's first page once the retries are spent, and its 3046 — the same text — for a page the database file
     /// itself refuses to have written (<see cref="LockViolation"/>; measured, locking.md §4.2, §8.6).</summary>

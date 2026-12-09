@@ -811,7 +811,14 @@ not the statement read the value first.
   statement on its own; inside an explicit transaction too, where the data and usage-map pages it wrote are held to
   `COMMIT`.
 - The new chain's first page, appended, is not locked. An `UPDATE` naming no long-value column takes no lock on the
-  row's chains, reads none, and goes ahead beside either lock on a chain.
+  row's chains, reads none, and goes ahead beside either lock on a chain — with an index on the column, with the
+  column `NOT NULL`, with a calculated column reading it and with a `CHECK` that does not name it too. It reads the
+  value, under the shared byte, held about 500 ms after the statement, only where it needs it: for a `CHECK` that
+  names the column, evaluated for every row written, and to key again the entry of an index that has the column
+  and a column the `SET` names. Refused there by another user's exclusive lock, after one round: the `CHECK`'s
+  *"Error evaluating \<name\> CHECK constraint. \<name\>"* — **3802**, naming the first `CHECK` that names the column
+  — and the index's *"The search key was not found in any record."* — **3709**. A `DELETE` of a row whose memo an
+  index has fails with 3709 the same, the row left.
 - **Refused.** Against another user's **exclusive** lock on the first page the shared byte is refused, one round,
   and no upgrade is tried: the `UPDATE` fails with **3624**; the `DELETE` waits the round, deletes the row and
   leaves that chain, giving back the row's other chains as usual. Against another user's **shared byte** there the
@@ -1906,7 +1913,6 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | A Core API enumeration under a rollback | DAO recordset under a workspace rollback: not measured | a rollback does not close one begun inside the transaction while an older enumeration of the table is open |
 | Long-value bytes of a result's row | taken at the first fetch of a column of the row; `ExecuteReader` takes the first row's | taken as the row is read (a row carries its values); a query that sorts, groups or joins reads its long values as it reads its table |
 | A refused long-value read | the row is returned with that column failing, and reading goes on | the read of the row fails (3624) and the enumeration ends; a predicate evaluated as rows are read is retried as a row's fetch |
-| An `UPDATE` not naming a long-value column | reads none (where measured) | reads it to hold the row to a `CHECK`, a calculated column, an index on it or `NOT NULL`, under its shared byte |
 | `UPDATE` through a join whose `SET` reads the other table | opens it for writing and locks each joined row's page there | takes its read byte alone |
 | An `UPDATE` of a referenced key | looks for the children before the new entry is placed | after |
 | A row failing two rules | refused by the first index in index order; a `CHECK` before any index | an `UPDATE`'s duplicate key is found before the row is written; a `CHECK` is evaluated after the row is written, its parents' bytes taken first |
@@ -1983,8 +1989,9 @@ Unmeasured, and so not stated as fact above:
   to rows of several child tables locks and in what order; why, inside a transaction, a `DELETE` after one that
   failed took the roots of the parent's indexes with its shared byte and the leaves exclusively.
 - Long values: whether a statement reading one chain twice takes its byte once; which rows' bytes a reader of a
-  query that sorts or joins holds; whether an `UPDATE` reads a long value its `SET` does not name when a validation
-  rule or an index reads the column; what an `UPDATE` replacing a chained value does with its other pages, and what
+  query that sorts or joins holds; whether an `UPDATE` reads a long value its `SET` does not name when a field's or
+  the table's validation rule reads the column, or to compute again a calculated column that reads it and a column
+  the `SET` names; what an `UPDATE` replacing a chained value does with its other pages, and what
   an `UPDATE` refused 3202 leaves; what a read meets when another user's `DELETE` or `UPDATE` has freed the chain and
   the pages have been reused; what an `UPDATE` that recomputes a calculated column whose result is a chained long
   value locks, and what it does beside another user's byte on the chain's first page.

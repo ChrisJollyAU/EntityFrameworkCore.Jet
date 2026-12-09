@@ -324,39 +324,67 @@ public sealed class Table
     private bool[] StoredColumns => field ??= DecodeOnly(Definition.Columns.Where(c => !c.IsCalculated).Select(c => c.Index));
 
     /// <summary>What rewriting a row that sets <paramref name="set"/>, or deleting one (null), reads of it:
-    /// <see cref="StoredColumns"/> without the Memo and OLE columns it does not set, unless an index has them or the
-    /// table has a calculated column, whose expression may read them. ACE's
-    /// <c>UPDATE</c> reads no long value its <c>SET</c> does not name, and its <c>DELETE</c> none it cannot lock: beside
-    /// another user's lock on a chain's first page the one goes ahead at once and the other deletes the row and leaves
-    /// the chain (measured, locking.md §6.5).</summary>
+    /// <see cref="StoredColumns"/> without the Memo and OLE columns it has no use for. ACE's <c>UPDATE</c> reads a long
+    /// value its <c>SET</c> does not name only to key an index entry again or for a rule that names it, and its
+    /// <c>DELETE</c> none it cannot lock: beside another user's lock on a chain's first page an <c>UPDATE</c> of a table
+    /// with an index on the memo, or with a calculated column reading it, goes ahead at once when it sets no other column
+    /// of that index or expression, and a <c>DELETE</c> deletes the row and leaves the chain (measured, locking.md
+    /// §6.5).</summary>
     /// <param name="set">The columns the rewrite sets, or null for a delete.</param>
     /// <param name="rules">The columns the caller reads besides, to hold the row to rules of its own that the table
-    /// does not check — a statement's <c>CHECK</c>s and required columns, and the columns it names: read whatever
-    /// they are.</param>
+    /// does not check — a statement's <c>CHECK</c>s, and the columns it names: read whatever they are.</param>
     internal bool[] ReadToWrite(IReadOnlySet<int>? set, IEnumerable<int>? rules = null)
     {
-        _unsetLongValues ??= Definition.Columns.Any(c => c.IsCalculated) ? [] : [.. Definition.Columns
-            .Where(c => c.Type is JetDataType.Memo or JetDataType.Ole
-                && !Definition.Indexes.Concat(Definition.RealIndexes).Any(i => i.Columns.Any(k => k.Column.Index == c.Index)))
-            .Select(c => c.Index)];
-        bool[] read = _unsetLongValues.Length == 0 ? StoredColumns
-            : set is null || !_unsetLongValues.Any(set.Contains) ? _storedButLongValues ??= Without(StoredColumns, _unsetLongValues)
-            : Without(StoredColumns, [.. _unsetLongValues.Where(c => !set.Contains(c))]);
+        // A delete removes every index entry, and reads every long value of a table with a calculated column.
+        bool calculated = set is null && Definition.Columns.Any(c => c.IsCalculated);
+        int[] unread = LongValues.Length == 0 ? [] : [.. LongValues.Where(c => set is null ? !calculated && c.Keyed.Count == 0
+            : !set.Contains(c.Column) && !c.Keyed.Overlaps(set) && !c.Computed.Overlaps(set)).Select(c => c.Column)];
+        bool[] read = unread.Length == 0 ? StoredColumns
+            : unread.Length == LongValues.Length ? _storedButLongValues ??= Without(StoredColumns, unread)
+            : Without(StoredColumns, unread);
         if (rules is null) return read;
         read = (bool[])read.Clone();
         foreach (int column in rules) read[column] = true;
         return read;
-
-        static bool[] Without(bool[] mask, int[] columns)
-        {
-            bool[] without = (bool[])mask.Clone();
-            foreach (int column in columns) without[column] = false;
-            return without;
-        }
     }
 
-    private int[]? _unsetLongValues;
+    private static bool[] Without(bool[] mask, int[] columns)
+    {
+        bool[] without = (bool[])mask.Clone();
+        foreach (int column in columns) without[column] = false;
+        return without;
+    }
+
+    // The stored Memo and OLE columns, each with the columns that, set, have a rewrite read it though it does not set
+    // it: those of each index that has it, whose entry is keyed again (Keyed), and those each calculated column
+    // reading it reads, which is computed again (Computed).
+    private (int Column, HashSet<int> Keyed, HashSet<int> Computed)[] LongValues => field ??= [.. Definition.Columns
+        .Where(c => !c.IsCalculated && c.Type is JetDataType.Memo or JetDataType.Ole)
+        .Select(c => (c.Index,
+            (HashSet<int>)[.. Definition.Indexes.Concat(Definition.RealIndexes).Where(i => i.Columns.Any(k => k.Column.Index == c.Index))
+                .SelectMany(i => i.Columns.Select(k => k.Column.Index))],
+            (HashSet<int>)[.. Definition.Columns.Where(k => k.IsCalculated).Select(k => CalculatedValue.ReferencedIndexes(k, Definition.Columns))
+                .Where(reads => reads.Contains(c.Index)).SelectMany(reads => reads)]))];
+
     private bool[]? _storedButLongValues;
+
+    /// <summary>The row at <paramref name="id"/> as a rewrite of it setting <paramref name="set"/>, or a delete (null),
+    /// reads it: the columns of <paramref name="read"/> (<see cref="ReadToWrite"/>), or null if the slot is empty. A
+    /// long value it reads only to key an index entry again, or to remove it, is read on a key's terms
+    /// (<see cref="ConnectionLocks.ReadingForKey"/>): beside another user's lock on the chain's first page ACE's
+    /// <c>UPDATE</c> setting another column of the index, and its <c>DELETE</c>, fail with 3709 (measured, locking.md
+    /// §6.5).</summary>
+    internal object?[]? ReadRowToWrite(RowId id, IReadOnlySet<int>? set, bool[] read, bool toWrite = false)
+    {
+        using OpenResult? held = toWrite ? null : LockForRead();   // a write of the row holds the table already
+        int[] keys = LongValues.Length == 0 ? [] : [.. LongValues.Where(c => read[c.Column]
+            && (set is null ? c.Keyed.Count > 0 : !set.Contains(c.Column) && c.Keyed.Overlaps(set))).Select(c => c.Column)];
+        if (keys.Length == 0) return GetRow(id, SeekDecoder(read), toWrite);
+        if (GetRow(id, NewDecoder(Without(read, keys)), toWrite) is not { } row) return null;
+        object?[] keyed = Channel.Locks.ReadingForKey(() => GetRow(id, NewDecoder(DecodeOnly(keys)), toWrite))!;
+        foreach (int column in keys) row[column] = keyed[column];
+        return row;
+    }
 
     /// <summary>Rewrites the row at <paramref name="id"/> in place with new values (row id preserved).
     /// <paramref name="setColumns"/> are the columns the caller sets — an <c>UPDATE</c>'s are those its <c>SET</c>
@@ -384,17 +412,26 @@ public sealed class Table
         Write(() =>
         {
             Channel.CatalogRewrite.RowUpdated();
-            bool[] stored = ReadToWrite(setColumns);
             // The row's page is locked before the row is read: the entries its indexes hold are those of the row as
             // the file has it under the lock.
             Channel.LockForUpdate(id.Page);
-            object?[] original = GetRow(id, SeekDecoder(stored), toWrite: true) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
             var set = new HashSet<int>(setColumns);
-            for (int i = 0; i < values.Length; i++)
-                if (i < stored.Length && !stored[i]) continue;   // a calculated result, a long value not set: never read
-                else if (original[i] is byte[] oldBytes && values[i] is byte[] newBytes
-                    ? !oldBytes.AsSpan().SequenceEqual(newBytes) : !Equals(original[i], values[i]))
-                    set.Add(i);
+            object?[] original;
+            // Read again where a column found to differ is one that has the rewrite read a long value besides.
+            for (bool[] stored = ReadToWrite(set); ;)
+            {
+                original = ReadRowToWrite(id, set, stored, toWrite: true) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
+                int known = set.Count;
+                for (int i = 0; i < values.Length; i++)
+                    if (i < stored.Length && !stored[i]) continue;   // a calculated result, a long value not set: never read
+                    else if (original[i] is byte[] oldBytes && values[i] is byte[] newBytes
+                        ? !oldBytes.AsSpan().SequenceEqual(newBytes) : !Equals(original[i], values[i]))
+                        set.Add(i);
+                if (set.Count == known) break;
+                bool[] again = ReadToWrite(set);
+                if (again.AsSpan().SequenceEqual(stored)) break;
+                stored = again;
+            }
 
             var writer = new RowInserter(Channel, Definition, _databaseCollation);
             writer.Update(id, values, set, _updateBuffer ??= new byte[Channel.Format.PageSize], validate: validate);
@@ -437,7 +474,7 @@ public sealed class Table
         Write(() =>
         {
             Channel.LockForUpdate(id.Page);   // before the row is read (Update)
-            object?[] values = GetRow(id, SeekDecoder(ReadToWrite(null)), toWrite: true) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
+            object?[] values = ReadRowToWrite(id, null, ReadToWrite(null), toWrite: true) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
             // Only a table with a complex column has values elsewhere to remove, so only it asks MSysComplexColumns:
             // on a file whose registry is damaged, ACE deletes from any other table as usual (measured).
             IEnumerable<ComplexColumn> complexColumns = Definition.Columns.Any(c => c.Type == JetDataType.Complex)

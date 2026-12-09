@@ -459,12 +459,25 @@ internal sealed class ConnectionLocks(PageChannel channel, LockLedger ledger, bo
     /// included.</remarks>
     internal T ReadLongValue<T>(int firstPage, OpenResult? cover, Func<T> read)
     {
-        JetLockPurpose purpose = channel.Statement is not null || cover is not { OfStatement: true } ? JetLockPurpose.LongValueRead
+        JetLockPurpose purpose = _readingForKey ? JetLockPurpose.LongValueKey
+            : channel.Statement is not null || cover is not { OfStatement: true } ? JetLockPurpose.LongValueRead
             : cover.OnFirstRow ? JetLockPurpose.LongValueFirstRow : JetLockPurpose.LongValueLaterRow;
         LockPage(firstPage, purpose, out bool alone);
         if (!alone || cover is not null && KeepForRow(cover, firstPage)) return read();
         try { return read(); }
         finally { UnlockPage(firstPage, exclusive: false); }
+    }
+
+    // Whether the long values read now are read to key an index entry (ReadingForKey).
+    private bool _readingForKey;
+
+    /// <summary>Runs <paramref name="read"/>, a read of the long values of a row that a write makes only to key an index
+    /// entry holding them: each chained one is read on a key's terms (<see cref="JetLockPurpose.LongValueKey"/>).</summary>
+    internal T ReadingForKey<T>(Func<T> read)
+    {
+        _readingForKey = true;
+        try { return read(); }
+        finally { _readingForKey = false; }
     }
 
     /// <summary>Lets go of a page lock <see cref="LockPage"/> left to its caller: the shared byte, or a writer's exclusive
