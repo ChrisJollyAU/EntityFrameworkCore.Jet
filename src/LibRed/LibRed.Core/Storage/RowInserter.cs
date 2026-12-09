@@ -2,6 +2,7 @@ using LibRed.Catalog;
 using LibRed.Formats;
 using LibRed.IO;
 using LibRed.Pages;
+using LibRed.Storage.Types;
 using System.Buffers;
 using System.Globalization;
 using System.Text;
@@ -62,13 +63,22 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         byte[] tdef = _channel.ReadPageShared(_table.DefinitionPage).Span.ToArray();
         bool[]? generatedAutoNumbers = AssignAutoNumbers(format, values, tdef);
 
-        // From here the row exists in two forms, and they are two ARRAYS. `values` stays as the caller gave
-        // it — the logical row — and `storage` is the copy long values are materialised into, where a memo
+        // From here the row exists in two forms. `values` is the logical row, including the actual stored
+        // timestamp for a constraint check. `storage` is the copy long values are materialised into, where a memo
         // becomes the 12-byte descriptor naming its pages. Everything that needs the value reads `values`
         // (index keys — a Memo is indexable, on the collation key of its first 255 characters — and
         // calculated expressions); only the encoder reads `storage`. See ToStorageValues.
         bool calculated = HasCalculatedColumns;
         object?[] storage = ToStorageValues(values);
+        foreach (ColumnDef column in _table.Columns)
+        {
+            int i = column.Index;
+            if (column.Type != JetDataType.DateTimeExtended || column.IsCalculated || values[i] is not { } value) continue;
+            byte[] field = JetTypeCodec.EncodeExtendedDateTime(value);
+            storage[i] = field;
+            if (validate is not null || reference is not null)
+                values[i] = JetTypeCodec.ProjectExtendedDateTime(field);
+        }
 
         // Checked once the long values are on their pages, as ACE checks a Required column, a ValidationRule and an
         // index that disallows Null: the pages a refused row took stay held for the rest of the session (measured).
@@ -123,8 +133,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// <c>written</c> are the columns the statement writes besides those it changes (see
     /// <see cref="Table.Update(RowId, object?[], IReadOnlySet{int}, IReadOnlySet{int}?)"/>); null for none.
     /// </summary>
-    public void Update(RowId id, object?[] values, IReadOnlySet<int> changedColumns, byte[]? buffer = null,
-        IReadOnlySet<int>? written = null, Action<object?[]>? validate = null)
+    public object?[] Update(RowId id, object?[] values, HashSet<int> changedColumns, byte[]? buffer = null,
+        IReadOnlySet<int>? written = null, Action<object?[]>? validate = null, bool copyDateTimes = false)
     {
         // An update is several writes — the old long values are freed, the new ones materialised onto pages,
         // then the row itself — and the row is the last of them, so it is the last thing that can fail (a
@@ -138,10 +148,11 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         try
         {
             // A changed column is always written, whatever the caller named.
-            UpdateCore(id, values, changedColumns, buffer,
+            object?[] keys = UpdateCore(id, values, changedColumns, buffer,
                 written is null || changedColumns.IsSubsetOf(written) ? written ?? changedColumns : new HashSet<int>(written.Concat(changedColumns)),
-                validate);
+                validate, copyDateTimes);
             if (ownTransaction) _channel.CommitTransaction(flush: false);
+            return keys;
         }
         catch when (ownTransaction)
         {
@@ -150,16 +161,15 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         }
     }
 
-    private void UpdateCore(RowId id, object?[] values, IReadOnlySet<int> changedColumns, byte[]? buffer,
-        IReadOnlySet<int> written, Action<object?[]>? validate)
+    private object?[] UpdateCore(RowId id, object?[] values, HashSet<int> changedColumns, byte[]? buffer,
+        IReadOnlySet<int> written, Action<object?[]>? validate, bool copyDateTimes)
     {
         JetFormatBase format = _channel.Format;
         RejectExplicitCalculatedValues(values, changedColumns);
         WrapBytes(values);
 
-        // Two arrays, as on the insert path: `values` stays the logical row the caller gave, and `storage` is
-        // where the long values become descriptors. The caller keeps the values it passed — an index entry
-        // this update moves has to be keyed off them, and a descriptor is not a key.
+        // As on insert, keep logical values available to validators and the caller. Only the storage
+        // array holds long-value descriptors. A timestamp's exact field also goes into its index key.
         object?[] storage = (object?[])values.Clone();
 
         // Long-value (memo/OLE) columns: keep the on-disk descriptor of a column the statement does not write verbatim
@@ -173,8 +183,27 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         var oldDescriptors = RowCodec.LongValueDescriptors(_table.Columns, oldLayout, oldRow);
         var oldCalculated = RowCodec.CalculatedSlots(_table.Columns, oldLayout, oldRow);
         var replaced = new List<(ColumnDef Column, byte[] Descriptor)>();
+        object?[]? keys = null;
         foreach (ColumnDef column in _table.Columns)
         {
+            if (column.Type == JetDataType.DateTimeExtended && !column.IsCalculated)
+            {
+                int i = column.Index;
+                byte[]? field;
+                if (written.Contains(i))
+                {
+                    object? value = values[i];
+                    field = value is null ? null : JetTypeCodec.EncodeExtendedDateTime(value, copyDateTimes ? null : column.Scale);
+                }
+                else
+                    field = oldLayout.IsPresent(column.ColumnId) ? oldLayout.Field(column).ToArray() : null;
+
+                keys ??= (object?[])values.Clone();
+                keys[i] = storage[i] = field;
+                if (validate is not null && field is not null)
+                    values[i] = JetTypeCodec.ProjectExtendedDateTime(field);
+                continue;
+            }
             if (column.Type is not (JetDataType.Memo or JetDataType.Ole)) continue;
             if (!oldDescriptors.TryGetValue(column.Index, out byte[]? oldDescriptor)) continue; // old value was null
             if (written.Contains(column.Index)) replaced.Add((column, oldDescriptor));
@@ -215,13 +244,12 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         // Checked once the new long values are on their pages, as on the insert path (see Insert).
         validate?.Invoke(values);
         EnforceNonNullKeys(values, changedColumns);
-        EnforceUniqueIndexes(values, id.Packed, changedColumns);
+        EnforceUniqueIndexes(keys ?? values, id.Packed, changedColumns);
         // A chain goes back at once; a single-page value's page this empties is held, as a delete holds it (measured).
         foreach ((ColumnDef column, byte[] descriptor) in replaced)
             FreeLongValue(column, descriptor, releaseAtClose: true);
         foreach (int page in unwritten) _channel.Allocator.Free(page);
 
-        PageBuffer srcPage = _channel.ReadPageShared(id.Page);
         // Written over the old row, as ACE writes it: its fixed bytes, its dropped columns' chunks and their bits
         // stay wherever the new values do not land.
         var encoder = new RowCodec(_table.Columns, format,
@@ -229,42 +257,9 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         byte[] record = encoder.Encode(storage, preservedCalculated, HasCalculatedColumns ? values : null, oldLayout,
             UpdateSlack(oldLayout, changedColumns), buffer, written);
 
-        // Here as well as on the insert path, and before the in-place rewrite rather than beside the
-        // page-search: a row that grows past the cap but still fits its current page is rewritten where it
-        // lies and never reaches the search, so guarding only there let an UPDATE produce exactly the
-        // unreadable row an INSERT was stopped from producing.
-        EnsureRecordFits(format, record);
-
-        // The row is left in the statement's buffer for the next one built over it — only once it is known to fit,
-        // since one grown past the page does not fit the buffer either.
+        RewriteRowRaw(id, record);
         if (buffer is not null) record.CopyTo(buffer, 0);
-
-        if (DataPage.ReadSlot(srcPage.Span, format, id.Row).Flags.HasFlag(RowSlotFlags.Overflow))
-        {
-            // This slot is a forward record pointer to the real (relocated) row; rewrite it on its target page
-            // (which keeps its hidden "deleted" flag).
-            DataPage.TryReadRow(srcPage, format, id.Row,
-                out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
-            DataPage.RelocatedRow target = DataPage.ResolveRelocation(
-                _channel, _table.DefinitionPage, sourceSlot, sourceBytes);
-            if (TryRewriteRowInPlace(target.Buffer.PageNumber, target.RowNumber, record)) return;
-
-            // It has outgrown the page it was moved to as well, so it moves again. The old hidden row is
-            // reclaimed first — through the same path a delete uses, and while the source slot still points at
-            // it — and the pointer is then re-aimed, exactly as the first move wrote it. Nothing else changes:
-            // the row keeps its id, so every index entry still names it.
-            ReclaimRelocationTarget(format, target);
-            Relocate(format, id, record);
-            return;
-        }
-
-        // Normal row: rewrite in place if it still fits its page (row id preserved).
-        if (TryRewriteRowInPlace(id.Page, id.Row, record)) return;
-
-        // It no longer fits: relocate the row to another page as a hidden ("deleted") record, and turn this
-        // slot into a 4-byte forward pointer (row id preserved, so index entries stay valid) — Access's own
-        // overflow mechanism, verified against ACE.
-        Relocate(format, id, record);
+        return keys ?? values;
     }
 
     /// <summary>The slack a new record keeps (spec §5): ACE writes the statement's values over the all-defaults
@@ -409,7 +404,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         // Which real indexes this row was the LAST holder of a key for. Asked before the row goes, and with
         // the row itself excluded, so the answer is "does another row still carry this key" either way —
         // the caller may or may not have removed this row's entries yet.
-        HashSet<int> lastKeyLost = IndexesLosingTheirLastKey(format, rowBytes, id);
+        HashSet<int> lastKeyLost = IndexesLosingTheirLastKey(format, rowBytes, id, out HashSet<int> leftOut);
         foreach (ColumnDef column in _table.Columns)
             if ((column.Type is JetDataType.Memo or JetDataType.Ole || column.HasLongValueMap)
                 && oldDescriptors.TryGetValue(column.Index, out byte[]? d))
@@ -474,8 +469,12 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
             // Customer): an index reading total 6 and unique 7 over twelve rows of distinct keys ends 0 and 0 in ACE;
             // the sixth delete takes the total to 0 and the unique count with it, and the six after it touch nothing.
             // Its sibling at total 0 and unique 13 stayed 0 and 13.
+            //
+            // An IGNORE NULL index the row is left out of never counted it, so the delete leaves that pair alone too
+            // (measured: deleting the one row with a Null key of six held keys, 6 and 6 stay 6 and 6, then 5 and 5).
             foreach (IndexDef index in _table.Indexes.GroupBy(i => i.RealIndexOrdinal).Select(g => g.First()))
             {
+                if (leftOut.Contains(index.RealIndexOrdinal)) continue;
                 (int total, int unique) = TableDefinition.ReadIndexCounts(tdef, format, index.RealIndexOrdinal);
                 if (total == 0) continue;
                 TableDefinition.WriteIndexCounts(tdef, format, index.RealIndexOrdinal, total - 1,
@@ -558,11 +557,13 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// <summary>
     /// The real-index ordinals for which the row at <paramref name="id"/> holds the only copy of its key, so
     /// removing the row also removes a distinct key. An index the row is excluded from (IgnoreNulls with an
-    /// all-null key) never counted it, so it is never counted down either — the mirror of the insert side.
+    /// all-null key) never counted it, so it is never counted down either — the mirror of the insert side; those
+    /// real indexes come back in <paramref name="leftOut"/>.
     /// </summary>
-    private HashSet<int> IndexesLosingTheirLastKey(JetFormatBase format, byte[] rowBytes, RowId id)
+    private HashSet<int> IndexesLosingTheirLastKey(JetFormatBase format, byte[] rowBytes, RowId id, out HashSet<int> leftOut)
     {
         var lost = new HashSet<int>();
+        leftOut = [];
         if (_table.Indexes.Count == 0) return lost;
 
         // With a long-value reader, because these values are handed to the index key encoder: a Memo column IS
@@ -570,12 +571,16 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         // encoder's text path casts to string and dies on. A decode that feeds a key needs the value the
         // column holds, not the pointer to it.
         object?[] values = new RowCodec(_table.Columns, format, _table.VariableColumnCount,
-            columnIdHighWater: _table.ColumnIdHighWater, longValues: new LongValueStore(_channel)).Decode(rowBytes);
+            columnIdHighWater: _table.ColumnIdHighWater, longValues: new LongValueStore(_channel)) { StoredDateTimes = true }.Decode(rowBytes);
         var writer = new IndexTree(_channel, _table);
         foreach (IndexDef index in _table.Indexes.GroupBy(i => i.RealIndexOrdinal).Select(g => g.First()))
         {
             if (index.RootPage <= 0) continue;
-            if (IndexTree.LeavesOut(index, values)) continue;
+            if (IndexTree.LeavesOut(index, values))
+            {
+                leftOut.Add(index.RealIndexOrdinal);
+                continue;
+            }
             if (!writer.KeyExists(index, values, id.Packed))
                 lost.Add(index.RealIndexOrdinal);
         }
@@ -685,23 +690,21 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     {
         JetFormatBase format = _channel.Format;
 
-        // The third entry point that writes a row, and the one most likely to cross the cap: its caller is
-        // the in-place ALTER re-lay, which by design makes rows LONGER — the retyped column is appended and
-        // its old slot left as dead space. The record arrives pre-built (BuildRelaidRecord → AssembleRow),
-        // so it never passes through RowCodec.Encode or either guarded entry point.
+        // Check even when this record still fits its page: both UPDATE and an ALTER that appends a
+        // retyped slot can grow a record past the format limit without forcing relocation.
         EnsureRecordFits(format, record);
 
-        byte[] srcPage = _channel.ReadPageShared(id.Page).Span.ToArray();
-        if (DataPage.ReadSlot(srcPage, format, id.Row).Flags.HasFlag(RowSlotFlags.Overflow))
+        PageBuffer srcPage = _channel.ReadPageShared(id.Page);
+        if (DataPage.ReadSlot(srcPage.Span, format, id.Row).Flags.HasFlag(RowSlotFlags.Overflow))
         {
-            DataPage.TryReadRow(new PageBuffer(srcPage, id.Page), format, id.Row,
+            DataPage.TryReadRow(srcPage, format, id.Row,
                 out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
             DataPage.RelocatedRow target = DataPage.ResolveRelocation(
                 _channel, _table.DefinitionPage, sourceSlot, sourceBytes);
             if (TryRewriteRowInPlace(target.Buffer.PageNumber, target.RowNumber, record)) return;
 
             // Outgrown its new page as well, so it moves again — the old hidden row reclaimed while the
-            // pointer still names it, then the pointer re-aimed. See Update, which does the same.
+            // pointer still names it, then the pointer re-aimed.
             ReclaimRelocationTarget(format, target);
             Relocate(format, id, record);
             return;
@@ -852,15 +855,19 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
 
     /// <summary>Rejects the insert if a primary-key or WITH DISALLOW NULL index would get a Null in any of its
     /// columns — ACE refuses it on every write, not only when the index is built (verified).</summary>
-    private void EnforceNonNullKeys(object?[] values, IReadOnlySet<int>? changedColumns = null)
+    private void EnforceNonNullKeys(object?[] values, HashSet<int>? changedColumns = null)
     {
         foreach (IndexDef index in _table.Indexes.Where(i => (i.IsPrimaryKey || i.Required) && i.RootPage > 0))
         {
             if (changedColumns is not null && !index.Columns.Any(c => changedColumns.Contains(c.Column.Index))) continue;
             if (index.Columns.FirstOrDefault(c => values[c.Column.Index] is null or DBNull).Column is { } nullColumn)
+            {
+                // An update's refusal keeps the key moves it counted (see Table.UpdateRow).
+                if (changedColumns is not null) _channel.AcceptCounters();
                 throw new InvalidOperationException(
                     $"Index or primary key cannot contain a Null value: column '{nullColumn.Name}' of "
                     + $"'{_table.Name}' is Null, and index '{index.Name}' does not allow it.");
+            }
         }
     }
 
@@ -868,7 +875,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// null in any of a unique index's columns is skipped — Jet treats nulls as distinct, so a unique index
     /// allows multiple nulls (verified vs ACE). An insert's runs once its row is written, before its index entries,
     /// as ACE's does; the statement's transaction undoes the row.</summary>
-    private void EnforceUniqueIndexes(object?[] values, int? excludePointer = null, IReadOnlySet<int>? changedColumns = null)
+    private void EnforceUniqueIndexes(object?[] values, int? excludePointer = null, HashSet<int>? changedColumns = null)
     {
         IndexTree? writer = null;
         foreach (IndexDef index in _table.RealIndexes.Where(i => i.IsUnique))
@@ -1131,7 +1138,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// <para>On INSERT the test is a value in the slot, because nothing else would put one there. On UPDATE
     /// it has to be <paramref name="changedColumns"/> — callers hand back the whole row they just read, so
     /// the slot legitimately still holds the cached value and its presence means nothing.</para></summary>
-    private void RejectExplicitCalculatedValues(object?[] values, IReadOnlySet<int>? changedColumns)
+    private void RejectExplicitCalculatedValues(object?[] values, HashSet<int>? changedColumns)
     {
         foreach (ColumnDef column in _table.Columns)
         {

@@ -1,6 +1,7 @@
 namespace LibRed.Catalog;
 
-/// <summary>A column to create: its name, type, and (for fixed/text) byte length.</summary>
+/// <summary>A column to create: its name, type, and (for fixed/text) byte length. An omitted scale
+/// selects seven places for Date/Time Extended and zero for other types.</summary>
 // AutoNumber (COUNTER) seed and increment — the first generated id is Seed, then +Increment each row.
 // Default 1/1 (a plain COUNTER). Stored in the TDEF header: last-value 0x14 = Seed-Increment, 0x18 = Increment.
 // An explicit column id, else the column's position is used. Access's own catalog tables declare their
@@ -26,7 +27,7 @@ public sealed record ColumnSpec(
     bool IsFixedLength,
     bool IsAutoNumber = false,
     byte Precision = 0,
-    byte Scale = 0,
+    byte? Scale = null,
     bool IsNullable = true,
     int Seed = 1,
     int Increment = 1,

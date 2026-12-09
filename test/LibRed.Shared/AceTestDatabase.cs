@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data.OleDb;
+using System.Linq;
 using System.Threading;
 
 namespace LibRed.Tests.Shared;
@@ -57,6 +58,14 @@ internal static class AceTestDatabase
         }
 
         throw new InvalidOperationException("No Microsoft ACE OLE DB provider could open the test database.", last);
+    }
+
+    /// <summary>Each real index of <paramref name="table"/> as <c>name:unique entry count</c> — the statistic ACE and
+    /// LibRed each keep as writes come and go — read from the closed file at <paramref name="path"/>.</summary>
+    public static string[] IndexCounts(string path, string table)
+    {
+        using var db = LibRed.JetDatabase.Open(path);
+        return [.. db.OpenTable(table).Definition.RealIndexes.Select(i => $"{i.Name}:{i.UniqueEntryCount}")];
     }
 
     /// <summary>

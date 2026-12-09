@@ -2,10 +2,13 @@ using EntityFrameworkCore.Jet.Data;
 using LibRed.Catalog;
 using LibRed.Formats;
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace LibRed.Storage.Types;
+
+internal enum DateTimeProjection { Scalar, RowValue, StoredBytes }
 
 /// <summary>
 /// Decodes and encodes individual column values in their on-disk byte representation. Centralises
@@ -27,7 +30,8 @@ public static class JetTypeCodec
     // Keep type dispatch and width validation in the row decoder's hot loop. The ordinary inlining
     // budget otherwise leaves a call per value and prevents the JIT optimising the surrounding branches.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static object? Decode(ColumnDef column, JetDataType type, ReadOnlySpan<byte> value)
+    internal static object? Decode(ColumnDef column, JetDataType type, ReadOnlySpan<byte> value,
+        DateTimeProjection dateTimes = DateTimeProjection.Scalar)
     {
         int expectedLength = type switch
         {
@@ -71,7 +75,7 @@ public static class JetTypeCodec
                     ? date
                     : throw new InvalidDataException($"Column '{column.Name}' holds {serial}, which is not a date.");
             case JetDataType.DateTimeExtended: // ACE 17 DATETIME2
-                return DecodeExtendedDateTime(value);
+                return ProjectExtendedDateTime(value, dateTimes);
             case JetDataType.Currency:
                 return CurrencyFromScaled(BinaryPrimitives.ReadInt64LittleEndian(value));
             case JetDataType.Guid:
@@ -94,6 +98,8 @@ public static class JetTypeCodec
         }
     }
 
+    private enum ExtendedDateTimeForm { PrecisionSeven, OtherText, Timestamp }
+
     /// <summary>
     /// Decodes an ACE 17 DATETIME2 value: a fixed 42-byte ASCII string
     /// "&lt;day&gt;:&lt;time&gt;:&lt;precision&gt;" where <c>day</c> is the .NET day number and
@@ -101,46 +107,100 @@ public static class JetTypeCodec
     /// seconds at 0. Both are zero-padded to 19 digits (verified vs ACE: <c>…0737790:0000000000000011045:0</c> is
     /// 03:04:05 to its <c>Hour</c>, <c>Minute</c> and <c>Second</c>).
     /// </summary>
-    /// <remarks>The 42-byte width is checked by the caller; the CONTENT is checked here. Every field comes off
+    /// <remarks>Every field can come off
     /// the row, so a damaged value must report as corruption like every other type, not escape as whatever
     /// primitive happens to fail first — a missing colon gave <c>s[..-1]</c>, a non-digit gave FormatException,
-    /// and a plausible day number overflowed the tick multiply or the DateTime constructor.</remarks>
-    private static DateTime DecodeExtendedDateTime(ReadOnlySpan<byte> value)
+    /// and a plausible day number overflowed the tick multiply or the DateTime constructor. Neither number is range
+    /// checked: ACE reads a time of 24 hours or more as that time on the day, and a day past 9999-12-31 as the OLE
+    /// epoch day (see <see cref="ProjectExtendedDateTime"/>).</remarks>
+    private static (long Day, long Time, int Precision, ExtendedDateTimeForm Form) DecodeExtendedDateTime(ReadOnlySpan<byte> value)
     {
+        if (value.Length != ExtendedDateTimeLength)
+            throw new InvalidDataException($"A Date/Time Extended field requires {ExtendedDateTimeLength} bytes.");
         if (value[TimestampSize..].IndexOfAnyExcept((byte)0) < 0)
-            return DecodeOleDbTimestamp(value);
+        {
+            var (date, ticks) = Math.DivRem(DecodeOleDbTimestamp(value).Ticks, TimeSpan.TicksPerDay);
+            return (date, ticks, ExtendedDateTimePrecision, ExtendedDateTimeForm.Timestamp);
+        }
 
-        Span<char> chars = stackalloc char[value.Length];
-        int n = Encoding.ASCII.GetChars(value, chars);
-        ReadOnlySpan<char> s = chars[..n];
+        // DAO can terminate the text before byte 41 and leave bytes after the NUL in the field.
+        int terminator = value.IndexOf((byte)0);
+        ReadOnlySpan<byte> text = terminator < 0 ? value : value[..terminator];
+        int first = text.IndexOf((byte)':');
+        int last = text.LastIndexOf((byte)':');
+        var culture = CultureInfo.InvariantCulture;
+        if (first < 0 || first == last ||
+            !long.TryParse(text[..first], NumberStyles.None, culture, out long day) ||
+            !long.TryParse(text[(first + 1)..last], NumberStyles.None, culture, out long time) ||
+            !int.TryParse(text[(last + 1)..].TrimEnd((byte)' '), NumberStyles.None, culture, out int precision))
+            throw new InvalidDataException($"Invalid Date/Time Extended field: \"{Encoding.ASCII.GetString(text)}\".");
 
-        int c1 = s.IndexOf(':');
-        int c2 = c1 < 0 ? -1 : s[(c1 + 1)..].IndexOf(':') + c1 + 1;
-        if (c1 < 0 || c2 <= c1)
-            throw new InvalidDataException(
-                $"A Date/Time Extended value must be \"<day>:<time>:<precision>\"; found \"{s}\".");
+        ExtendedDateTimeUnit(precision); // refuses a precision outside 0 through 7
 
-        if (!long.TryParse(s[..c1], out long day) ||
-            !long.TryParse(s.Slice(c1 + 1, c2 - c1 - 1), out long time) ||
-            !int.TryParse(s[(c2 + 1)..].TrimEnd('\0'), out int precision))
-            throw new InvalidDataException($"A Date/Time Extended value has non-numeric fields: \"{s}\".");
-
-        // Ticks per unit of the time field: 1 at precision 7, 10^7 at 0.
-        if (precision is < 0 or > ExtendedDateTimePrecision)
-            throw new InvalidDataException($"A Date/Time Extended value has precision {precision}; at most 7 is stored.");
-        long scale = 1;
-        for (int i = precision; i < ExtendedDateTimePrecision; i++) scale *= 10;
-
-        if (day < 0 || day > DateTime.MaxValue.Ticks / TimeSpan.TicksPerDay ||
-            time < 0 || time >= TimeSpan.TicksPerDay / scale)
-            throw new InvalidDataException(
-                $"A Date/Time Extended value is out of range (day {day}, time {time}, precision {precision}).");
-
-        return new DateTime(day * TimeSpan.TicksPerDay + time * scale);
+        var form = first == 19 && last == 39 && terminator == 41 && precision == ExtendedDateTimePrecision
+            ? ExtendedDateTimeForm.PrecisionSeven : ExtendedDateTimeForm.OtherText;
+        return (day, time, precision, form);
     }
+
+    // A projected column travels through object-valued rows as a boxed DateTime. Keep its original field
+    // with that box when the date alone cannot reproduce it. A fresh literal or a computed DateTime has
+    // its own box. Equal dates from different records can therefore be copied or sought independently.
+    private static readonly ConditionalWeakTable<object, byte[]> ExtendedDateTimeFields = new();
+
+    internal static object ProjectExtendedDateTime(ReadOnlySpan<byte> field, DateTimeProjection projection = DateTimeProjection.RowValue)
+    {
+        if (projection == DateTimeProjection.StoredBytes) return field.ToArray();
+        var (day, time, precision, form) = DecodeExtendedDateTime(field);
+        Int128 ticks = ExtendedDateTimeDay(day).Ticks + (Int128)time * ExtendedDateTimeUnit(precision);
+        if (ticks > DateTime.MaxValue.Ticks)
+            return projection == DateTimeProjection.RowValue ? field.ToArray()
+                : throw new OverflowException("The stored Access value exceeds the range of DateTime.");
+        object date = new DateTime((long)ticks);
+        if (form != ExtendedDateTimeForm.PrecisionSeven || day > MaxExtendedDay || time >= TimeSpan.TicksPerDay)
+            ExtendedDateTimeFields.Add(date, field.ToArray());
+        return date;
+    }
+
+    /// <summary>The last day number a DATETIME2 reads as a date: 9999-12-31.</summary>
+    private const long MaxExtendedDay = 3652058;
+
+    /// <summary>The day a stored day number reads as: ACE reads one past 9999-12-31 as the OLE epoch day.</summary>
+    private static DateTime ExtendedDateTimeDay(long day) =>
+        day > MaxExtendedDay ? OleEpoch : new DateTime(day * TimeSpan.TicksPerDay);
 
     /// <summary>The most fractional digits a DATETIME2's time field carries: 100-ns ticks.</summary>
     internal const byte ExtendedDateTimePrecision = 7;
+
+    /// <summary>Projects the stored day and time when an ALTER converts a Date/Time Extended field.</summary>
+    internal static object ConvertExtendedDateTime(byte[] field, JetDataType target)
+    {
+        if (target == JetDataType.Boolean) return true;
+        var (day, time, precision, form) = DecodeExtendedDateTime(field);
+        if (form == ExtendedDateTimeForm.Timestamp)
+            return target is JetDataType.Text or JetDataType.Memo ? Encoding.Unicode.GetString(field)
+                : throw new InvalidCastException();
+        if (target == JetDataType.DateTime)
+        {
+            var date = (DateTime)ProjectExtendedDateTime(field, DateTimeProjection.Scalar);
+            return date.AddTicks(-(date.Ticks % TimeSpan.TicksPerSecond));
+        }
+        if (target is JetDataType.Text or JetDataType.Memo)
+        {
+            long second = TimeSpan.TicksPerSecond / ExtendedDateTimeUnit(precision); // units in a second
+            return string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"{ExtendedDateTimeDay(day):MM/dd/yyyy} {time / (second * 3600):D2}:{time / (second * 60) % 60:D2}:{time / second % 60:D2}.{time % second:D7}");
+        }
+        throw new InvalidCastException();
+    }
+
+    private static long ExtendedDateTimeUnit(int precision)
+    {
+        if (precision is < 0 or > ExtendedDateTimePrecision)
+            throw new InvalidDataException($"A Date/Time Extended value has invalid precision {precision}.");
+        long ticks = 1;
+        for (int place = precision; place < ExtendedDateTimePrecision; place++) ticks *= 10;
+        return ticks;
+    }
 
     /// <summary>
     /// The other form a DATETIME2 holds: OLE DB's 16-byte <c>DBTIMESTAMP</c> — year, month, day, hour, minute and second
@@ -148,7 +208,7 @@ public static class JetTypeCodec
     /// provider stores it on an ADO Recordset's AddNew or Update instead of the text form (verified: 2021-03-04 05:06:07
     /// stores <c>E5070300 04000500 06000700 00000000</c> and 26 zeros). ACE itself evaluates nothing over such a value;
     /// LibRed reads the date it holds.
-    /// The text form always has a colon at offset 19, which these zeros rule out.
+    /// Both text forms extend beyond the 16 bytes occupied by the timestamp.
     /// </summary>
     private static DateTime DecodeOleDbTimestamp(ReadOnlySpan<byte> value)
     {
@@ -181,23 +241,72 @@ public static class JetTypeCodec
     /// (<c>… 3A 37 00</c>). It matters beyond byte-faithfulness — the whole 42 bytes go into the index key
     /// verbatim (see <c>IndexKeyCodec</c>), so a space there would put every key we wrote out of step with
     /// ACE's and make its seeks miss our rows.</para>
-    /// <para>The precision is always 7. ACE's DDL accepts no other form: <c>DATETIME2(7)</c> and every other
-    /// parenthesised spelling is a syntax error, so a Date/Time Extended column can only be declared bare, and
-    /// the value ACE itself writes for one carries <c>7</c> (verified against Microsoft.ACE.OLEDB.16.0). A
-    /// column's <see cref="ColumnDef.Precision"/> is not consulted: those descriptor bytes carry
-    /// precision/scale for FixedPoint columns, not this.</para>
+    /// <para>A fresh scalar insert uses seven places. An assigned update truncates to the destination's
+    /// descriptor scale, except that a stored field already at that precision stays as it is. Index maintenance and
+    /// physical copies retain the entire stored field.</para>
     /// </remarks>
-    internal static byte[] EncodeExtendedDateTime(DateTime value)
+    internal static byte[] EncodeExtendedDateTime(object value, byte? precision = null)
     {
-        long day = value.Ticks / TimeSpan.TicksPerDay;
-        long time = value.Ticks % TimeSpan.TicksPerDay;
+        long day, ticks;
+        byte[]? field = value as byte[];
+        bool projected = field is null && value is DateTime && ExtendedDateTimeFields.TryGetValue(value, out field);
+        if (field is not null)
+        {
+            (day, ticks, int stored, ExtendedDateTimeForm form) = DecodeExtendedDateTime(field);
+            if (precision is null || form == ExtendedDateTimeForm.Timestamp || stored == precision) return projected ? (byte[])field.Clone() : field;
+            ticks = checked(ticks * ExtendedDateTimeUnit(stored));
+        }
+        else
+        {
+            // Round the fraction separately: at the end of a day ACE writes 24:00 on the original day,
+            // including on 9999-12-31, where a carry into a CLR DateTime would overflow.
+            long carry = 0;
+            if (value is string text)
+            {
+                // An hour of 24: ACE stores yyyy-MM-ddT24:00:00 as the end of that day and refuses every other
+                // spelling. The runtime reads them all as the next day from .NET 11 and refuses them before.
+                int colon = text.IndexOf(':');
+                if (colon >= 2 && text.AsSpan(colon - 2, 2) is "24" && (colon == 2 || !char.IsAsciiDigit(text[colon - 3])))
+                {
+                    ReadOnlySpan<char> rest = text.AsSpan(colon);
+                    if (colon < 3 || text[colon - 3] != 'T' || !rest.StartsWith(":00:00")
+                        || rest.Length > 6 && (rest[6] != '.' || rest[7..].ContainsAnyExcept('0')))
+                        throw new FormatException($"'{text}' has an hour of 24, which is not a time.");
+                    value = text = string.Concat(text.AsSpan(0, colon - 2), "00", rest);
+                    carry = TimeSpan.TicksPerDay;
+                }
+                int dot = text.LastIndexOf('.');
+                if (dot > 0 && text.AsSpan(0, dot).Contains(':'))
+                {
+                    int end = dot + 1;
+                    while (end < text.Length && char.IsAsciiDigit(text[end])) end++;
+                    int discarded = dot + 1 + ExtendedDateTimePrecision;
+                    if (end > discarded)
+                    {
+                        carry = text[discarded] >= '5' ? 1 : 0;
+                        value = string.Concat(text.AsSpan(0, discarded), text.AsSpan(end));
+                    }
+                }
+            }
+            // Text with a time and no date is that time on the epoch. Read without a default date it comes back on
+            // 0001-01-01, as text naming that day does; only the latter keeps it when read the ordinary way.
+            DateTime date = value is string input
+                && DateTime.TryParse(input, CultureInfo.InvariantCulture, DateTimeStyles.NoCurrentDateDefault, out DateTime read)
+                    ? read.Date == default && DateTime.Parse(input, CultureInfo.InvariantCulture).Date != default
+                        ? OleEpoch + read.TimeOfDay : read
+                    : Convert.ToDateTime(value, CultureInfo.InvariantCulture);
+            (day, ticks) = Math.DivRem(date.Ticks, TimeSpan.TicksPerDay);
+            ticks += carry;
+        }
+        byte scale = precision ?? ExtendedDateTimePrecision;
+        long time = ticks / ExtendedDateTimeUnit(scale);
 
-        string text = string.Create(
+        string encoded = string.Create(
             System.Globalization.CultureInfo.InvariantCulture,
-            $"{day:D19}:{time:D19}:{ExtendedDateTimePrecision}");
+            $"{day:D19}:{time:D19}:{scale}");
 
         byte[] bytes = new byte[ExtendedDateTimeLength];
-        Encoding.ASCII.GetBytes(text, bytes);   // the 42nd byte stays 0x00
+        Encoding.ASCII.GetBytes(encoded, bytes);   // the 42nd byte stays 0x00
         return bytes;
     }
 
@@ -433,7 +542,7 @@ public static class JetTypeCodec
             case JetDataType.DateTime:
                 return Bytes(8, b => BinaryPrimitives.WriteDoubleLittleEndian(b, (double)stored));
             case JetDataType.DateTimeExtended: // ACE 17 DATETIME2
-                return EncodeExtendedDateTime((DateTime)stored);
+                return (byte[])stored;
             case JetDataType.Currency:
                 return Bytes(8, b => BinaryPrimitives.WriteInt64LittleEndian(b, (long)stored));
             case JetDataType.Guid:
@@ -488,7 +597,7 @@ public static class JetTypeCodec
             JetDataType.Single => JetDecimalConverter.ToSingle(value, c),
             JetDataType.Double => JetDecimalConverter.ToDouble(value, c),
             JetDataType.DateTime => ToOaDate(column, value, c),
-            JetDataType.DateTimeExtended => Convert.ToDateTime(value, c),
+            JetDataType.DateTimeExtended => EncodeExtendedDateTime(value),
             JetDataType.Currency => CurrencyToScaled(value, c),
             // Coerced, not cast: a hard cast turned a string reaching a GUID column into an InvalidCastException
             // with no column named.
@@ -810,6 +919,14 @@ public static class JetTypeCodec
                 : throw new OverflowException($"Overflow: {value} is outside the range of a date."),
         _ => Convert.ToDateTime(value, c),
     };
+
+    /// <summary>A date rounded to the nearest second, as ACE writes it.</summary>
+    internal static DateTime RoundToSecond(DateTime date)
+    {
+        long rest = date.Ticks % TimeSpan.TicksPerSecond;
+        long ticks = date.Ticks - rest + (rest >= TimeSpan.TicksPerSecond / 2 ? TimeSpan.TicksPerSecond : 0);
+        return ticks <= DateTime.MaxValue.Ticks ? new DateTime(ticks, date.Kind) : date;
+    }
 
     /// <summary>The earliest date ACE stores: 0100-01-01, serial -657434.</summary>
     private static readonly DateTime MinOaDate = new(100, 1, 1);

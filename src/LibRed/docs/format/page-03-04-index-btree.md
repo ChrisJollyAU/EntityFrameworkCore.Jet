@@ -1231,14 +1231,18 @@ The split mechanics:
 >
 > `Int64`/BIGINT keys exactly as Currency does — an int64, sign bit flipped, big-endian — verified against ACE
 > including both extremes, ascending and descending. Note its **variable-length storage does not change
-> this**: the key dispatch is on the column's type, not on where the row keeps the bytes. `IndexKeyCodec` decodes it too, unlike DATETIME2 —
-> it is a plain fixed-width numeric key.
+> this**: the key dispatch is on the column's type, not on where the row keeps the bytes.
 >
 > `DateTimeExtended` is **not** a fixed-width numeric key. ACE runs its whole 42-byte stored value through the
 > Binary chunking above — start flag, 8 bytes, `0x09` while more follow, then the final chunk and its
 > real-byte count — instead of folding it to a number the way `DateTime` folds to its OA double. That works
-> because the stored encoding is already order-preserving (both fields zero-padded to 19 digits), and it means
+> for canonical ASCII values at the same precision (both fields zero-padded to 19 digits), and it means
 > the value's trailing NUL is part of the key ([data-types](data-types.md)). Descending inverts every byte
 > except the `0x09` markers, exactly as for Binary. Verified against ACE in both directions.
-> `IndexKeyCodec` does not decode it, for the same reason it does not decode Binary or Text: the chunked
-> form stops the in-place walk, and the caller falls back to reading the row.
+> Index backfill, uniqueness checks, key moves and deletes use the entire original field, including the
+> precision digit and any bytes after a DAO terminator. `IndexKeyCodec` can decode a complete
+> 42-byte field from either direction and continue with the next component of a composite key.
+> Assigning an indexed `DATETIME2` to itself counts as a key move in the TDEF statistics even when the
+> new field is byte-for-byte identical. An update of an unrelated column preserves the key.
+> A decoded DATETIME2 key can be re-encoded with its original bytes, including when other columns
+> follow it in the index. For the endpoint `9999-12-31 24:00`, the decoded component is the 42-byte field.

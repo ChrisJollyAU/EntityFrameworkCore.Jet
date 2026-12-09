@@ -226,8 +226,14 @@ not set the commit slot: it keeps no user slot of its own (§2.2).
     statement starts and never cleared — the old record copied in, the new one written over it — so a byte
     there holds the last *updated* record that reached that far, and a row the statement only reads does not
     reach the buffer — so a short row predating a fixed ADD COLUMN can get, in its new slots, the text of a
-    longer row updated before it;
-  - an **ALTER COLUMN** re-lay does the same over the old live region plus the new slot (page-02b §3.8).
+    longer row updated before it. The order ACE reaches the rows in is the order of the index it scans the table
+    by, when the statement reads every row and the table has an index it can scan — an IGNORE NULL index it cannot,
+    as it holds no row whose key is Null — so a column set to NULL, or a new column assigned a NULL, holds zeros
+    where an ascending index puts the Null keys first and the previous row's value where a descending one puts them
+    last; without such an index it is the table's own order (verified, `UPDATE T SET K2 = K` over a table whose
+    one index is on `K`; which of several indexes it scans is measured for ALTER COLUMN only, page-02b §3.8);
+  - an **ALTER COLUMN** re-lay does the same over the old live region plus the new slot, visiting the rows by the
+    scanned index too (page-02b §3.8).
 
 - **Record slack: zero bytes between the variable data and the offset table**, outside every offset — the
   offsets still mark where each value really ends. ACE leaves them in a record written over a longer default

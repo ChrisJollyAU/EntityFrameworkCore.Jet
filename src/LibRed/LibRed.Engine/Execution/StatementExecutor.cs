@@ -862,9 +862,12 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             foreach (IndexDef index in table.Definition.Indexes
                 .Where(i => (i.IsPrimaryKey || i.Required) && i.Columns.Any(c => changed.Contains(c.Column.Index))))
                 if (index.Columns.FirstOrDefault(c => row[c.Column.Index] is null).Column is { } nullColumn)
+                {
+                    _database.AcceptCounters();   // ACE has counted the key moves by now and the refusal keeps them
                     throw new InvalidOperationException(
                         $"Index or primary key cannot contain a Null value: column '{nullColumn.Name}' of "
                         + $"'{table.Name}' is Null, and index '{index.Name}' does not allow it.");
+                }
 
             // Child side: a changed FK column must still reference an existing parent (like an insert).
             if (ForeignKeysOf(table.Name).Any(f => EndsOf(f).ChildColumns.Any(changed.Contains)))

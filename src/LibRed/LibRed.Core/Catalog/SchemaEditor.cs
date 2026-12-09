@@ -143,6 +143,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
             if (columns.FirstOrDefault(c => _catalog.Names.Equals(c.Name, column)) is { } spec)
                 defaults.TryAdd(spec.Name, PropertyBlob.DefaultValue(spec.Name, spec.Type, defaultSql));
 
+        // A rejected descriptor must not upgrade page zero or reserve table pages on a direct Core create.
+        foreach (ColumnSpec column in columns) TableDefinition.ValidateDimensions(column);
         RaiseFormatFor(columns);
         JetFormatBase format = _channel.Format;
 
@@ -591,7 +593,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         var rows = new Table(_channel, child, _catalog, _collation);
         var parentKeys = new IndexTree(_channel, parent);
         var probe = new object?[parent.Columns.Count];
-        foreach (object?[] row in rows.Rows(rows.DecodeOnly(childColumns)))
+        foreach (object?[] row in new TableCursor(rows, rows.DecodeOnly(childColumns)) { StoredDateTimes = true })
         {
             int nulls = childColumns.Count(c => row[c] is null);
             if (nulls == childColumns.Length) continue;
@@ -907,7 +909,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
 
         var seen = new HashSet<string>();
         var rows = new Table(_channel, table, _catalog, _collation);
-        foreach (object?[] values in rows.Rows(rows.DecodeOnly(keyColumns.Select(k => k.Column.Index))))
+        foreach (object?[] values in new TableCursor(rows, rows.DecodeOnly(keyColumns.Select(k => k.Column.Index))) { StoredDateTimes = true })
         {
             if (keyColumns.Any(k => values[k.Column.Index] is null))
             {
@@ -958,7 +960,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // The key is all an entry is made from, so it is all that is decoded: a wide row, or one whose memo the
         // index cannot even hold, would otherwise be read whole for every entry.
         var rows = new Table(_channel, table, _catalog, _collation);
-        foreach ((RowId id, object?[] values) in rows.Rows(rows.DecodeOnly(keyColumnIds)).WithIds())
+        var cursor = new TableCursor(rows, rows.DecodeOnly(keyColumnIds)) { StoredDateTimes = true };
+        foreach ((RowId id, object?[] values) in cursor.WithIds())
         {
             if (IndexTree.LeavesOut(index, values)) continue;
             entries.Add((IndexKeyCodec.Encode(index.Columns, values), id.Packed, IndexTree.HasNullKey(index, values)));
@@ -1758,7 +1761,10 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
 
         foreach (IndexDef index in def.RealIndexes)
             if (index.Columns.Any(c => changed.Contains(c.Column.Index)))
+            {
                 table.MoveIndexEntry(index, values, newValues, id);
+                table.CountKeyMoved(index, values);
+            }
 
         new RowInserter(table.Channel, def, databaseCollation: null).Update(id, newValues, changed);
     }
@@ -1955,7 +1961,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // the new column's own width, and what it does to the widest record the table can now hold.
         int fixedEnd = RowCodec.ComputeFixedDataLength(table.Columns);
         RowCodec.ValidateFieldWidth(spec.Name, spec.Type, spec.Length);
-        TableDefinition.ValidateNumericPrecision(spec);
+        TableDefinition.ValidateDimensions(spec);
         RowCodec.ValidateRecordFits(tableName,
             fixedEnd + (spec.OccupiesFixedData ? spec.Length : 0),
             varCount + (spec.IsFixedLength ? 0 : 1),
@@ -2125,7 +2131,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         if (spec.Increment == 0) throw TableDefinition.ZeroIncrement(spec.Name);
         int increment = spec.Increment;
 
-        var rows = new Table(_channel, table, _catalog, _collation).Rows().WithIds().ToList();
+        var cursor = new TableCursor(new Table(_channel, table, _catalog, _collation)) { StoredDateTimes = true };
+        var rows = cursor.WithIds().ToList();
         if (rows.Count > 0)
         {
             var writer = new RowInserter(_channel, table, _collation);
@@ -2457,7 +2464,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // Create enforces apply here too. This sits ahead of the identity and counter short-circuits below
         // deliberately: re-declaring an already-oversized column should report the problem, not wave it on.
         RowCodec.ValidateFieldWidth(newSpec.Name, newSpec.Type, newSpec.Length);
-        TableDefinition.ValidateNumericPrecision(newSpec);
+        TableDefinition.ValidateDimensions(newSpec);
         // A pre-check, so an oversized re-declaration reports rather than being waved on by the short-circuits
         // below; AlterColumnTypeInPlace makes the same check. The old slot stays as dead space, so nothing is
         // subtracted for it. The variable-slot count comes from the stored 0x2B high-water — it never decrements,
@@ -2507,7 +2514,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
                 or JetDataType.FixedPoint
             && col.Type == newSpec.Type
             && col.Length == newSpec.Length && col.IsFixedLength == newSpec.IsFixedLength
-            && (col.Type != JetDataType.FixedPoint || (col.Precision == newSpec.Precision && col.Scale == newSpec.Scale)))
+            && (col.Type != JetDataType.FixedPoint || (col.Precision == newSpec.Precision && col.Scale == (newSpec.Scale ?? 0))))
             return;
 
         // Every other change — numeric type, a fixed size, fixed↔variable, to or from a long value, and a text or
@@ -2635,7 +2642,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         // Also reached directly, not only through AlterColumn, so it carries the width limits itself.
         // The record-fits check needs the true fixed-region end, so it runs once that is measured, below.
         RowCodec.ValidateFieldWidth(newSpec.Name, newSpec.Type, newSpec.Length);
-        TableDefinition.ValidateNumericPrecision(newSpec);
+        TableDefinition.ValidateDimensions(newSpec);
 
         // A column becoming Memo/OLE, or ceasing to be one, takes the same in-place edit as any other retype plus the
         // long-value side of ADD and DROP COLUMN (verified vs ACE, both directions): the new column gets its §3.3.2
@@ -2653,12 +2660,28 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
 
         // 1. Materialize (id + raw bytes + values) before touching disk; conversion throws here on bad data.
         var reader = new RowInserter(_channel, oldDef, _collation);
-        var rows = new Table(_channel, oldDef, _catalog, _collation).Rows().WithIds()
-            .Select(r => (r.Id, Raw: reader.ReadRow(r.Id), Values: (object?[])r.Values.Clone()))
+        var cursor = new TableCursor(new Table(_channel, oldDef, _catalog, _collation)) { StoredDateTimes = true };
+        var rows = cursor.WithIds()
+            .Select(r => (r.Id, Raw: reader.ReadRow(r.Id), r.Values))
             .ToList();
+        // ACE visits the rows through the index it scans the table by — the unique one, else the one with the most
+        // distinct keys, else the one named last in order, an IGNORE NULL index never, since it holds no row whose key
+        // is Null — and the table's own order when there is none (measured, on a column that index does not cover as
+        // well). Visit order shows in the bytes: the buffer every row is built in is never cleared, so a row that
+        // writes no value leaves the previous row's behind it.
+        if (oldDef.RealIndexes.Where(i => !i.IgnoreNulls && i.RootPage > 0)
+                .OrderByDescending(i => i.IsUnique).ThenByDescending(i => i.UniqueEntryCount)
+                .ThenByDescending(i => i.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault() is { } scanned)
+        {
+            var visit = new Dictionary<int, int>();
+            foreach ((_, RowId entry) in new IndexCursor(_channel, scanned.RootPage).RawEntries())
+                visit[entry.Packed] = visit.Count;
+            rows = [.. rows.OrderBy(r => visit.GetValueOrDefault(r.Id.Packed, int.MaxValue))];
+        }
+        byte scale = TableDefinition.EffectiveDimensions(newSpec).Scale;
         foreach (var r in rows)
-            r.Values[oldTarget.Index] = ConvertValue(
-                r.Values[oldTarget.Index], newSpec.Type, newSpec.Name, currency: oldTarget.Type == JetDataType.Currency);
+            r.Values[oldTarget.Index] = ConvertValue(r.Values[oldTarget.Index], newSpec.Type, newSpec.Name,
+                currency: oldTarget.Type == JetDataType.Currency, source: oldTarget.Type, scale: scale);
 
         // The new slot goes where the live fixed columns end, not past a dead slot an existing row still carries:
         // ACE writes it over a dropped or retyped-away column's bytes (verified vs ACE). A row whose own region is
@@ -2945,11 +2968,24 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     /// <remarks>Throwing is the intent; the type has to be actionable. The bare <c>Convert.To*</c> calls leaked
     /// <see cref="InvalidCastException"/>/<see cref="FormatException"/>/<see cref="OverflowException"/>, none
     /// naming the column and none distinguishable from a bug in the rewrite.</remarks>
-    internal static object? ConvertValue(object? value, JetDataType type, string columnName, bool currency)
+    internal static object? ConvertValue(object? value, JetDataType type, string columnName, bool currency,
+        JetDataType? source = null, byte? scale = null)
     {
         if (value is null) return null;
         try
         {
+            if (type == JetDataType.DateTimeExtended && source is not null)
+            {
+                if (source is not (JetDataType.DateTimeExtended or JetDataType.DateTime or JetDataType.Text or JetDataType.Memo))
+                    throw new InvalidCastException();
+                // The empty string becomes Null (verified vs ACE, Text and Memo alike); a string of spaces is refused.
+                if (value is "") return null;
+                if (source == JetDataType.DateTime)
+                    value = Storage.Types.JetTypeCodec.RoundToSecond((DateTime)value);
+                return Storage.Types.JetTypeCodec.EncodeExtendedDateTime(value, scale);
+            }
+            if (source == JetDataType.DateTimeExtended)
+                return Storage.Types.JetTypeCodec.ConvertExtendedDateTime((byte[])value, type);
             return ConvertCore(value, type, currency);
         }
         catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException

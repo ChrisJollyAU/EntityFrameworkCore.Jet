@@ -1,6 +1,7 @@
 using LibRed.Catalog;
 using LibRed.IO;
 using LibRed.Pages;
+using LibRed.Storage.Types;
 
 namespace LibRed.Storage;
 
@@ -87,8 +88,9 @@ public sealed class Table
 
     /// <summary>A row decoder over this table's columns — reuse one across a seek/scan rather than allocating
     /// per row (each carries a shared <see cref="LongValueStore"/>).</summary>
-    private RowCodec NewDecoder(bool[]? decode = null) =>
-        new(Definition.Columns, Channel.Format, longValues: new LongValueStore(Channel), decode: decode);
+    internal RowCodec NewDecoder(bool[]? decode, bool storedDateTimes = false) =>
+        new(Definition.Columns, Channel.Format, Definition.VariableColumnCount, columnIdHighWater: Definition.ColumnIdHighWater,
+            longValues: new LongValueStore(Channel), decode: decode) { StoredDateTimes = storedDateTimes };
 
     /// <summary>The decoder seeks and unmasked row lookups read with: the last one made, while it was made for the same column
     /// mask (the same array — a caller works one out and passes it to every seek), else a new one.</summary>
@@ -201,8 +203,18 @@ public sealed class Table
     /// written and before its keys go into the indexes, where ACE refuses a missing parent (measured: the refused row
     /// has taken its page).</param>
     public void Insert(object?[] values, object?[]? defaults = null, IReadOnlyList<int>? order = null,
-        Action<object?[]>? validate = null, Action<object?[]>? reference = null) =>
-        Write(() => new RowInserter(Channel, Definition, _databaseCollation).Insert(values, updateIndexes: true, defaults, order, validate, reference));
+        Action<object?[]>? validate = null, Action<object?[]>? reference = null)
+    {
+        bool dateReferences = DateTimeRelationships.Any(r => !r.Link.IsIncomingRelationship);
+        Write(() => new RowInserter(Channel, Definition, _databaseCollation).Insert(values, updateIndexes: true, defaults, order,
+            validate, dateReferences ? CheckReferences : reference));
+
+        void CheckReferences(object?[] row)
+        {
+            reference?.Invoke(row);
+            CheckDateTimeRelationships(row, original: null, changed: null, statementValidates: false, cascades: null);
+        }
+    }
 
     /// <summary>Every column but the calculated ones — what rewriting or deleting a row reads of it. A calculated
     /// result is never a key and never the caller's to change, and the rewrite carries it over or recomputes it
@@ -211,6 +223,14 @@ public sealed class Table
     // Private and invariant for this table definition, so writes can share its decoder too. A caller's
     // mutable mask passed to GetRow still creates a fresh decoder on every call.
     private bool[] StoredColumns => field ??= DecodeOnly(Definition.Columns.Where(c => !c.IsCalculated).Select(c => c.Index));
+    private RowCodec StoredRowDecoder => field ??= NewDecoder(StoredColumns, storedDateTimes: true);
+
+    private (LogicalIndexDef Link, IndexDef Index)[] DateTimeRelationships => field ??=
+        [.. from link in Definition.LogicalIndexes
+            where link.IsRelationship
+            join index in Definition.RealIndexes on link.RealIndexOrdinal equals index.RealIndexOrdinal
+            where index.Columns.Any(c => c.Column.Type == JetDataType.DateTimeExtended)
+            select (link, index)];
 
     /// <summary>Rewrites the row at <paramref name="id"/> in place with new values (row id preserved).
     /// <paramref name="changedColumns"/> are the columns that actually changed, which move their index entries. The
@@ -226,21 +246,149 @@ public sealed class Table
     {
         Write(() =>
         {
-            bool[] stored = StoredColumns;
-            object?[] original = GetRow(id, SeekDecoder(stored)) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
-            var changed = new HashSet<int>(changedColumns);
-            for (int i = 0; i < values.Length; i++)
-                if (i < stored.Length && !stored[i]) continue;   // a calculated result: never read
-                else if (original[i] is byte[] oldBytes && values[i] is byte[] newBytes
-                    ? !oldBytes.AsSpan().SequenceEqual(newBytes) : !Equals(original[i], values[i]))
-                    changed.Add(i);
-
-            new RowInserter(Channel, Definition, _databaseCollation).Update(id, values, changed,
-                _updateBuffer ??= new byte[Channel.Format.PageSize], writtenColumns, validate);
-            foreach (IndexDef index in Definition.RealIndexes
-                .Where(i => i.Columns.Any(c => changed.Contains(c.Column.Index))))
-                MoveIndexEntry(index, original, values, id);
+            Queue<Action>? cascades = DateTimeRelationships.Length == 0 ? null : new();
+            UpdateRow(id, values, changedColumns, writtenColumns, validate, cascades, cascade: false);
+            while (cascades?.TryDequeue(out Action? apply) == true) apply();
         });
+    }
+
+    private void UpdateRow(RowId id, object?[] values, IReadOnlySet<int> changedColumns, IReadOnlySet<int>? writtenColumns,
+        Action<object?[]>? validate, Queue<Action>? cascades, bool cascade)
+    {
+        bool[] stored = StoredColumns;
+        object?[] original = GetRow(id, StoredRowDecoder) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
+        var changed = new HashSet<int>(changedColumns);
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (!stored[i] || changed.Contains(i)) continue;
+            object? old = original[i];
+            object? current = values[i];
+            if (Definition.Columns[i].Type == JetDataType.DateTimeExtended && current is DateTime)
+                current = JetTypeCodec.EncodeExtendedDateTime(current);
+            if (old is byte[] oldBytes && current is byte[] newBytes
+                ? !oldBytes.AsSpan().SequenceEqual(newBytes) : !Equals(old, current))
+                changed.Add(i);
+        }
+
+        // Writing a column an index holds moves its key in ACE's statistics even with the value it already had.
+        if (writtenColumns is not null)
+            foreach (IndexDef index in Definition.RealIndexes)
+                foreach ((ColumnDef column, _) in index.Columns)
+                    if (writtenColumns.Contains(column.Index)) changed.Add(column.Index);
+
+        // The move is counted before the new key is checked against the indexes, so a write an index refuses has
+        // counted it too, in every index the write reaches — the refusing one and those after it (measured).
+        IndexDef[] moved = [.. Definition.RealIndexes.Where(i => i.Columns.Any(c => changed.Contains(c.Column.Index)))];
+        foreach (IndexDef index in moved)
+            CountKeyMoved(index, original);
+
+        object?[] keys;
+        try
+        {
+            keys = new RowInserter(Channel, Definition, _databaseCollation).Update(id, values, changed,
+                _updateBuffer ??= new byte[Channel.Format.PageSize], writtenColumns, validate, copyDateTimes: cascade);
+        }
+        catch (ConstraintViolationException)
+        {
+            Channel.AcceptCounters();
+            throw;
+        }
+        foreach (IndexDef index in moved)
+            MoveIndexEntry(index, original, keys, id);
+
+        if (cascades is not null)
+            CheckDateTimeRelationships(keys, original, changed, validate is not null, cascades);
+    }
+
+    // A relationship joins two physical indexes. An assigned timestamp can change its key even on SET K=K.
+    private void CheckDateTimeRelationships(object?[] keys, object?[]? original, HashSet<int>? changed,
+        bool statementValidates, Queue<Action>? cascades)
+    {
+        foreach ((LogicalIndexDef link, IndexDef index) in DateTimeRelationships)
+        {
+            if (original is null ? link.IsIncomingRelationship
+                : !index.Columns.Any(c => changed!.Contains(c.Column.Index))
+                    || IndexKeyCodec.Encode(index.Columns, original).AsSpan().SequenceEqual(IndexKeyCodec.Encode(index.Columns, keys)))
+                continue;
+
+            TableDefinition peer = _catalog.TableWithId(link.Block.FkTablePage)
+                ?? throw new InvalidDataException($"Relationship '{link.Name}' names a missing table.");
+            var other = new Table(Channel, peer, _catalog, _databaseCollation);
+            LogicalIndexDef reciprocal = peer.LogicalIndexes.Single(l => l.Block.Number == link.Block.FkNumber
+                && l.Block.FkTablePage == Definition.DefinitionPage && l.Block.FkNumber == link.Block.Number);
+            IndexDef target = peer.Indexes.First(i => i.RealIndexOrdinal == reciprocal.RealIndexOrdinal);
+            object?[] probe = new object?[peer.Columns.Count];
+            object?[] sought = link.IsIncomingRelationship ? original! : keys;
+            for (int i = 0; i < index.Columns.Count; i++) probe[target.Columns[i].Column.Index] = sought[index.Columns[i].Column.Index];
+            if (index.Columns.All(c => sought[c.Column.Index] is null)) continue;
+
+            // A concurrent transaction can change the other endpoint without touching a page we wrote.
+            // Recheck this key at publication, while the relationship still joins these indexes.
+            byte[] localKey = IndexKeyCodec.Encode(index.Columns, sought);
+            byte[] peerKey = IndexKeyCodec.Encode(target.Columns, probe);
+            Channel.DependOn(() =>
+            {
+                if (_catalog.TableWithId(Definition.DefinitionPage) is not { } current ||
+                    current.LogicalIndexes.All(l => l.Block != link.Block) ||
+                    _catalog.TableWithId(peer.DefinitionPage) is not { } remote ||
+                    remote.LogicalIndexes.All(l => l.Block != reciprocal.Block)) return true;
+                bool localHasKey = IndexReader.SeekEncoded(index.RootPage, localKey).Any();
+                bool peerHasKey = other.IndexReader.SeekEncoded(target.RootPage, peerKey).Any();
+                return link.IsIncomingRelationship ? localHasKey || !peerHasKey : peerHasKey || !localHasKey;
+            }, $"Transaction conflict on the relationship between '{Name}' and '{peer.Name}'.",
+                (Definition.DefinitionPage, link.Block.Number, peer.DefinitionPage, Convert.ToHexString(localKey)));
+
+            if (!link.IsIncomingRelationship)
+            {
+                // On INSERT the row already exists, but its own parent index entry is still to be written.
+                bool self = original is null && peer.DefinitionPage == Definition.DefinitionPage
+                    && peerKey.AsSpan().SequenceEqual(IndexKeyCodec.Encode(target.Columns, keys));
+                if (IndexTree.HasNullKey(index, keys) || !(self || other.IndexReader.SeekEncoded(target.RootPage, peerKey).Any()))
+                {
+                    if (original is null) CountKeysBeforeRefusal(index, keys);
+                    else Channel.AcceptCounters();
+                    throw new InvalidOperationException($"Foreign key '{link.Name}' on '{Name}' has no matching row in '{peer.Name}'.");
+                }
+                continue;
+            }
+
+            if (!other.IndexReader.SeekEncoded(target.RootPage, peerKey).Any()) continue;
+            if (link.UpdateAction != Formats.RelationshipAction.Cascade)
+            {
+                Channel.AcceptCounters();
+                throw new InvalidOperationException($"Cannot update '{Name}': related records exist in '{peer.Name}'.");
+            }
+
+            // The statement handles changes it can see and assign, applying its cascaded row rules.
+            // A precision-only move is invisible to it. Different descriptor scales can also make
+            // an ordinary assignment store a different key from the one the cascade must copy.
+            if (statementValidates && index.Columns.Any(c =>
+                    !System.Collections.StructuralComparisons.StructuralEqualityComparer.Equals(
+                        LogicalValue(c.Column, original![c.Column.Index]), LogicalValue(c.Column, keys[c.Column.Index])))
+                && index.Columns.Zip(target.Columns).All(pair =>
+                    pair.First.Column.Type != JetDataType.DateTimeExtended || keys[pair.First.Column.Index] is not byte[] field
+                    || field.AsSpan().SequenceEqual(JetTypeCodec.EncodeExtendedDateTime(field, pair.Second.Column.Scale))))
+                continue;
+
+            // Read the affected rows when this link's turn comes. Two cascades may update separate
+            // keys of the same row, in which case the second must see the first one's write.
+            cascades!.Enqueue(() =>
+            {
+                int[] columns = [.. target.Columns.Select(c => c.Column.Index)];
+                var assigned = columns.ToHashSet();
+                foreach (RowId child in other.IndexReader.SeekEncoded(target.RootPage, peerKey).ToArray())
+                {
+                    object?[] row = other.GetRow(child, other.StoredRowDecoder)
+                        ?? throw new InvalidDataException($"Relationship index '{target.Name}' points to a missing row.");
+                    for (int i = 0; i < columns.Length; i++) row[columns[i]] = keys[index.Columns[i].Column.Index];
+                    other.UpdateRow(child, row, assigned, null, null, cascades, cascade: true);
+                }
+            });
+        }
+
+        static object? LogicalValue(ColumnDef column, object? value) =>
+            column.Type == JetDataType.DateTimeExtended && value is byte[] field
+                ? JetTypeCodec.ProjectExtendedDateTime(field) : value;
     }
 
     /// <summary>Rewrites the row treating every column as changed (materialises all long values).</summary>
@@ -248,12 +396,14 @@ public sealed class Table
         Update(id, values, new HashSet<int>(System.Linq.Enumerable.Range(0, values.Length)));
 
     /// <summary>Moves a row's entry in one index when its key changes (remove old key, add new; row id
-    /// unchanged), and counts the move in the index's statistics as ACE does. Used by UPDATE of an indexed
-    /// column.</summary>
-    internal void MoveIndexEntry(IndexDef index, object?[] oldValues, object?[] newValues, RowId id)
-    {
+    /// unchanged). Used by UPDATE of an indexed column.</summary>
+    internal void MoveIndexEntry(IndexDef index, object?[] oldValues, object?[] newValues, RowId id) =>
         new IndexTree(Channel, Definition).MoveEntry(index, oldValues, newValues, id);
-        // An IGNORE NULL index the row was absent from never counted it, so has nothing to count out.
+
+    /// <summary>Counts a row's key move in the index's statistics as ACE does. An IGNORE NULL index the row was
+    /// absent from never counted it, so has nothing to count out.</summary>
+    internal void CountKeyMoved(IndexDef index, object?[] oldValues)
+    {
         if (!IndexTree.LeavesOut(index, oldValues))
             new RowInserter(Channel, Definition, _databaseCollation).CountKeyMoved(index);
     }
@@ -269,7 +419,7 @@ public sealed class Table
     {
         Write(() =>
         {
-            object?[] values = GetRow(id, StoredColumns) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
+            object?[] values = GetRow(id, StoredRowDecoder) ?? throw new InvalidOperationException($"Row '{id}' does not exist.");
             // Only a table with a complex column has values elsewhere to remove, so only it asks MSysComplexColumns:
             // on a file whose registry is damaged, ACE deletes from any other table as usual (measured).
             IEnumerable<ComplexColumn> complexColumns = Definition.Columns.Any(c => c.Type == JetDataType.Complex)
@@ -308,14 +458,23 @@ public sealed class Table
         Channel.RefuseIfReadOnly(ReadOnlyWrite.DatabaseOrObject);
         bool ownTransaction = !Channel.InTransaction;
         if (ownTransaction) Channel.BeginTransaction();
+        // A write a caller's transaction has no savepoint round is undone to this one when it fails: the row a refused
+        // insert has written (ACE refuses it at the indexes, after the row) must not stay in the transaction.
+        Savepoint? before = !ownTransaction ? Channel.CreateSavepoint() : null;
         try
         {
             action();
+            if (before is { } done) Channel.ReleaseSavepoint(done);
             if (ownTransaction) Channel.CommitTransaction(flush: false);
         }
         catch
         {
             if (ownTransaction) Channel.RollbackTransaction(failed: true);
+            else if (before is { } failed)
+            {
+                Channel.RollbackToSavepoint(failed, failed: true);
+                Channel.ReleaseSavepoint(failed);
+            }
             throw;
         }
     }

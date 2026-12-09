@@ -47,26 +47,8 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// </summary>
     public bool KeyExists(IndexDef index, object?[] values, int? excludePointer = null)
     {
-        byte[] key = IndexKeyCodec.Encode(index.Columns, values);
-        int leaf = Descend(index.RootPage, WithTrailer(key, 0), path: null);
-        int steps = 0;
-        while (leaf != 0)
-        {
-            if (!InLeafChain(ref steps))
-                throw new InvalidDataException($"Index leaf chain contains a cycle at page {leaf}.");
-            ParsedIndexPage page = ReadIndexPage(leaf);
-            if (page.Type != PageType.LeafIndexPage)
-                throw new InvalidDataException($"Index leaf chain points to non-leaf page {leaf}.");
-            for (int i = LowerBound(page.Entries, key); i < page.Entries.Count; i++)
-            {
-                Entry e = page.Entries[i];
-                int cmp = CompareBytes(e.Key, key);
-                if (cmp > 0) return false;   // sorted past where the key would be — it's absent
-                // Same key held by a *different* row (for an UPDATE, the row's own entry is excluded).
-                if (cmp == 0 && e.Trailer != excludePointer) return true;
-            }
-            leaf = page.Next; // all keys here sort below it — may continue on the next leaf
-        }
+        foreach (RowId row in SeekEncoded(index.RootPage, IndexKeyCodec.Encode(index.Columns, values)))
+            if (row.Packed != excludePointer) return true;
         return false;
     }
 
@@ -81,8 +63,13 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// </remarks>
     public IEnumerable<RowId> Seek(IndexDef index, object?[] values)
     {
-        byte[] key = IndexKeyCodec.Encode(index.Columns, values);
-        int leaf = Descend(index.RootPage, WithTrailer(key, 0), path: null);
+        foreach (RowId row in SeekEncoded(index.RootPage, IndexKeyCodec.Encode(index.Columns, values)))
+            yield return row;
+    }
+
+    internal IEnumerable<RowId> SeekEncoded(int rootPage, byte[] key)
+    {
+        int leaf = Descend(rootPage, WithTrailer(key, 0), path: null);
         int steps = 0;
         while (leaf != 0)
         {

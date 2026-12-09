@@ -171,7 +171,7 @@ internal static class CalculatedValue
     /// <summary>Decodes the cached result inside <paramref name="envelope"/>, or <c>null</c> when the
     /// expression evaluated to Null (ACE stores that as a zero-length payload, not a cleared null bit).
     /// Throws when the cached state is an <b>error</b> rather than a value.</summary>
-    public static object? Decode(ColumnDef column, ReadOnlySpan<byte> envelope)
+    public static object? Decode(ColumnDef column, ReadOnlySpan<byte> envelope, Types.DateTimeProjection dateTimes)
     {
         // A calculated column without the evaluate bit (extended flag 0x80) is one ACE will not evaluate: it refuses
         // every read of it, whatever the stored envelope holds.
@@ -202,7 +202,7 @@ internal static class CalculatedValue
 
         return type == JetDataType.FixedPoint
             ? DecodeDecimal(column, payload)
-            : Types.JetTypeCodec.Decode(column, type, payload);
+            : Types.JetTypeCodec.Decode(column, type, payload, dateTimes);
     }
 
     /// <summary>A Decimal result's payload: not the 17 bytes a Decimal column stores but OLE Automation's 16-byte

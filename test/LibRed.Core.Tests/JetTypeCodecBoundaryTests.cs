@@ -200,6 +200,8 @@ public class JetTypeCodecBoundaryTests
     [InlineData("12345:only one colon and padding to 42.....")]
     [InlineData("abcdefghijklmnopqrs:tuvwxyzabcdefghijklmn:07")]
     [InlineData("9999999999999999999:0000000000000000000:07")]
+    [InlineData("0000000000000000000:0000000000000000000:08")]
+    [InlineData("-000000000000000000:0000000000000000000:07")]
     public void A_damaged_extended_datetime_reports_corruption(string text)
     {
         byte[] value = Encoding.ASCII.GetBytes(text.PadRight(42)[..42]);

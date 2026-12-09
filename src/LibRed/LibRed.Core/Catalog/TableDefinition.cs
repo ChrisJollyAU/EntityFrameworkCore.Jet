@@ -906,13 +906,13 @@ public sealed class TableDefinition : Page
     /// <b>18</b> — ACE's default for a bare <c>DECIMAL</c>, and <c>AccessTypeMapper</c>'s — because a 0 on disk leaves
     /// the value with no declared shape and ACE cannot materialise such a column (<c>AceCoreApiShapeProbeTests</c>,
     /// <c>decimal-precision-zero</c>). A Date/Time Extended column's scale is its fractional precision, which DDL
-    /// cannot declare: it is <b>7</b>, as Access's table designer writes it (verified: ACE's SQL DDL writes 0, and
+    /// cannot declare: its default is <b>7</b>, as Access's table designer writes it (verified: ACE's SQL DDL writes 0, and
     /// ACE's UPDATE then stores whole seconds — page-02b §3.4). Elsewhere those bytes are the LANGID.</summary>
     internal static (byte Precision, byte Scale) EffectiveDimensions(ColumnSpec spec) => spec.Type switch
     {
-        JetDataType.FixedPoint when spec.Precision == 0 => (DefaultNumericPrecision, spec.Scale),
-        JetDataType.DateTimeExtended => (spec.Precision, Storage.Types.JetTypeCodec.ExtendedDateTimePrecision),
-        _ => (spec.Precision, spec.Scale),
+        JetDataType.FixedPoint when spec.Precision == 0 => (DefaultNumericPrecision, spec.Scale ?? 0),
+        JetDataType.DateTimeExtended => (spec.Precision, spec.Scale ?? Storage.Types.JetTypeCodec.ExtendedDateTimePrecision),
+        _ => (spec.Precision, spec.Scale ?? 0),
     };
 
     /// <summary>What ACE declares for a bare <c>DECIMAL</c> or <c>NUMERIC</c> — measured, not assumed
@@ -920,12 +920,17 @@ public sealed class TableDefinition : Page
     /// 0: none of the 127 FixedPoint columns across 36 fixtures carries one.</summary>
     private const byte DefaultNumericPrecision = 18;
 
-    /// <summary>A NUMERIC/DECIMAL column's declared precision and scale, which nothing else checked — the width
-    /// check covers only the fixed 17 bytes. <c>AccessTypeMapper</c> enforces this on the SQL path; a direct
-    /// Core caller bypasses it. Precision 0 means "unspecified" (see <see cref="EffectiveDimensions"/>), not zero
-    /// digits, so only a positively wrong declaration is refused.</summary>
-    internal static void ValidateNumericPrecision(ColumnSpec spec)
+    /// <summary>Validates the DATETIME2 field width and scale and the NUMERIC precision and scale
+    /// before writing a descriptor. NUMERIC precision 0 selects the default in <see cref="EffectiveDimensions"/>.</summary>
+    internal static void ValidateDimensions(ColumnSpec spec)
     {
+        if (spec.Type == JetDataType.DateTimeExtended && spec.CalculatedExpression is null)
+        {
+            if (spec.Length != Storage.Types.JetTypeCodec.ExtendedDateTimeLength || !spec.IsFixedLength)
+                throw new NotSupportedException($"Column '{spec.Name}' requires a fixed-length 42-byte Date/Time Extended field.");
+            if (spec.Scale > Storage.Types.JetTypeCodec.ExtendedDateTimePrecision)
+                throw new NotSupportedException($"Column '{spec.Name}' declares a Date/Time Extended precision outside 0 through 7.");
+        }
         if (spec.Type is not JetDataType.FixedPoint || spec.Precision == 0) return;
 
         if (spec.Precision > Storage.Types.JetTypeCodec.MaxNumericPrecision)
@@ -968,7 +973,7 @@ public sealed class TableDefinition : Page
                     $"Column '{spec.Name}' has byte length {spec.Length}, which does not fit the TDEF field.");
             RowCodec.ValidateFieldWidth(spec.Name, spec.Type, spec.Length);
             JetDataTypeVersions.EnsureStorable(spec.Type, format.Version, spec.Name);
-            ValidateNumericPrecision(spec);
+            ValidateDimensions(spec);
             if (spec.OccupiesFixedData)
                 fixedBytes += spec.Length;
             if (!spec.IsFixedLength) variableColumns++;
@@ -1253,7 +1258,7 @@ public sealed class TableDefinition : Page
                 // as ACE's make-table leaves them on the columns after a Decimal (page-02b §3.4).
                 Collation = s.Collation ?? (s.Type == JetDataType.FixedPoint ? Collation.GeneralLegacy
                     : s.Precision != 0 && s.Type is not (JetDataType.Text or JetDataType.Memo)
-                        ? new Collation((CollatingOrder)s.Precision, Version: 0, SortId: s.Scale)
+                        ? new Collation((CollatingOrder)s.Precision, Version: 0, SortId: s.Scale ?? 0)
                     : collation),
                 ComplexId = s.ComplexId,
             });

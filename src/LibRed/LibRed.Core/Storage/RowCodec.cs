@@ -408,6 +408,9 @@ public sealed class RowCodec(IReadOnlyList<ColumnDef> columns, JetFormatBase for
     private static readonly object BoxedTrue = true;
     private static readonly object BoxedFalse = false;
 
+    // An index on Date/Time Extended distinguishes physical representations of the same instant.
+    internal bool StoredDateTimes { get; init; }
+
     /// <summary>Decodes the row into one value per column (aligned to <see cref="ColumnDef.Index"/>).</summary>
     public object?[] Decode(ReadOnlySpan<byte> row)
     {
@@ -438,6 +441,7 @@ public sealed class RowCodec(IReadOnlyList<ColumnDef> columns, JetFormatBase for
             throw new InvalidDataException(
                 $"Record is too large to read: {row.Length} bytes, and a record holds at most {_format.MaxRecordSize}.");
 
+        DateTimeProjection dateTimes = StoredDateTimes ? DateTimeProjection.StoredBytes : DateTimeProjection.RowValue;
         foreach (ColumnDef column in _columnArray)
         {
             bool present = layout.IsPresent(column.ColumnId);
@@ -460,9 +464,7 @@ public sealed class RowCodec(IReadOnlyList<ColumnDef> columns, JetFormatBase for
                 continue;
             }
 
-            ReadOnlySpan<byte> raw = column.IsFixedLength
-                ? FixedSlice(row, layout.FixedRegionLength, column)
-                : layout.VarChunk(column.VariableIndex);
+            ReadOnlySpan<byte> raw = layout.Field(column);
 
             // A calculated column stores ACE's cached result wrapped in an envelope, routed through a
             // long-value descriptor when the column owns a long-value map (which is how a calculated Memo
@@ -472,7 +474,7 @@ public sealed class RowCodec(IReadOnlyList<ColumnDef> columns, JetFormatBase for
                 ReadOnlySpan<byte> envelope = column.HasLongValueMap
                     ? Reader(column).Resolve(raw)
                     : raw;
-                values[column.Index] = CalculatedValue.Decode(column, envelope);
+                values[column.Index] = CalculatedValue.Decode(column, envelope, dateTimes);
                 continue;
             }
 
@@ -486,7 +488,7 @@ public sealed class RowCodec(IReadOnlyList<ColumnDef> columns, JetFormatBase for
                 continue;
             }
 
-            values[column.Index] = JetTypeCodec.Decode(column, raw);
+            values[column.Index] = JetTypeCodec.Decode(column, column.Type, raw, dateTimes);
         }
 
         return values;
@@ -541,17 +543,6 @@ public sealed class RowCodec(IReadOnlyList<ColumnDef> columns, JetFormatBase for
                 result[column.Index] = layout.VarChunk(column.VariableIndex).ToArray();
 
         return result;
-    }
-
-    private ReadOnlySpan<byte> FixedSlice(ReadOnlySpan<byte> row, int fixedRegionLength, ColumnDef column)
-    {
-        int start = _format.RowColumnCountSize + column.FixedOffset;
-        long end = (long)start + column.Length;
-        if (column.FixedOffset < 0 || column.Length < 0
-            || end > _format.RowColumnCountSize + (long)fixedRegionLength)
-            throw new InvalidDataException(
-                $"Row fixed value for column '{column.Name}' extends outside the fixed-data region.");
-        return row.Slice(start, column.Length);
     }
 
     /// <summary>The long-value reader, or a refusal naming the column that needed it. Silently returning the
@@ -644,6 +635,15 @@ public sealed class RowCodec(IReadOnlyList<ColumnDef> columns, JetFormatBase for
         private readonly ReadOnlySpan<byte> _row;
         private readonly ReadOnlySpan<byte> _nullBitmap;
         private readonly int _offsetSize;
+        private readonly int _countSize;
+
+        internal ReadOnlySpan<byte> Field(ColumnDef column)
+        {
+            if (!column.IsFixedLength) return VarChunk(column.VariableIndex);
+            if (column.FixedOffset < 0 || column.Length < 0 || (long)column.FixedOffset + column.Length > FixedRegionLength)
+                throw new InvalidDataException($"Row fixed value for column '{column.Name}' extends outside the fixed-data region.");
+            return _row.Slice(_countSize + column.FixedOffset, column.Length);
+        }
 
         /// <summary>The leading column count (= max column id + 1).</summary>
         public int ColumnCount { get; }
@@ -659,6 +659,7 @@ public sealed class RowCodec(IReadOnlyList<ColumnDef> columns, JetFormatBase for
         private Layout(ReadOnlySpan<byte> row, JetFormatBase format, bool hasVar)
         {
             int countSize = format.RowColumnCountSize;
+            _countSize = countSize;
             _row = row;
             _offsetSize = format.RowVariableOffsetSize;
             ColumnCount = ReadColumnCount(row, format);

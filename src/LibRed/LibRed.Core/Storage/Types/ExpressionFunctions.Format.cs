@@ -96,7 +96,7 @@ internal abstract partial class ExpressionFunctions<TExpression>
     /// <summary>A value as Format writes it without a format: as CStr does, but a date with its year padded and
     /// rounded to the second.</summary>
     private static string GeneralText(object value) =>
-        value is DateTime date ? VbaText.DateText(RoundToSecond(date), padYear: true) : ConcatText(value);
+        value is DateTime date ? VbaText.DateText(JetTypeCodec.RoundToSecond(date), padYear: true) : ConcatText(value);
 
     private static string NamedNumber(object? value, Func<object, string> write) =>
         value is null or string { Length: 0 } ? ""
@@ -122,14 +122,6 @@ internal abstract partial class ExpressionFunctions<TExpression>
         value is DateTime date ? date
         : FormatNumberOperand(value) is { } number ? OaDate(Dbl(number))
         : null;
-
-    /// <summary>A date rounded to the nearest second, as ACE writes it.</summary>
-    private static DateTime RoundToSecond(DateTime date)
-    {
-        long rest = date.Ticks % TimeSpan.TicksPerSecond;
-        long ticks = date.Ticks - rest + (rest >= TimeSpan.TicksPerSecond / 2 ? TimeSpan.TicksPerSecond : 0);
-        return ticks <= DateTime.MaxValue.Ticks ? new DateTime(ticks, date.Kind) : date;
-    }
 
     /// <summary>The format's sections, split at semicolons outside quotes and escapes.</summary>
     private static List<string> FormatSections(string format)
@@ -264,7 +256,7 @@ internal abstract partial class ExpressionFunctions<TExpression>
         if (value is null or string { Length: 0 })
             return "";
         return FormatDateOperand(value) is { } date
-            ? DateSymbols(RoundToSecond(date), format, first, rule)
+            ? DateSymbols(JetTypeCodec.RoundToSecond(date), format, first, rule)
             : ConcatText(value);
     }
 
@@ -842,6 +834,6 @@ internal abstract partial class ExpressionFunctions<TExpression>
             return null;
         if (Evaluate(f.Arguments[0]) is not { } value)
             return "";
-        return DateSymbols(RoundToSecond(ToDate(value)), DateTimeFormats[format], DayOfWeek.Sunday, CalendarWeekRule.FirstDay);
+        return DateSymbols(JetTypeCodec.RoundToSecond(ToDate(value)), DateTimeFormats[format], DayOfWeek.Sunday, CalendarWeekRule.FirstDay);
     }
 }
