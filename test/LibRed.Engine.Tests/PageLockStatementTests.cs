@@ -3527,6 +3527,51 @@ public class PageLockStatementTests
         Assert.Equal(3, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM D").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture));
     }
 
+    // What a COMMIT writes after a statement that failed to drop what is not there. ACE 16 (measured, the file calls
+    // traced, this table and these statements): ALTER TABLE D DROP CONSTRAINT nosuch takes the region-4 window, fails,
+    // and its COMMIT lets the window go and writes nothing — in a session that has created a table too; DROP INDEX
+    // nosuch ON D the same, but in a session that has created a table its COMMIT locks and writes MSysObjects'
+    // definition page, the slot one higher.
+    [Theory]
+    [InlineData(false, 0, 0)]
+    [InlineData(true, 0, 1)]
+    public void A_failed_DROP_CONSTRAINTs_COMMIT_writes_nothing_and_a_failed_DROP_INDEXs_the_catalog_definition_page_once_switched_on(
+        bool switchedOn, int afterConstraint, int afterIndex)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+            CreateD(new QueryEngine(earlier));
+
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int user = database.Channel.UserNumber!.Value;
+        using JetLockFile other = OtherUserOf(copy.Path);
+        if (switchedOn) engine.ExecuteNonQuery("CREATE TABLE Z1 (Id LONG)");
+        int slot = Slot(copy.Path, user);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.ThrowsAny<InvalidOperationException>(() => engine.ExecuteNonQuery("ALTER TABLE D DROP CONSTRAINT nosuch"));
+        engine.ExecuteNonQuery("COMMIT");
+        Assert.Equal(slot + afterConstraint, Slot(copy.Path, user));
+        AssertNothingLocked(other, copy.Path);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.ThrowsAny<InvalidOperationException>(() => engine.ExecuteNonQuery("DROP INDEX nosuch ON D"));
+        engine.ExecuteNonQuery("COMMIT");
+        Assert.Equal(slot + afterConstraint + afterIndex, Slot(copy.Path, user));
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // D with a primary key, two more indexes and three rows.
+    private static void CreateD(QueryEngine engine)
+    {
+        engine.ExecuteNonQuery("CREATE TABLE D (Id LONG CONSTRAINT pkD PRIMARY KEY, A LONG, B LONG, N TEXT(50))");
+        engine.ExecuteNonQuery("CREATE INDEX ixA ON D (A)");
+        engine.ExecuteNonQuery("CREATE INDEX ixB ON D (B)");
+        for (int i = 1; i <= 3; i++) engine.ExecuteNonQuery($"INSERT INTO D VALUES ({i}, {i * 10}, {i * 100}, 'n{i}')");
+    }
+
     // The catalog's own definition pages too: a CREATE TABLE, a DROP TABLE and a relationship inside a transaction hold
     // the catalog rows' pages and none of MSysObjects', MSysACEs' and MSysRelationships' definition pages, which the
     // COMMIT locks. ACE 16 (measured, the file calls traced): CREATE TABLE in a transaction takes the new table's

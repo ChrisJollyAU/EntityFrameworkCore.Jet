@@ -1059,7 +1059,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         // unique index, so DROP CONSTRAINT and DROP INDEX are interchangeable), or a table-level CHECK. Try each
         // in turn (all verified vs ACE); the index path itself rejects an FK-backing index, matching ACE.
         if (_database.DropConstraint(table, name)) return 0;
-        if (_database.DropIndex(table, name)) return 0;
+        if (_database.DropIndex(table, name, asConstraint: true)) return 0;
         if (_database.DropCheckConstraint(table, name)) return 0;
         throw new InvalidOperationException(
             $"ALTER TABLE '{table}' DROP CONSTRAINT '{name}': no foreign key, primary key, unique, or check " +

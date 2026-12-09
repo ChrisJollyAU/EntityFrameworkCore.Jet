@@ -1941,11 +1941,18 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     /// Returns false if no such index exists. Throws if the index backs a relationship (ACE rejects that —
     /// drop the relationship first). A multi-page TDEF is handled, and PK and unique indexes ARE droppable.
     /// </summary>
-    public bool DropIndex(string tableName, string indexName)
+    /// <param name="tableName">The table.</param>
+    /// <param name="indexName">The index.</param>
+    /// <param name="asConstraint">The statement is <c>ALTER TABLE … DROP CONSTRAINT</c>, which rewrites MSysObjects'
+    /// definition page (<see cref="DesignTable"/>) only once it has found what it drops: ACE's <c>COMMIT</c> after a
+    /// <c>DROP CONSTRAINT</c> of a name the table does not have writes nothing, where after a <c>DROP INDEX</c> of one
+    /// it writes that page (measured, locking.md §7.4).</param>
+    public bool DropIndex(string tableName, string indexName, bool asConstraint = false)
     {
-        TableDefinition table = DesignTable(tableName);
+        TableDefinition table = DesignTable(tableName, rewritesCatalog: !asConstraint);
         IndexDef? index = table.FindIndex(indexName);
         if (index is null) return false;
+        if (asConstraint) _channel.CatalogRewrite.DesignChange();
         _channel.RefuseIfReadOnly(ReadOnlyWrite.Design, table.Name);
 
         if (IndexParticipatesInRelationship(table, index, indexName))
@@ -2515,13 +2522,15 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     /// false if no CHECK of that name exists (so the caller can try other constraint kinds).</summary>
     public bool DropCheckConstraint(string tableName, string checkName)
     {
-        TableDefinition target = DesignTable(tableName);
+        // MSysObjects' definition page is rewritten only once the CHECK is found, as for an index (DropIndex).
+        TableDefinition target = DesignTable(tableName, rewritesCatalog: false);
         int tdefPage = target.DefinitionPage;
 
         byte[] blob = ReadObjectProperties(tdefPage) ?? [];
         var checks = PropertyBlob.ReadCheckConstraints(PropertyBlob.Read(blob)).ToList();
         if (checks.RemoveAll(c => _catalog.Names.Equals(c.Name, checkName)) == 0)
             return false; // no CHECK of that name — let the caller try FK/PK/unique
+        _channel.CatalogRewrite.DesignChange();
         _channel.RefuseIfReadOnly(ReadOnlyWrite.Design, target.Name);
 
         // Rewrite the list, or remove the entry when that was the last check — leaving every other

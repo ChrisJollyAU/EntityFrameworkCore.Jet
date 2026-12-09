@@ -711,9 +711,10 @@ public sealed class JetDatabase : IDisposable
     }
 
     /// <summary>Drops an index — DROP INDEX … ON table. Removes its TDEF blocks and frees its B-tree root.
-    /// Returns false if the index doesn't exist; throws if it backs a relationship.</summary>
-    public bool DropIndex(string table, string index) =>
-        new Catalog.SchemaEditor(_channel, Catalog, Collation).DropIndex(table, index);
+    /// Returns false if the index doesn't exist; throws if it backs a relationship. <paramref name="asConstraint"/>
+    /// says the statement is <c>ALTER TABLE … DROP CONSTRAINT</c> (<see cref="Catalog.SchemaEditor.DropIndex"/>).</summary>
+    public bool DropIndex(string table, string index, bool asConstraint = false) =>
+        new Catalog.SchemaEditor(_channel, Catalog, Collation).DropIndex(table, index, asConstraint);
 
     /// <summary>Drops a table — DROP TABLE. Removes its MSysObjects + MSysACEs rows and frees its pages.
     /// Returns false if the table doesn't exist; throws if it is in a relationship.</summary>
