@@ -66,10 +66,10 @@ public class DdlDmlTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
-    // The upgrade rides in the statement's own transaction, so a CREATE that fails after the format was
-    // raised must take the raise back down with it — on disk AND in memory. Getting only the disk half right
-    // would leave the open database claiming a version its file does not have, and the next DATETIME2 column
-    // would then be written into a file that never got upgraded.
+    // A CREATE of a name in use is refused before the format is raised, and leaves it as it was — on disk AND in
+    // memory (ACE 16, measured, these two statements: the version byte reads 0x02 after the second). Getting only
+    // the disk half right would leave the open database claiming a version its file does not have, and the next
+    // DATETIME2 column would then be written into a file that never got upgraded.
     [Fact]
     public void A_failed_statement_does_not_leave_the_format_raised()
     {
@@ -91,6 +91,51 @@ public class DdlDmlTests
 
             using (var reopened = JetDatabase.Open(path))
                 Assert.Equal(JetVersion.Version12_2007, reopened.Format.Version);
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // Once a statement has raised the format, the raise stays: a statement that fails after it, on its own or in a
+    // transaction then committed, and a ROLLBACK of one that succeeded, leave the file raised. ACE 16 (measured, S made
+    // so in an ACE 12 file, each statement in a session of its own): the version byte reads 0x05 after each of these but
+    // the ADD COLUMN of a name the table has, which is refused before the raise and leaves 0x02.
+    [Theory]
+    [InlineData("alone", "ALTER TABLE S ADD COLUMN V BIGINT", 0x02)]
+    [InlineData("commit", "ALTER TABLE S ADD COLUMN V BIGINT", 0x02)]
+    [InlineData("alone", "CREATE TABLE Q1 (Id LONG, B BIGINT, CONSTRAINT fkQ FOREIGN KEY (B) REFERENCES Missing (Id))", 0x05)]
+    [InlineData("commit", "CREATE TABLE Q1 (Id LONG, B BIGINT, CONSTRAINT fkQ FOREIGN KEY (B) REFERENCES Missing (Id))", 0x05)]
+    [InlineData("alone", "ALTER TABLE S ALTER COLUMN V BIGINT NOT NULL CONSTRAINT fkS REFERENCES Missing (Id)", 0x05)]
+    [InlineData("commit", "ALTER TABLE S ALTER COLUMN V BIGINT NOT NULL CONSTRAINT fkS REFERENCES Missing (Id)", 0x05)]
+    [InlineData("alone", "CREATE TABLE Q3 (Id LONG, B BIGINT, B BIGINT)", 0x05)]
+    [InlineData("commit", "CREATE TABLE Q3 (Id LONG, B BIGINT, B BIGINT)", 0x05)]
+    [InlineData("rollback", "ALTER TABLE S ADD COLUMN Big BIGINT", 0x05)]
+    public void A_format_raise_stays_when_its_statement_fails_or_is_rolled_back(string how, string statement, int version)
+    {
+        string path = CopyToTemp();
+        try
+        {
+            using (var setup = JetDatabase.Open(path, readOnly: false))
+            {
+                var e = new QueryEngine(setup);
+                e.ExecuteNonQuery("CREATE TABLE S (Id LONG CONSTRAINT pkS PRIMARY KEY, V LONG)");
+                e.ExecuteNonQuery("INSERT INTO S VALUES (1, 1)");
+            }
+
+            using (var db = JetDatabase.Open(path, readOnly: false))
+            {
+                var e = new QueryEngine(db);
+                if (how != "alone") e.ExecuteNonQuery("BEGIN TRANSACTION");
+                if (how == "rollback") e.ExecuteNonQuery(statement);
+                else Assert.ThrowsAny<Exception>(() => e.ExecuteNonQuery(statement));
+                if (how != "alone") e.ExecuteNonQuery(how == "rollback" ? "ROLLBACK" : "COMMIT");
+
+                Assert.Equal(version, (int)db.Format.Version);
+                Assert.Equal(version, db.DefinitionPage.JetVersion);
+                Assert.Equal(["Id", "V"], db.OpenTable("S").Definition.Columns.Select(c => c.Name));
+            }
+
+            using (var reopened = JetDatabase.Open(path))
+                Assert.Equal(version, (int)reopened.Format.Version);
         }
         finally { TemporaryDatabase.Delete(path); }
     }

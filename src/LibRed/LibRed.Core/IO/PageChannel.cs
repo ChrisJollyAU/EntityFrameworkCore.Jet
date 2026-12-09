@@ -393,6 +393,10 @@ public sealed class PageChannel : IDisposable
     /// <see cref="JetFormatBase.Version"/>, so the swap changes what the database reports about itself and nothing about how
     /// it is parsed.
     /// </summary>
+    /// <remarks>A raise is kept through the rollback of the transaction that made it, and of the statement, as ACE keeps
+    /// it: a statement that fails after it has raised the version, and a <c>ROLLBACK</c> of one that succeeded, leave the
+    /// file raised (measured, docs/format/page-00-database.md). The rollback makes the raise again (<see cref="RollbackTransaction"/>,
+    /// <see cref="RollbackToSavepoint"/>).</remarks>
     internal bool RaiseFormatVersion(byte version)
     {
         byte[] page0 = ReadPage(0).Span.ToArray();
@@ -412,6 +416,7 @@ public sealed class PageChannel : IDisposable
         LockAtCommit(0);
         WritePage(0, page0);
         _format = JetFormatBase.FromVersionByte(version);
+        if (_tx.Active is not null) _tx.FormatRaisedTo = version;
         return true;
     }
 
@@ -1645,10 +1650,11 @@ public sealed class PageChannel : IDisposable
         // is written without waiting for another user.
         EndConsideredRows();
         Hold[] locked = DetachFrames(0);
+        byte raisedTo = _tx.FormatRaisedTo;
         EndTransactionState();   // the staged releases with it: a rolled-back free frees nothing
         try
         {
-            ResyncFormatVersion();   // a discarded format raise must not stay raised in memory
+            ResyncFormatVersion();   // the format is the file's again, until the raise is made again below
             // What the rollback writes is gathered into two transactions of its own, each published as one batch, a page it
             // leaves as committed not at all: first the AutoNumbers drawn, as ACE writes them at once, then the global maps
             // put right and the counting a failure keeps, as ACE's rollback writes them (locking.md §8.5).
@@ -1661,6 +1667,13 @@ public sealed class PageChannel : IDisposable
                     // ACE's does: while the look is refused, once for each table it has open — the last after the definition
                     // pages of the counts it keeps (measured). A ROLLBACK leaves them to the session's next look.
                     if (failedOnly && allocation is not null) Allocator.RollBackTo(allocation, failed);
+                    // A format version the transaction raised stays raised, written at once with the AutoNumbers, as ACE's
+                    // ROLLBACK writes page 0 (RaiseFormatVersion).
+                    if (!failedOnly && raisedTo != 0)
+                    {
+                        LockForUpdate(0);
+                        RaiseFormatVersion(raisedTo);
+                    }
                     for (int table = 1; failedOnly && failed && table < tables && Allocator.IsLookDue; table++) Allocator.Look();
                     RestoreKeptCounters(failed, onCommitted: true, failedOnly);
                     if (failedOnly && failed && Allocator.IsLookDue) Allocator.Look();
@@ -1727,6 +1740,8 @@ public sealed class PageChannel : IDisposable
         try
         {
             ResyncFormatVersion();   // page 0 may have been one of the restored images
+            // A format version raised in the frames rolled back stays raised (RaiseFormatVersion).
+            if (_tx.FormatRaisedTo != 0) RaiseFormatVersion(_tx.FormatRaisedTo);
             if (mark.Allocation is { } allocation)
             {
                 Allocator.LockGlobalMapsFor(allocation);

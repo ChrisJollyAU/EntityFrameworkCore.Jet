@@ -147,8 +147,8 @@ Treat the number as of its date — an EF Core version bump moves it.
   that ACE 16 added both at once is wrong.
   The **format auto-upgrade** comes with them: DDL that introduces either type raises the open file's version
   byte rather than refusing, which is what Access itself does (`docs/format/page-00-database.md`, where both
-  routes are measured). The raise joins the statement's transaction, so a failed `CREATE`/`ALTER` takes it
-  back down. ACE opens a file LibRed upgraded this way and reads the value that forced it. The upgrade is
+  routes are measured). A raise stays once made, as ACE's does: a `CREATE`/`ALTER` that fails after it,
+  or is rolled back, leaves the file raised. ACE opens a file LibRed upgraded this way and reads the value that forced it. The upgrade is
   one-way and unavoidable — an older Access cannot open the result, but neither could it read the column —
   so `CreateDatabase(…, version:)` remains the way to *start* at a format rather than arrive at one.
 - **Database creation** — LibRed synthesises a new `.mdb`/`.accdb` page by page, with no DAO, no ADOX and no

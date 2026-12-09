@@ -313,8 +313,9 @@ the names are `JetVersion` / `JetDataTypeVersions` / `RaiseFormatFor`:
 - `SchemaEditor.RaiseFormatFor` → `PageChannel.RaiseFormatVersion` **raises the file's version byte** rather than
   refusing the DDL, which is what ACE itself does — in CREATE TABLE, ADD COLUMN and ALTER COLUMN, for the SQL path
   and the Core API alike, once the statement's checks (the read-only refusal among them) have passed. The raise goes
-  through `WritePage`, so it joins the statement's transaction and a failed `CREATE`/`ALTER` takes it back down;
-  both rollback paths re-derive the in-memory `Format` from the version byte then visible, and
+  through `WritePage` and joins the statement's transaction, but it stays once made, as ACE's does (measured): a
+  `CREATE`/`ALTER` that fails after it, or is rolled back, leaves the file raised — both rollback paths make the
+  raise again, after re-deriving the in-memory `Format` from the version byte then visible — and
   `JetDatabase.DefinitionPage` re-reads itself when its version no longer matches. A Jet MDB cannot take an ACE
   version and is refused. `JetDataTypeVersions.EnsureStorable` (in `TableDefinition`) refuses whatever reaches it
   unraised. A stored query's `BIGINT`/`DATETIME2` *parameter* declares no storage: ACE stores it on an ACE 12 file

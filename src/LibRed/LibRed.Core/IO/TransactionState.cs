@@ -69,6 +69,10 @@ internal sealed class TransactionState
     /// <summary>Whether the transaction has changed the schema.</summary>
     public bool SchemaDirty;
 
+    /// <summary>The format version the transaction has raised the file to (<see cref="PageChannel.RaiseFormatVersion"/>),
+    /// which a rollback of it keeps; 0 with none.</summary>
+    public byte FormatRaisedTo;
+
     /// <summary>Whether the transaction's commit has looked at the global maps for the pages it staged.</summary>
     public bool LookedForStaged;
 
@@ -171,6 +175,7 @@ internal sealed class TransactionState
         Active = null;
         PageCount = 0;
         SchemaDirty = false;
+        FormatRaisedTo = 0;
         LookedForStaged = false;
         MapsHeldBack = null;
         _records.Clear();

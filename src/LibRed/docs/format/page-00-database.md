@@ -104,12 +104,18 @@ raises the version byte, and clears the minor, instead of refusing (`SchemaEdito
 the read-only refusal among them — have passed). Three properties are worth recording, because each is a place the
 obvious implementation goes wrong:
 
-- The write goes through `PageChannel.WritePage`, not the stream, so it **joins the statement's transaction**.
-  A `CREATE TABLE` that raises the format and then fails takes the raise back down with it.
-- The in-memory `Format` is *not* transactional on its own, so both rollback paths (`RollbackTransaction`
-  and the savepoint `RestoreOverlay`) re-derive it from the version byte then visible, and `JetDatabase`
-  re-reads `DefinitionPage` whenever its version byte no longer matches that `Format`. Getting only the disk half
-  right leaves an open database claiming a version its file does not have.
+- **A raise stays.** In ACE a statement that fails after it has raised the version leaves the file raised — a
+  `CREATE TABLE` naming a missing table in a `FOREIGN KEY`, declaring two primary keys or naming a column twice,
+  an `ALTER COLUMN` whose `REFERENCES` names a missing table — and so does a `ROLLBACK` of an `ADD COLUMN` that
+  succeeded. A statement refused before the raise leaves the version as it was: a `CREATE TABLE` of a name in
+  use, an `ADD COLUMN` of a name the table has. LibRed keeps the raise the same way: the write goes through
+  `PageChannel.WritePage` and joins the statement's transaction, and a rollback of that transaction, or of the
+  statement inside it, makes the raise again (`PageChannel.RollbackTransaction`, `RollbackToSavepoint`). Not
+  matched: LibRed refuses two primary keys as it parses the statement, before any raise.
+- The in-memory `Format` is *not* transactional on its own, so both rollback paths re-derive it from the version
+  byte then visible before they make the raise again, and `JetDatabase` re-reads `DefinitionPage` whenever its
+  version byte no longer matches that `Format`. Getting only the disk half right leaves an open database
+  claiming a version its file does not have.
 - It is one-way: there is no downgrade, and an Access older than the new format can no longer open the file.
   That is inherent — the column it would find is one it could not read either.
 

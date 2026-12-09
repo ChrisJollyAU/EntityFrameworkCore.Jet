@@ -54,9 +54,10 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
     /// type, or a calculated column's ACE 14, the floor its own <c>FCMinReadVer</c> property declares — as Access
     /// itself does rather than refusing the DDL (verified: ACE adding a Date/Time Extended column to an ACE 12 file
     /// moves the version byte to 0x06 and nothing else; docs/format/page-00-database.md). A Jet MDB cannot take an
-    /// ACE version and is refused. It joins the caller's transaction, so a failed statement takes the version back
-    /// down with it, and it runs after the statement's checks, so a read-only database is refused rather than
-    /// written. Returns whether it raised the version: page 0 is then written, and locked where the caller locks it
+    /// ACE version and is refused. It joins the caller's transaction and stays once made, a statement that then fails
+    /// or is rolled back leaving the file raised, as ACE's does (<see cref="PageChannel.RaiseFormatVersion"/>); it
+    /// runs after the statement's checks, so a read-only database is refused rather than written. Returns whether it
+    /// raised the version: page 0 is then written, and locked where the caller locks it
     /// (<see cref="DeclareMinimumVersion"/>).</summary>
     private bool RaiseFormatFor(IReadOnlyList<ColumnSpec> columns)
     {

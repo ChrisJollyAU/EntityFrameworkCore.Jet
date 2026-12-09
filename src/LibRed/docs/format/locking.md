@@ -1038,7 +1038,11 @@ failure of what it took. The `COMMIT` then rewrites MSysObjects' definition page
 `DROP COLUMN`, `DROP CONSTRAINT`, `DROP TABLE` and `ADD COLUMN`. A failed `ADD CONSTRAINT … FOREIGN KEY` has written
 its catalog rows by then and leaves their counts on pages 2, 3 and 5, with both tables' definition pages written at
 the `COMMIT`; a unique index refused over duplicates and an `ALTER COLUMN` refused at a value have the table's
-definition page written at the `COMMIT` too.
+definition page written at the `COMMIT` too, in a session that has written no system table as well: after the index
+as it was, with page 1 (the look, for the pages the index took); after the `ALTER COLUMN` with its column-id
+high-water (offset `0x29`) one higher, the only byte of the file that changes. The same two statements failing on
+their own, or in a transaction then rolled back, write no definition page and leave the high-water as it was: two
+failed `ALTER COLUMN`s on their own and then an `ADD COLUMN` raise it by the one the `ADD COLUMN` takes.
 
 **Beside another user holding one of its pages** (the other user's byte in the page's region-2 window):
 
@@ -1321,7 +1325,11 @@ is appended.
   `COMMIT` writes on the definition page.
 - A `DELETE` writes no TDEF page early, nor holds it; a `DELETE` that reserved a run writes page 1 alone, about
   500 ms after it, and the pages it frees are given back at close ([page-05 §9.1](page-05-usage-maps.md)).
-- A statement that raises the format version writes page 0 alone about 500 ms after it (§7.4).
+- A statement that raises the format version writes page 0 alone about 500 ms after it (§7.4), and lets page 0 go.
+  A `COMMIT` that comes before the wait is over writes page 0 in its own batch, first of its existing pages; a
+  `ROLLBACK` that comes before it writes page 0 alone, at once. The raise stays either way: a `ROLLBACK`, and a
+  statement that fails after raising it, leave the file at the raised version
+  ([page-00](page-00-database.md)).
 
 ### 8.4 `COMMIT` and `ROLLBACK`
 
@@ -1946,7 +1954,7 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | A large statement on its own | written in several batches while it runs | one batch |
 | A wait that does not end | about half of the statements begun less than a second after the last deferred write are left to the next statement, `COMMIT`, `ROLLBACK` or close | every wait ends |
 | A free map's record grown inside a transaction | written early, about 500 ms after the statement | held to `COMMIT` |
-| Format-version raise in a transaction | page 0 written alone about 500 ms after; MSysObjects' usage-map page locked | page 0 with the `COMMIT`; that map page not locked |
+| Format-version raise in a transaction | page 0 written alone about 500 ms after, or by a `COMMIT` or `ROLLBACK` that comes first; MSysObjects' usage-map page locked | page 0 with the `COMMIT`, or by the `ROLLBACK`; that map page not locked |
 | A multi-row `UPDATE` refused at a later row | keeps the rows before it | undoes the whole statement (statement semantics the engine owns) |
 | A refused page of a waiting batch, seen by another connection of the process | its `SELECT` fails 3046; its `UPDATE` fails 3046 at once | reads the page from the shared cache: the `SELECT` runs; the `UPDATE` fails 3218 after the retries |
 | A batch that meets a refused page | the pages before it stay written and the slot at `00 00` until a later `COMMIT` writes the batch again | undone: pages and slot put back |
@@ -2012,9 +2020,7 @@ Unmeasured, and so not stated as fact above:
 - Design changes: what orders the definition pages among a statement's last locks and a `COMMIT`'s; a rename of a
   relationship's table (the pages of MSysRelationships it locks); what a design change does beside another user
   holding a data, index or usage-map page of the table, or MSysObjects' index page; whether a second user that is
-  merely connected, or has the table's rows open, changes a design change's locks or their order; a statement that
-  raises the version inside a transaction whose `COMMIT` comes within the 500 ms; what is written to a definition page
-  by the `COMMIT` after a design change that failed at a value or over duplicates.
+  merely connected, or has the table's rows open, changes a design change's locks or their order.
 - An index of more than two levels: whether a node's shared byte is kept, inside a transaction, through a statement
   that fails; what a root that splits is locked with.
 - A row moved out of its page: why its `UPDATE` locks a second data page with room that it does not use, and the
