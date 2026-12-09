@@ -1920,6 +1920,37 @@ public class PageLockStatementTests
         Assert.Equal(2, Convert.ToInt32(engine.ExecuteQuery($"SELECT Tag FROM {table} WHERE Id = 2").Rows.Single()[0], System.Globalization.CultureInfo.InvariantCulture));
     }
 
+    // A DELETE reads no chained memo for a rule of the row. ACE 16 (measured, the file calls traced, these tables and
+    // this statement, row (2, 1, the chained memo), another handle holding the chain's first page exclusively): with a
+    // CHECK that names the memo, with the memo NOT NULL, with a CHECK that reads the table in a subquery and with a
+    // calculated column reading the memo, DELETE … WHERE Id = 2 waits the one round of the chain's own lock (2.2 to
+    // 2.3 s), deletes the row and leaves the chain.
+    [Theory]
+    [InlineData("CREATE TABLE MK (Id LONG CONSTRAINT pkMK PRIMARY KEY, Tag LONG, Notes MEMO, L LONG AS (Len([Notes])))", "MK")]
+    [InlineData("CREATE TABLE MC (Id LONG CONSTRAINT pkMC PRIMARY KEY, Tag LONG, Notes MEMO, CONSTRAINT ckMC CHECK (Len(Notes) > 0))", "MC")]
+    [InlineData("CREATE TABLE MN (Id LONG CONSTRAINT pkMN PRIMARY KEY, Tag LONG, Notes MEMO NOT NULL)", "MN")]
+    [InlineData("CREATE TABLE MS (Id LONG CONSTRAINT pkMS PRIMARY KEY, Tag LONG, Notes MEMO, CONSTRAINT ckMS CHECK ((SELECT COUNT(*) FROM MS) < 5))", "MS")]
+    public void A_DELETE_reads_no_chained_memo_for_a_CHECK_or_a_required_column(string create, string table)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery(create);
+        engine.ExecuteNonQuery($"INSERT INTO {table} (Id, Tag, Notes) VALUES (2, 1, @p)", new Dictionary<string, object?> { ["@p"] = Chained });
+        TestDatabases.AwaitDeferredWrite(database);
+        int first = Assert.Single(HoldingText(copy.Path, '币'));
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        HoldExclusive(other, first);
+        var wait = Stopwatch.StartNew();
+        Assert.Equal(1, engine.ExecuteNonQuery($"DELETE FROM {table} WHERE Id = 2"));
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 3800);
+        ReleaseExclusive(other, first);
+        Assert.Empty(engine.ExecuteQuery($"SELECT Id FROM {table}").Rows);
+        Assert.Single(HoldingText(copy.Path, '币'));
+    }
+
     // Where a statement reads a chained memo it does not set — for a CHECK that names it, or to key an index entry
     // again — and another user holds the chain's first page exclusively, it fails after one round of retries with the
     // error of what asked for the value. ACE 16 (measured, the file calls traced, these tables and statements, row

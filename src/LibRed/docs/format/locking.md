@@ -818,7 +818,10 @@ not the statement read the value first.
   and a column the `SET` names. Refused there by another user's exclusive lock, after one round: the `CHECK`'s
   *"Error evaluating \<name\> CHECK constraint. \<name\>"* — **3802**, naming the first `CHECK` that names the column
   — and the index's *"The search key was not found in any record."* — **3709**. A `DELETE` of a row whose memo an
-  index has fails with 3709 the same, the row left.
+  index has fails with 3709 the same, the row left. A `DELETE` reads no long value for a rule: with a `CHECK` that
+  names the memo, with the memo `NOT NULL`, with a calculated column reading it and with a `CHECK` reading the table
+  in a subquery it waits the one
+  round of the chain's own lock, deletes the row and leaves the chain, as below.
 - **Refused.** Against another user's **exclusive** lock on the first page the shared byte is refused, one round,
   and no upgrade is tried: the `UPDATE` fails with **3624**; the `DELETE` waits the round, deletes the row and
   leaves that chain, giving back the row's other chains as usual. Against another user's **shared byte** there the

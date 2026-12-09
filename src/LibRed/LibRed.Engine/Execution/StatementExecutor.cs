@@ -2269,10 +2269,9 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             tables[t].Table is { } table && Planning.ColumnPruning.Mask(table.Definition, _readNames) is not null)];
         if (pruned.Length == 0) return;
         // What the table reads of a row to write it, and what this statement's own rules look at besides
-        // (Table.ReadToWrite): the columns the statement names. An UPDATE reads no long value for a column that may not
-        // be Null, as ACE's reads none, and one a CHECK names only as that CHECK is evaluated (UpdateRow; measured,
-        // locking.md §6.5). A DELETE reads a column that may not be Null and every stored column of a table with a
-        // CHECK.
+        // (Table.ReadToWrite): the columns the statement names. Neither an UPDATE nor a DELETE reads a long value for
+        // a column that may not be Null or for a CHECK, as ACE's read none; an UPDATE reads one a CHECK names as that
+        // CHECK is evaluated (UpdateRow), and a DELETE holds its CHECKs to no row's values (measured, locking.md §6.5).
         Dictionary<int, bool[]> written = pruned.ToDictionary(ti => ti, ti =>
         {
             Table table = tables[ti].Table!;
@@ -2282,10 +2281,8 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             if (set is not null)
                 foreach (ForeignKey fk in ForeignKeysOf(table.Name).Where(f => f.CascadeUpdate))
                     set.UnionWith(EndsOf(fk).ChildColumns);
-            bool check = table.Definition.CheckConstraints.Count > 0;
             return table.ReadToWrite(set, rules: table.Definition.Columns
-                .Where(c => set is null && !c.IsCalculated && (check || !c.IsNullable) || _readNames!.Contains(c.Name))
-                .Select(c => c.Index));
+                .Where(c => _readNames!.Contains(c.Name)).Select(c => c.Index));
         });
 
         var done = new HashSet<object?[]>(ReferenceEqualityComparer.Instance);

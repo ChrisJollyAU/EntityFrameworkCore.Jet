@@ -331,13 +331,12 @@ public sealed class Table
     /// of that index or expression, and a <c>DELETE</c> deletes the row and leaves the chain (measured, locking.md
     /// §6.5).</summary>
     /// <param name="set">The columns the rewrite sets, or null for a delete.</param>
-    /// <param name="rules">The columns the caller reads besides, to hold the row to rules of its own that the table
-    /// does not check — a statement's <c>CHECK</c>s, and the columns it names: read whatever they are.</param>
+    /// <param name="rules">The columns the caller reads besides — those a statement names: read whatever they
+    /// are.</param>
     internal bool[] ReadToWrite(IReadOnlySet<int>? set, IEnumerable<int>? rules = null)
     {
-        // A delete removes every index entry, and reads every long value of a table with a calculated column.
-        bool calculated = set is null && Definition.Columns.Any(c => c.IsCalculated);
-        int[] unread = LongValues.Length == 0 ? [] : [.. LongValues.Where(c => set is null ? !calculated && c.Keyed.Count == 0
+        // A delete removes every index entry, and computes nothing.
+        int[] unread = LongValues.Length == 0 ? [] : [.. LongValues.Where(c => set is null ? c.Keyed.Count == 0
             : !set.Contains(c.Column) && !c.Keyed.Overlaps(set) && !c.Computed.Overlaps(set)).Select(c => c.Column)];
         bool[] read = unread.Length == 0 ? StoredColumns
             : unread.Length == LongValues.Length ? _storedButLongValues ??= Without(StoredColumns, unread)
