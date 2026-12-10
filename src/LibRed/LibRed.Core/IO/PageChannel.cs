@@ -1865,6 +1865,16 @@ public sealed class PageChannel : IDisposable
             taken.AddRange(pages);
         }
 
+        // Page 0 with the format version a statement of the transaction raised goes as the maps' pages do: ACE writes it
+        // alone about 500 ms after the statement and lets it go (measured, locking.md §8.3).
+        if (!failed && _tx.FormatRaisedTo != 0 && _tx.Find(0) is { Image: { } raised, Derived: { } unraised }
+            && !transaction.RestoresImageOf(0) && SamePage(0, unraised, Committed(0)))
+        {
+            images[0] = raised;
+            maps = [.. maps, 0];
+            _tx.FormatRaisedTo = 0;   // the file's now: no rollback has it to make again
+        }
+
         var definitions = new List<int>();
         foreach (int page in Counters.Pages())
         {

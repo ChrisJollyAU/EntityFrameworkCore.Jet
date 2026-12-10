@@ -1940,7 +1940,7 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | Design change: a view or relationship | read byte of a view's source; MSysComplexColumns opened | neither |
 | `ADD COLUMN … COUNTER` to a table with rows | data page, definition page, catalog row | the catalog row's page first |
 | `ALTER COLUMN` | takes the first row's chain bytes | reads every row's long values, taking each chain's byte |
-| `ALTER COLUMN` from `COUNTER` to `LONG`; to `COUNTER` with rows | lays the rows again and rebuilds the index; refuses (3259) | does neither; goes ahead |
+| `ALTER COLUMN` from `COUNTER` to `LONG`; to `COUNTER` with rows | lays the rows again and rebuilds the index; refuses (3259) | does neither; goes ahead — the promotion by design, as a change ACE cannot make (`SchemaEditor.AlterColumn`) |
 | `DROP INDEX` in a transaction | locks the usage-map page at `COMMIT` | at the statement |
 | Release order of a design change's pages | the reverse of the lock order | the lock order |
 | `ADD`/`DROP CONSTRAINT … CHECK` | — | leaves the check's catalog row's bytes elsewhere in the data page's free space, and locks the property page and the catalog row in the other order |
@@ -1954,7 +1954,7 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | A large statement on its own | written in several batches while it runs | one batch |
 | A wait that does not end | about half of the statements begun less than a second after the last deferred write are left to the next statement, `COMMIT`, `ROLLBACK` or close | every wait ends |
 | A free map's record grown inside a transaction | written early, about 500 ms after the statement | held to `COMMIT` |
-| Format-version raise in a transaction | page 0 written alone about 500 ms after, or by a `COMMIT` or `ROLLBACK` that comes first; MSysObjects' usage-map page locked | page 0 with the `COMMIT`, or by the `ROLLBACK`; that map page not locked |
+| Format-version raise in a transaction | MSysObjects' usage-map page locked by the statement | not locked |
 | A multi-row `UPDATE` refused at a later row | keeps the rows before it | undoes the whole statement (statement semantics the engine owns) |
 | A refused page of a waiting batch, seen by another connection of the process | its `SELECT` fails 3046; its `UPDATE` fails 3046 at once | reads the page from the shared cache: the `SELECT` runs; the `UPDATE` fails 3218 after the retries |
 | A batch that meets a refused page | the pages before it stay written and the slot at `00 00` until a later `COMMIT` writes the batch again | undone: pages and slot put back |
@@ -1965,8 +1965,10 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | `UserCommitSync`, `ExclusiveAsyncDelay`, settings as per-connection properties | present | not there |
 | Closing user's read of page 0 before its tries of `00 00` slots | read after a poll had seen a slot change; not in a session shorter than 5 s | always read |
 
-LibRed's `INSERT` counts a random AutoNumber's named value by its sequential rule: it does not lower the counter, where
-ACE sets it to the value named.
+An `INSERT` naming a value for a sequential AutoNumber sets ACE's counter to that value, a lower one included (50,
+then 7, then the next id drawn is 8); LibRed's moves the counter only on in its increment's direction, by its
+owner's choice, so that the next id drawn does not repeat a row's. A random AutoNumber's counter moves up to a
+named value and never down in both (named 5 after 1 gives 5; named −7 after 6 leaves 6).
 
 ## 12. Not known
 

@@ -3563,6 +3563,52 @@ public class PageLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
+    // A statement that raises the format version inside a transaction locks page 0, and page 0 is written alone about
+    // 500 ms after it and let go, ahead of the COMMIT. ACE 16 (measured, the file calls traced, S (Id LONG PRIMARY KEY,
+    // V LONG) with a row in an ACE 12 file, these statements): after ALTER TABLE S ADD COLUMN Big BIGINT page 0 is held
+    // and nothing written; 1.5 s on the version byte reads 5, the slot is one higher and page 0 is free; the COMMIT
+    // then moves the slot once more, and a ROLLBACK in its place writes nothing. A COMMIT or a ROLLBACK that comes at
+    // once writes page 0 itself: the slot one higher in all, the version 5.
+    [Theory]
+    [InlineData(true, "COMMIT", 2)]
+    [InlineData(true, "ROLLBACK", 1)]
+    [InlineData(false, "COMMIT", 1)]
+    [InlineData(false, "ROLLBACK", 1)]
+    public void A_format_raise_in_a_transaction_writes_page_0_about_500_ms_after_its_statement(bool waits, string end, int slots)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE S (Id LONG CONSTRAINT pkS PRIMARY KEY, V LONG)");
+            setup.ExecuteNonQuery("INSERT INTO S VALUES (1, 1)");
+        }
+
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int user = database.Channel.UserNumber!.Value, slot = Slot(copy.Path, user);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        byte Version() => Formats.JetFormatBase.ReadVersionByte(FileBytes(copy.Path));
+        Assert.Equal(2, Version());
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("ALTER TABLE S ADD COLUMN Big BIGINT");
+        Assert.False(ExclusiveIsFree(other, 0));
+        Assert.Equal((2, slot), (Version(), Slot(copy.Path, user)));
+        if (waits)
+        {
+            Thread.Sleep(1000);
+            Assert.Equal((5, slot + 1), (Version(), Slot(copy.Path, user)));
+            Assert.True(ExclusiveIsFree(other, 0));
+        }
+
+        engine.ExecuteNonQuery(end);
+        Assert.Equal((5, slot + slots), (Version(), Slot(copy.Path, user)));
+        AssertNothingLocked(other, copy.Path);
+        Assert.Equal(end == "COMMIT", database.Catalog.FindTable("S")!.FindColumn("Big") is not null);
+    }
+
     // D with a primary key, two more indexes and three rows.
     private static void CreateD(QueryEngine engine)
     {
