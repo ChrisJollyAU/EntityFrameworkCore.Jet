@@ -1069,17 +1069,19 @@ public sealed class PageChannel : IDisposable
     /// <summary>Lets go of the write lock the open transaction took on <paramref name="page"/> when it has written nothing on
     /// it: a row a statement locked the page for and then passed over. The page stays held while the statement holds it for
     /// another row (<see cref="LockForRow"/>), where ACE, which works row by row, lets the row's page go at once (locking.md
-    /// §9.3). A relocated row's page it was moved to (<paramref name="movedTo"/>) is held for the row no longer and is kept,
-    /// let go by the pass-over of the last other row on it.</summary>
+    /// §9.3). A relocated row's page it was moved to (<paramref name="movedTo"/>) goes the same way, after the page of its
+    /// pointer, as ACE lets go of the two (measured).</summary>
     internal void LetGoUnwritten(int page, int? movedTo = null)
     {
-        if (movedTo is { } moved) _ledger.Release(_ledger.Rows, new HeldLock(JetLockRegion.WriteRead, moved, Exclusive: true));
-        var pageLock = new HeldLock(JetLockRegion.WriteRead, page, Exclusive: true);
-        _ledger.Release(_ledger.Rows, pageLock);
-        if (_ledger.Holds(_ledger.Rows, pageLock)) return;
-        if (_tx.Find(page) is not { Joined: true, Image: null } record) return;
-        _ledger.Release(LeaveTransaction(record)!);
-        _tx.DropIfEmpty(record);
+        foreach (int held in movedTo is { } moved ? (ReadOnlySpan<int>)[page, moved] : [page])
+        {
+            var pageLock = new HeldLock(JetLockRegion.WriteRead, held, Exclusive: true);
+            _ledger.Release(_ledger.Rows, pageLock);
+            if (_ledger.Holds(_ledger.Rows, pageLock)) continue;
+            if (_tx.Find(held) is not { Joined: true, Image: null } record) continue;
+            _ledger.Release(LeaveTransaction(record)!);
+            _tx.DropIfEmpty(record);
+        }
     }
 
     // The page leaves the open transaction: its lock and the committed image its change derived from are the transaction's no

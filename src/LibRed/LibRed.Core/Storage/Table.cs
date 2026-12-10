@@ -572,7 +572,7 @@ public sealed class Table
     /// <summary>Lets go of the page of the row at <paramref name="id"/> that <see cref="LockRow"/> locked, when the
     /// statement passes the row over and has written nothing on the page, once the statement holds it for no other row:
     /// ACE, row by row, lets the page go at once (measured, locking.md §9.3). A relocated row's page it
-    /// was moved to is kept, what ACE does with it not measured (locking.md §12).</summary>
+    /// was moved to goes with it, on the same terms, as ACE lets go of both (measured).</summary>
     public void PassOver(RowId id) =>
         Channel.LetGoUnwritten(id.Page, FindRow(id, toWrite: false, out _, out int rowPage) && rowPage != id.Page ? rowPage : null);
 

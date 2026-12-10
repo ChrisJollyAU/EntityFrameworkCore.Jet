@@ -938,7 +938,9 @@ after one round. Setting columns of both tables locks and writes both rows' page
 (§6.2), and writes the page holding the row's pointer with the page the row is on. An `UPDATE` of a relocated row
 locks the pointer's page and reads it, then locks the page the row was moved to and reads it, and writes both. An
 `UPDATE` from a connection that has both pages cached keeps a change another user made to the row where it was moved
-to, the pointer's page left as it was: the `SET` is written on the row as read under the lock (§9.3). An `UPDATE` of
+to, the pointer's page left as it was: the `SET` is written on the row as read under the lock (§9.3). An `UPDATE`
+that passes a relocated row over — the row as read under the lock no longer matching — lets go of the pointer's page
+and then of the page the row was moved to, inside the statement, in a transaction too. An `UPDATE` of
 a relocated row also locks a second data page with room that it does not use, and the table's usage-map page, which
 it does not write.
 
@@ -1245,7 +1247,9 @@ locks go:
 
 It is **not** written by the OLE DB API's `BeginTransaction`, by a statement inside a transaction (the batch goes
 out when its wait is over, the transaction still open), by a nested transaction's rollback, or by another connection
-of the process, which has a wait of its own.
+of the process, which has a wait of its own. A transaction's `UPDATE` of a row on a page the waiting batch is still
+to append — the first row of a table, just inserted — locks that page though the file does not reach it yet; the
+batch then appends it, the lock held, and the `COMMIT` writes it again.
 
 **The wait starts again** each time a page joins what waits: an autocommit `UPDATE`, and a transaction's `INSERT`
 whose early write (§8.3) joins it while it waits, go out as one batch about 500 ms after the `INSERT`. A statement
@@ -1933,7 +1937,7 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | An `UPDATE` of a referenced key | looks for the children before the new entry is placed | after |
 | A row failing two rules | refused by the first index in index order; a `CHECK` before any index | an `UPDATE`'s duplicate key is found before the row is written; a `CHECK` is evaluated after the row is written, its parents' bytes taken first |
 | A relocated row's `UPDATE` | locks a second data page with room and the usage-map page, writing neither | locks neither |
-| A row an `UPDATE` passes over, or a `DELETE` finds gone (§9.3) | works row by row: the page let go at once, unless the statement has written a row of it, and locked again for the next row on it | locks every row's page before it writes any, so a page is let go of a row passed over only once the statement holds it for no other row; a relocated row's page it was moved to is kept with the statement's other pages |
+| A row an `UPDATE` passes over, or a `DELETE` finds gone (§9.3) | works row by row: the page let go at once, unless the statement has written a row of it, and locked again for the next row on it | locks every row's page before it writes any, so a page is let go of a row passed over only once the statement holds it for no other row — a relocated row's page it was moved to on the same terms |
 | A `ROLLBACK` releasing | the table locks first | the referenced keys' bytes and the table locks as the first batch the rollback writes ends, then the pages; a failed `UPDATE`'s bytes go at once with them, not about 500 ms after |
 | Design change: order of the catalog tables' definition pages at the end and at `COMMIT` | follows no rule found | the order it first wrote a row of each |
 | Design change: a relationship's parent's design lock | after the catalog rows (at once for `DROP TABLE`) | before them |
@@ -2026,8 +2030,7 @@ Unmeasured, and so not stated as fact above:
 - An index of more than two levels: whether a node's shared byte is kept, inside a transaction, through a statement
   that fails; what a root that splits is locked with.
 - A row moved out of its page: why its `UPDATE` locks a second data page with room that it does not use, and the
-  table's usage-map page that it does not write; what an `UPDATE` that passes such a row over (§9.3) does with the
-  page the row was moved to. Whether another user's byte on an `INSERT`'s own definition page stops an `INSERT` into
+  table's usage-map page that it does not write. Whether another user's byte on an `INSERT`'s own definition page stops an `INSERT` into
   a table with an AutoNumber when held from a handle registered as another user number (one held so did not stop an
   `INSERT` whose table's AutoNumber was not recorded).
 - The waiting batch (§8.2): what decides that a statement's batch is not written when its wait is over and stays to

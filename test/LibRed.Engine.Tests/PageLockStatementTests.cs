@@ -2277,8 +2277,10 @@ public class PageLockStatementTests
 
     // A statement holds the page a relocated row was moved to for that row, so another of its rows passed over on that page
     // does not let it go while the relocated row is still to be written: the row is written under the lock its page was
-    // read under (CLAUDE.md, lock before read; locking.md §11.2). The relocated row passed over itself, the page is kept,
-    // and the pass-over of the last other row on it lets it go.
+    // read under (CLAUDE.md, lock before read; locking.md §11.2). The relocated row passed over itself, the page goes
+    // with the page of its pointer, at once: ACE 16 (measured, the file calls traced, this table, UPDATE BT SET Kv = 9
+    // WHERE Id = 103 AND Kv = 103 in a transaction after another connection set the relocated row's Kv) locks the
+    // pointer's page and the page the row was moved to, and lets go of both inside the statement.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -2311,7 +2313,8 @@ public class PageLockStatementTests
             if (relocatedPassedOver)
             {
                 bt.PassOver(relocated);
-                Assert.False(ExclusiveIsFree(other, moved));   // kept
+                Assert.True(ExclusiveIsFree(other, moved));
+                Assert.True(ExclusiveIsFree(other, pointer));
             }
             bt.LockRow(besideIt, out _);
             bt.PassOver(besideIt);
@@ -3607,6 +3610,45 @@ public class PageLockStatementTests
         Assert.Equal((5, slot + slots), (Version(), Slot(copy.Path, user)));
         AssertNothingLocked(other, copy.Path);
         Assert.Equal(end == "COMMIT", database.Catalog.FindTable("S")!.FindColumn("Big") is not null);
+    }
+
+    // A transaction's UPDATE of a row on a page that a waiting batch is still to append locks that page, past the end
+    // of the file. ACE 16 (measured, the file calls traced, M2 made in an earlier session, these statements, the
+    // transaction begun through the API): the INSERT of the table's first row leaves its batch waiting, the new data
+    // page in it; the UPDATE, at once, writes nothing and locks that page; about 500 ms after the INSERT the batch is
+    // written, the file grown to the page and the slot one higher, the page still held; the COMMIT writes the page
+    // again, the slot one higher, and lets it go.
+    [Fact]
+    public void An_UPDATE_in_a_transaction_locks_a_page_a_waiting_batch_is_still_to_append()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+            new QueryEngine(earlier).ExecuteNonQuery("CREATE TABLE M2 (Id LONG CONSTRAINT pkM2 PRIMARY KEY, A LONG, T TEXT(200))");
+
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int user = database.Channel.UserNumber!.Value, slot = Slot(copy.Path, user), pageSize = PageSize(copy.Path);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        int PagesInFile() => FileBytes(copy.Path).Length / pageSize;
+        int before = PagesInFile();
+
+        Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO M2 VALUES (1, 0, 'first')"));
+        database.BeginTransaction();
+        Assert.Equal(1, engine.ExecuteNonQuery("UPDATE M2 SET A = 1 WHERE Id = 1"));
+        int data = PageOfRow(database, "M2", 1);
+        Assert.Equal(before, data);
+        Assert.Equal((before, slot), (PagesInFile(), Slot(copy.Path, user)));
+        Assert.False(ExclusiveIsFree(other, data));
+
+        Thread.Sleep(1000);
+        Assert.Equal((before + 1, slot + 1), (PagesInFile(), Slot(copy.Path, user)));
+        Assert.False(ExclusiveIsFree(other, data));
+
+        database.Commit();
+        Assert.Equal(slot + 2, Slot(copy.Path, user));
+        AssertNothingLocked(other, copy.Path);
+        Assert.Equal("1", string.Join(",", engine.ExecuteQuery("SELECT A FROM M2 WHERE Id = 1").Rows.Single()));
     }
 
     // D with a primary key, two more indexes and three rows.
