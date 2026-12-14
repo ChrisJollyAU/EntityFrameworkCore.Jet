@@ -3695,6 +3695,50 @@ public class PageLockStatementTests
         Assert.Equal("1", string.Join(",", engine.ExecuteQuery("SELECT A FROM M2 WHERE Id = 1").Rows.Single()));
     }
 
+    // An UPDATE that grows a row out of its page, in a session with no run of pages in hand, locks the global maps'
+    // page after the row's page and the table's usage-map page. ACE 16 (measured, the file calls traced, G made and
+    // given these fourteen rows in an earlier session, this statement): the row's data page, a second data page, the
+    // usage-map page, then page 1; the batch then appends the page the row moves to and writes page 1, the map page
+    // and the row's page.
+    [Fact]
+    public void An_UPDATE_moving_a_row_to_a_new_page_locks_page_1_after_the_rows_page_and_the_usage_map_page()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE G (Id LONG CONSTRAINT pkG PRIMARY KEY, T1 TEXT(255), T2 TEXT(255), T3 TEXT(255))");
+            for (int i = 1; i <= 14; i++) setup.ExecuteNonQuery($"INSERT INTO G (Id, T1) VALUES ({i}, String(240, 'a'))");
+        }
+
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        int definition = CatalogDefinition(database, "G"), data = PageOfRow(database, "G", 3);
+        int map = database.ReadConsistent(() => PageBuffer.ReadRecordPointer(
+            database.Channel.ReadPage(definition).Span, database.Channel.Format.TdefOwnedPagesOffset).Page);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        int pages = FileBytes(copy.Path).Length / PageSize(copy.Path);
+
+        HoldExclusive(other, 1);
+        int affected = 0;
+        Thread statement = OnOwnThread(() => affected = engine.ExecuteNonQuery(
+            "UPDATE G SET T2 = String(255, 'b'), T3 = String(255, 'c') WHERE Id = 3"));
+        Thread.Sleep(600);
+        Assert.True(statement.IsAlive);
+        Assert.False(ExclusiveIsFree(other, data));
+        Assert.False(ExclusiveIsFree(other, map));
+        ReleaseExclusive(other, 1);
+        statement.Join();
+
+        Assert.Equal(1, affected);
+        TestDatabases.AwaitDeferredWrite(database);
+        AssertNothingLocked(other, copy.Path);
+        // The row's pointer stays on its page, and the row is on the page appended for it: the first past the file's end.
+        Assert.Equal((data, pages), TestDatabases.Relocation(database, "G", 3));
+        Assert.Equal("255,255", string.Join(",", engine.ExecuteQuery("SELECT Len(T2), Len(T3) FROM G WHERE Id = 3").Rows.Single()));
+    }
+
     // D with a primary key, two more indexes and three rows.
     private static void CreateD(QueryEngine engine)
     {
