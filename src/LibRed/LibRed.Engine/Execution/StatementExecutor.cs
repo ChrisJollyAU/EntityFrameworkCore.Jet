@@ -282,15 +282,19 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         }
     }
 
-    /// <summary>Rejects a row written against any of the table's CHECK constraints. Called once the row is written, so
-    /// a subquery over the table sees it, one row at a time in the order the statement writes them — and for a deleted
-    /// row once it is gone, against a row whose every column is Null — as ACE does (all verified). A CHECK is violated
-    /// only when its expression is explicitly FALSE; NULL/unknown passes. A row a cascade wrote is refused in ACE's
-    /// words for a cascade, and an expression that cannot be evaluated — a division by zero, an overflow, a type
-    /// mismatch — with ACE's error for that rather than the evaluator's own.</summary>
-    private void EnforceCheckConstraints(TableDefinition definition, object?[] values, bool cascaded, Action<Expression>? reading = null) =>
+    /// <summary>Rejects a row written against the table's CHECK constraints of <paramref name="kind"/>, or all of them
+    /// (null). One holding a subquery is called once the row is written, so a subquery over the table sees it, one row
+    /// at a time in the order the statement writes them; one without is called before the row is written, ahead of
+    /// every index, as ACE refuses a row by its CHECK before a duplicate key or a missing parent (measured) — and for a
+    /// deleted row all are called once it is gone, against a row whose every column is Null — as ACE does (all
+    /// verified). A CHECK is violated only when its expression is explicitly FALSE; NULL/unknown passes. A row a
+    /// cascade wrote is refused in ACE's words for a cascade, and an expression that cannot be evaluated — a division
+    /// by zero, an overflow, a type mismatch — with ACE's error for that rather than the evaluator's own.</summary>
+    private void EnforceCheckConstraints(TableDefinition definition, object?[] values, bool cascaded,
+        ExpressionEvaluator.Stored? kind = null, Action<Expression>? reading = null) =>
         Enforce(definition, values, cascaded,
-            [.. definition.CheckConstraints.Select(c => new StoredRule(c.Name, c.Name, definition.Name, null, c.Expression, null))], reading);
+            [.. definition.CheckConstraints.Where(c => kind is null || ParsedStored(c.Expression, null).Kind == kind)
+                .Select(c => new StoredRule(c.Name, c.Name, definition.Name, null, c.Expression, null))], reading);
 
     /// <summary>Rejects a row written against a column's or the table's <c>ValidationRule</c>: on INSERT every column's,
     /// on UPDATE only those of the columns it writes, and the table's on both, in that order (all verified vs ACE). Called
@@ -860,6 +864,23 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
                     throw new InvalidOperationException(
                         $"Index or primary key cannot contain a Null value: column '{nullColumn.Name}' of "
                         + $"'{table.Name}' is Null, and index '{index.Name}' does not allow it.");
+
+            // A CHECK with no subquery, ahead of every index (EnforceCheckConstraints).
+            EnforceCheckConstraints(table.Definition, row, cascaded, ExpressionEvaluator.Stored.RowOnly, ReadForCheck);
+        }
+
+        // A long value a CHECK names that the statement neither set nor read (CompleteRows) is read as that CHECK is
+        // evaluated, as ACE reads it: refused by another user's lock, the error is the CHECK's, naming it (measured,
+        // locking.md §6.5).
+        void ReadForCheck(Expression rule)
+        {
+            ColumnDef[] without = [.. table.Definition.Columns.Where(c => c.Type is JetDataType.Memo or JetDataType.Ole
+                && !c.IsCalculated && values[c.Index] is null && !changed.Contains(c.Index))];
+            if (without.Length == 0) return;
+            HashSet<string>? names = Planning.ColumnPruning.ReferencedNames(rule, _database.Catalog.Names);
+            int[] unread = [.. without.Where(c => names?.Contains(c.Name) != false).Select(c => c.Index)];
+            if (unread.Length == 0 || table.GetRow(id, table.DecodeOnly(unread)) is not { } read) return;
+            foreach (int column in unread) values[column] = read[column];
         }
 
         // A unique key set must not collide with another row's, which the table asks its index as the row's entry
@@ -869,19 +890,8 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             : (row, relationship) => EnforceReferentialIntegrity(table.Name, row, relationship.Name, changed), Validate);
         stillToWrite?.Remove((table.Definition.DefinitionPage, id));
 
-        // The updated row must still satisfy every CHECK constraint. A long value a CHECK names that the statement
-        // neither set nor read (CompleteRows) is read as that CHECK is evaluated, as ACE reads it: refused by another
-        // user's lock, the error is the CHECK's, naming it (measured, locking.md §6.5).
-        EnforceCheckConstraints(table.Definition, values, cascaded, rule =>
-        {
-            ColumnDef[] without = [.. table.Definition.Columns.Where(c => c.Type is JetDataType.Memo or JetDataType.Ole
-                && !c.IsCalculated && values[c.Index] is null && !changed.Contains(c.Index))];
-            if (without.Length == 0) return;
-            HashSet<string>? names = Planning.ColumnPruning.ReferencedNames(rule, _database.Catalog.Names);
-            int[] unread = [.. without.Where(c => names?.Contains(c.Name) != false).Select(c => c.Index)];
-            if (unread.Length == 0 || table.GetRow(id, table.DecodeOnly(unread)) is not { } read) return;
-            foreach (int column in unread) values[column] = read[column];
-        });
+        // The updated row must still satisfy every CHECK constraint that holds a subquery.
+        EnforceCheckConstraints(table.Definition, values, cascaded, ExpressionEvaluator.Stored.ReadsTables, ReadForCheck);
 
         // Parent side, once the row holds its new key: a changed referenced-key column triggers each relationship's
         // ON UPDATE action (CASCADE rewrites the children, NO ACTION rejects if any exist). After the write, so a
@@ -1525,10 +1535,11 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             {
                 EnforceRequired(tableName, table.Definition.Columns, row, cascaded: false);
                 EnforceValidationRules(table.Definition, row, table.Definition.Columns, cascaded: false);
+                EnforceCheckConstraints(table.Definition, row, cascaded: false, ExpressionEvaluator.Stored.RowOnly);
             },
             reference: ForeignKeysOf(tableName).Length == 0 ? null
                 : (row, relationship) => EnforceReferentialIntegrity(tableName, row, relationship.Name));
-        EnforceCheckConstraints(table.Definition, values, cascaded: false);
+        EnforceCheckConstraints(table.Definition, values, cascaded: false, ExpressionEvaluator.Stored.ReadsTables);
         _database.AcceptCounters();   // the row stands: a later failure of the statement keeps its counting, as ACE's does
         return defaults.AutoNumber is { } autoNumber ? values[autoNumber.Index] : null;
     }
