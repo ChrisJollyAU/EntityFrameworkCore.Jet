@@ -2628,7 +2628,8 @@ public class PageLockStatementTests
     // - the outer ROLLBACK after it leaves them to the next write of each page, as a ROLLBACK of its own does;
     // - a rolled-back DROP TABLE keeps the counts one and two lower, a rolled-back CREATE VIEW one and two higher;
     // - MSysObjects' definition page held by another user at the close: its count is lost, MSysACEs' written;
-    // - held at the INSERT that would write it and let go: the close writes it.
+    // - held at the INSERT that would write it and let go: the close writes it;
+    // - MSysACEs' definition page held at the close: its count is lost, MSysObjects' written.
     [Theory]
     [InlineData("BEGIN TRANSACTION|0|0|0;BEGIN TRANSACTION|0|0|0;CREATE TABLE ZZ (Id LONG CONSTRAINT pkZZ PRIMARY KEY, V LONG)|0|0|1;"
         + "ROLLBACK|0|0|1;COMMIT|1|2|2;INSERT INTO S VALUES (201, 1)|1|2|3;close|1|2|4")]
@@ -2639,6 +2640,7 @@ public class PageLockStatementTests
     [InlineData("BEGIN TRANSACTION|0|0|0;CREATE TABLE ZZ (Id LONG CONSTRAINT pkZZ PRIMARY KEY, V LONG)|0|0|1;ROLLBACK|0|0|1;hold;close|0|2|2")]
     [InlineData("BEGIN TRANSACTION|0|0|0;CREATE TABLE ZZ (Id LONG CONSTRAINT pkZZ PRIMARY KEY, V LONG)|0|0|1;ROLLBACK|0|0|1;hold;"
         + "INSERT INTO S VALUES (201, 1)|0|0|3;release|0|0|3;close|1|2|4")]
+    [InlineData("BEGIN TRANSACTION|0|0|0;CREATE TABLE ZZ (Id LONG CONSTRAINT pkZZ PRIMARY KEY, V LONG)|0|0|1;ROLLBACK|0|0|1;holdAces;close|1|0|2")]
     public void The_catalog_counts_a_rollback_keeps_go_with_each_definition_pages_next_write_step_by_step(string script)
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
@@ -2668,8 +2670,8 @@ public class PageLockStatementTests
             {
                 switch (step[0])
                 {
-                    case "hold":
-                        HoldExclusive(other = OtherUserOf(copy.Path), objects);
+                    case "hold" or "holdAces":
+                        HoldExclusive(other = OtherUserOf(copy.Path), step[0] == "hold" ? objects : aces);
                         continue;
                     case "release":
                         ReleaseExclusive(other!, objects);
@@ -2692,6 +2694,48 @@ public class PageLockStatementTests
             other?.Dispose();
             database.Dispose();
         }
+    }
+
+    // An exclusive connection keeps the counts a rollback keeps the same way. ACE 16 (measured, the file calls traced,
+    // Mode=Share Exclusive, this table and these statements, 1.5 s after each): the ROLLBACK of a CREATE TABLE writes
+    // no count; an INSERT after it writes MSysObjects' definition page one higher in its batch, an UPDATE in place
+    // neither; the close writes both pages, MSysObjects' one higher and MSysACEs' two. Slot 0 ends four higher either
+    // way.
+    [Theory]
+    [InlineData("INSERT INTO S VALUES (201, 1)")]
+    [InlineData("UPDATE S SET V = 2 WHERE Id = 1")]
+    public void An_exclusive_connections_rollback_leaves_the_counts_it_keeps_to_the_next_write_too(string next)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        int objects, aces, rowCount, pageSize = PageSize(copy.Path);
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE S (Id LONG CONSTRAINT pkS PRIMARY KEY, V LONG)");
+            setup.ExecuteNonQuery("INSERT INTO S VALUES (1, 1)");
+            (objects, aces) = (CatalogDefinition(earlier, "MSysObjects"), CatalogDefinition(earlier, "MSysACEs"));
+            rowCount = earlier.Channel.Format.TdefRowCountOffset;
+        }
+        (int Objects, int Aces, int Slot) Now()
+        {
+            byte[] file = FileBytes(copy.Path);
+            return (BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(objects * pageSize + rowCount)),
+                BinaryPrimitives.ReadInt32LittleEndian(file.AsSpan(aces * pageSize + rowCount)), Slot(copy.Path, 0));
+        }
+        (int Objects, int Aces, int Slot) before = Now();
+
+        using (JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false, exclusive: true))
+        {
+            var engine = new QueryEngine(database);
+            foreach (string statement in (string[])
+                ["BEGIN TRANSACTION", "CREATE TABLE ZZ (Id LONG CONSTRAINT pkZZ PRIMARY KEY, V LONG)", "ROLLBACK", next])
+            {
+                engine.ExecuteNonQuery(statement);
+                Thread.Sleep(1000);
+            }
+        }
+        Assert.Equal((before.Objects + 1, before.Aces + 2, before.Slot + 4), Now());
     }
 
     // Once switched on, an ADD COLUMN rewrites MSysObjects' definition page exactly when the table already has a Memo

@@ -1024,7 +1024,8 @@ keeps them one and two lower, a rolled-back `CREATE VIEW` one and two higher, th
 rollback of a `CREATE TABLE` writes nothing either: the outer `COMMIT` writes both counts, and an outer `ROLLBACK`
 leaves them to the next write of each page. Page 2 held by another user when a statement would write it is left out
 (§7.5) and its count stays for the next write, the close's included; held at the close, the count is lost — page 3's
-is written. A later statement of the transaction on a table whose
+is written — and page 3 held at the close loses its count the same way, page 2's written. An exclusive connection
+keeps and writes the counts as a shared one does. A later statement of the transaction on a table whose
 design it has changed takes no table lock of it: an `INSERT` after a `CREATE INDEX` on its table locks its data and
 index pages alone.
 
