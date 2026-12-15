@@ -118,7 +118,8 @@ No live row or descriptor points at a released page, and allocation selects on t
 type, so one can be handed out and overwritten normally. A writer that chooses a page from a free-pages map it read
 before another user released the page does consult it: ACE, finding the type under the page's lock, puts no row and
 no long value there ([locking.md §9.3](locking.md#93-writing-on-a-cache-that-is-behind)). LibRed names it `PageType.ReleasedDataPage` so a page walk can report it. ACE's table
-scan, meeting one in a table's owned map, reads it as rows like a live data page (README).
+scan, meeting one in a table's owned map, reads it as rows like a live data page (README), and a statement led to one
+by an index it read before finds its row deleted; LibRed reads it the same (`DataPage.ValidateHeader`).
 
 ## Writing
 

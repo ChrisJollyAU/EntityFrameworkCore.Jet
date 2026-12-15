@@ -263,7 +263,9 @@ public sealed class DataPage : Page
         if (buffer.Length != format.PageSize)
             throw new InvalidDataException(
                 $"Data page {buffer.PageNumber} has {buffer.Length} bytes; expected {format.PageSize}.");
-        if (PageHeader.ReadType(buffer.Span) != PageType.DataPage)
+        // A released page is read as a data page, its rows all deleted, as ACE reads it (measured): another user may have
+        // emptied the page and given it back since this connection read the index or the map that leads here.
+        if (PageHeader.ReadType(buffer.Span) is not (PageType.DataPage or PageType.ReleasedDataPage))
             throw new InvalidDataException(
                 $"Page {buffer.PageNumber} is type 0x{(ushort)PageHeader.ReadType(buffer.Span):X4}, not a data page (0x0101).");
 

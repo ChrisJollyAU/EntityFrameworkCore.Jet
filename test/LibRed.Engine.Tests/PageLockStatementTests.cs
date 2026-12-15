@@ -417,6 +417,54 @@ public class PageLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
+    // The same where the other connection's DELETE emptied the rows' page, which it gave back: a row on a released page is
+    // a deleted one (measured, ACE 16, two connections, this table, these rows and statements). The statements after it
+    // meet the page as read under its lock, the index still the cached one: a scan finds the 7 rows left, as ACE's does;
+    // through the index ACE fails with 3167 where LibRed passes the entries over (locking.md §11.3).
+    [Theory]
+    [InlineData("UPDATE G SET T2 = 'z' WHERE Id = 9", true)]
+    [InlineData("DELETE FROM G WHERE Id = 9", false)]
+    public void A_row_on_a_page_another_connection_gave_back_is_a_deleted_row(string statement, bool refused)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false)) CreateGivenBack(new QueryEngine(earlier));
+        using JetDatabase firstDb = JetDatabase.Open(copy.Path, readOnly: false);
+        using JetDatabase secondDb = JetDatabase.Open(copy.Path, readOnly: false);
+        var first = new QueryEngine(firstDb);
+        Assert.Single(first.ExecuteQuery("SELECT T1 FROM G WHERE Id = 9").Rows);
+        Assert.Equal(9, first.ExecuteQuery("SELECT Id FROM G WHERE T1 > ''").Rows.Count());
+        int page = PageOfRow(firstDb, "G", 10);
+
+        Assert.Equal(2, new QueryEngine(secondDb).ExecuteNonQuery("DELETE FROM G WHERE Id IN (9, 10)"));
+        TestDatabases.AwaitDeferredWrite(secondDb);
+        Assert.Equal(PageType.ReleasedDataPage, PageHeader.ReadType(TestDatabases.ReadPage(copy.Path, page)));
+
+        if (refused)
+        {
+            var gone = Assert.Throws<InvalidOperationException>(() => first.ExecuteNonQuery(statement));
+            Assert.Equal("The Microsoft Access database engine stopped the process because you and another user are "
+                + "attempting to change the same data at the same time.", gone.Message);
+        }
+        else Assert.Equal(1, first.ExecuteNonQuery(statement));
+
+        Assert.Empty(first.ExecuteQuery("SELECT T1 FROM G WHERE Id = 10").Rows);
+        Assert.Equal(7, first.ExecuteQuery("SELECT Id FROM G WHERE T1 > ''").Rows.Count());
+        Assert.Equal([7, 8], first.ExecuteQuery("SELECT Id FROM G WHERE Id BETWEEN 7 AND 10").Rows.Select(r => (int)r[0]!).ToArray());
+        TestDatabases.AwaitDeferredWrite(firstDb);
+        using JetLockFile other = OtherUserOf(copy.Path);
+        AssertNothingLocked(other, copy.Path);
+    }
+
+    // G: eight rows fill its first data page, the first of them deleted, and rows 9 and 10 are alone on its second, which
+    // a DELETE of the two gives back.
+    private static void CreateGivenBack(QueryEngine engine)
+    {
+        engine.ExecuteNonQuery("CREATE TABLE G (Id LONG CONSTRAINT pkG PRIMARY KEY, T1 TEXT(255), T2 TEXT(255))");
+        for (int i = 1; i <= 10; i++) engine.ExecuteNonQuery($"INSERT INTO G (Id, T1) VALUES ({i}, String(240, 'a'))");
+        engine.ExecuteNonQuery("DELETE FROM G WHERE Id = 1");
+    }
+
     // A DELETE does not ask its WHERE again of a row another user changed before the row's page was locked (measured,
     // ACE 16, these statements, two connections of one process, the first having read the table: its DELETE … WHERE
     // A = 10 deletes the row whose A the other had set to 11, 1 record, and then finds no row of A = 20, the other
@@ -2117,13 +2165,7 @@ public class PageLockStatementTests
     {
         Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
         using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
-        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
-        {
-            var setup = new QueryEngine(earlier);
-            setup.ExecuteNonQuery("CREATE TABLE G (Id LONG CONSTRAINT pkG PRIMARY KEY, T1 TEXT(255), T2 TEXT(255))");
-            for (int i = 1; i <= 10; i++) setup.ExecuteNonQuery($"INSERT INTO G (Id, T1) VALUES ({i}, String(240, 'a'))");
-            setup.ExecuteNonQuery("DELETE FROM G WHERE Id = 1");
-        }
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false)) CreateGivenBack(new QueryEngine(earlier));
 
         using (JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false))
         using (JetDatabase second = JetDatabase.Open(copy.Path, readOnly: false))

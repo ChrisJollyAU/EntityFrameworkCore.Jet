@@ -79,9 +79,10 @@ catalogued one level up in [`../functions.md`](../functions.md).
   | `0x0108` | `08 01` | Released table definition (a dropped table's TDEF) | `TableDefinition.MarkReleased` | [page-08](page-08-released-tdef.md) |
   | `0x0109` | `09 01` | Released data page (emptied by DELETE, or of its packed long values) | `DataPage.MarkReleased` | [page-09](page-09-released-data.md) |
 
-  `0x0108` and `0x0109` mark pages that have been **given back**. Neither needs handling on read — allocation
-  selects on the global free map, not on the type — but both are written, so a file LibRed produces carries
-  the same markers Access would. They are states of their original page classes, with only the type's low
+  `0x0108` and `0x0109` mark pages that have been **given back**. Allocation selects on the global free map, not
+  on the type, but both are written, so a file LibRed produces carries the same markers Access would, and a
+  connection whose cache is behind meets them: it reads a `0x0109` page as a data page whose rows are all
+  deleted, and puts no row on one ([page-09](page-09-released-data.md)). They are states of their original page classes, with only the type's low
   byte changing when marked; they have no separate parser or layout class. The unknown `0x0106` and
   `0x0107` layouts remain unimplemented. A page never written reads as all zeros, word `0x0000`.
 

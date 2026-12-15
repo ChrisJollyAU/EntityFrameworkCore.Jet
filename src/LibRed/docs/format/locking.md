@@ -1577,6 +1577,8 @@ parent deleted meanwhile (3201).
 unwritten, its lock held to the batch, and puts the row on a page it appends; a Memo value bound for a shared
 long-value page does the same. An `INSERT` whose row does not fit an earlier page of the map clears that page's bit,
 reading the map under its lock, and goes on from the map as read: the released page is not in it and is not locked.
+A row a cached index leads to on such a page is a deleted row, as in the tables above and below, and a scan whose
+cached map still names the page finds no row there.
 
 **A parent's look for its children reads the cache.** A `DELETE` of a parent row, and an `UPDATE` of its referenced
 key, open the child table for writing and read its definition page, and look for the children with no page lock
