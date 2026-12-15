@@ -1124,10 +1124,14 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// small: once a page fills, Access clears its free bit (see <see cref="AllocateDataPage"/>), so the free
     /// map is normally just the page currently being appended to. Scanning the owned map instead would read
     /// every already-full page from disk on every insert — O(pages) per row, i.e. quadratic over a bulk load.
+    /// <para>The map is asked again for each page after the first: clearing a page's bit reads the map under its lock,
+    /// and ACE goes on from the map as read (measured).</para>
     /// </remarks>
     private (int PageNumber, byte[] Page) FindPageWithRoom(JetFormatBase format, int needed)
     {
-        foreach (int pageNumber in new UsageMap(_channel, _table).FreeDataPages().ToList())
+        var maps = new UsageMap(_channel, _table);
+        int pageNumber = 0;
+        while ((pageNumber = maps.FreeDataPages().FirstOrDefault(page => page > pageNumber)) != 0)
         {
             byte[] page = _channel.ReadPageShared(pageNumber).Span.ToArray();
             int freeSpace = DataPage.ReadFreeSpace(page, format);
@@ -1141,9 +1145,11 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
             {
                 if (!_channel.LockForUpdate(pageNumber, purpose: JetLockPurpose.RowPlacement)) continue;
                 // The row goes onto the page as read under the lock: another user may have put rows on it since this
-                // connection read it, and may have filled it.
+                // connection read it, and may have filled it — or emptied it and given it back, which leaves it all its
+                // room and no place in the table (measured: ACE passes such a page over too).
                 page = _channel.ReadPageShared(pageNumber).Span.ToArray();
-                if (DataPage.ReadFreeSpace(page, format) >= needed && DataPage.ReadRowCount(page, format) < format.MaxRowsPerPage)
+                if (PageHeader.ReadType(page) == PageType.DataPage
+                    && DataPage.ReadFreeSpace(page, format) >= needed && DataPage.ReadRowCount(page, format) < format.MaxRowsPerPage)
                     return (pageNumber, page);
             }
             // Access clears a page from the free-pages map when an insert finds it too full and moves on, so only

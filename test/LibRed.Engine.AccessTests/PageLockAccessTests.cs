@@ -295,61 +295,69 @@ public class PageLockAccessTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
-    // ACE and LibRed each insert, update and delete rows of their own in one table at once, the rows of both on the same
-    // data pages and in the same three indexes. Each statement refused a lock is run again; nothing else may fail, and
-    // the file must then hold exactly the rows each engine left, read by both, through every index.
+    // ACE and LibRed each insert, update and delete rows of their own in one table and its child table at once, on their
+    // own or in transactions, the rows of both on the same data pages and in the same indexes. What is refused a lock is
+    // run again; nothing else may fail, and the file must then hold exactly the rows each engine left, read by both.
     //
     // A refused statement is run again after a pause of varying length: two that each hold a page the other needs refuse
     // each other a round at a time, and after one fixed pause can stay in step and do so round after round (measured,
     // locking.md §4.1).
     [Theory]
-    [InlineData(1)]
-    [InlineData(2)]
-    [InlineData(3)]
-    public void ACE_and_LibRed_inserting_updating_and_deleting_rows_of_one_table_at_once_leave_each_its_rows(int seed)
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(3, false)]
+    [InlineData(1, true)]
+    [InlineData(2, true)]
+    [InlineData(3, true)]
+    public void ACE_and_LibRed_inserting_updating_and_deleting_rows_of_one_table_at_once_leave_each_its_rows(int seed, bool transactions)
     {
-        const int statements = 300;
         string path = TemporaryDatabase.CopyPath(Northwind, "libred-mixedload-");
-        bool keep = true;
         try
         {
-            var aceRows = new Dictionary<int, LoadRow>();
-            var libRedRows = new Dictionary<int, LoadRow>();
+            LoadState aceLeft = new(), libRedLeft = new();
+            var done = new System.Collections.Concurrent.ConcurrentQueue<string>();   // whose group was done, in turn
             var errors = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
             var failures = new System.Collections.Concurrent.ConcurrentQueue<string>();
-            string Report() => $"Seed {seed}, file {path}{Environment.NewLine}"
+            int Turns() => done.Zip(done.Skip(1)).Count(pair => pair.First != pair.Second);
+            string Report() => $"Seed {seed}, {Turns()} turns{Environment.NewLine}"
                 + string.Join(Environment.NewLine, errors.OrderBy(e => e.Key).Select(e => $"  {e.Value,5} x {e.Key}"))
                 + Environment.NewLine + string.Join(Environment.NewLine, failures);
 
             using (JetDatabase database = JetDatabase.Open(path, readOnly: false))
             {
                 var engine = new QueryEngine(database);
-                engine.ExecuteNonQuery("CREATE TABLE S (Id LONG CONSTRAINT pkS PRIMARY KEY, K TEXT(40), N LONG, F TEXT(255), M MEMO)");
+                engine.ExecuteNonQuery("CREATE TABLE S (Id LONG CONSTRAINT pkS PRIMARY KEY, A COUNTER, K TEXT(40), N LONG, F TEXT(255), M MEMO)");
+                engine.ExecuteNonQuery("CREATE UNIQUE INDEX ixA ON S (A)");
                 engine.ExecuteNonQuery("CREATE INDEX ixK ON S (K)");
                 engine.ExecuteNonQuery("CREATE INDEX ixN ON S (N)");
+                engine.ExecuteNonQuery("CREATE TABLE C (Id LONG CONSTRAINT pkC PRIMARY KEY, SId LONG CONSTRAINT fkC REFERENCES S (Id))");
                 TestDatabases.AwaitDeferredWrite(database);
 
                 using OleDbConnection ace = AceTestDatabase.Open(path);
-                string[] aceRefusals = ["3218", "3202", "3260", "3046", "3188", "3189", "3186", "3187", "3158", "3008", "3009", "3211"];
-                var libRed = new Thread(() => Load(seed, 0, "lib", libRedRows, statements, sql => engine.ExecuteNonQuery(sql),
+                string[] aceRefusals = ["3218", "3202", "3260", "3046", "3188", "3189", "3186", "3187", "3158", "3008", "3009", "3211", "3624"];
+                var libRed = new Thread(() => libRedLeft = Load(seed, 0, "lib", transactions, sql => engine.ExecuteNonQuery(sql),
                     e => e is InvalidOperationException && e.Message.Contains("lock", StringComparison.Ordinal) ? e.Message : null,
-                    errors, failures));
+                    done, errors, failures));
                 libRed.Start();
-                Load(seed + 1000, 1_000_000, "ace", aceRows, statements, sql =>
+                aceLeft = Load(seed + 1000, 1_000_000, "ace", transactions, sql =>
                     {
                         using OleDbCommand command = ace.CreateCommand();
                         command.CommandText = sql;
                         return command.ExecuteNonQuery();
                     },
                     e => e is OleDbException { Errors.Count: > 0 } o && aceRefusals.Contains(o.Errors[0].SQLState) ? o.Errors[0].SQLState : null,
-                    errors, failures);
+                    done, errors, failures);
                 libRed.Join();
                 Scalar(ace, "SELECT COUNT(*) FROM S");   // ACE's last write goes out with its next statement
             }
             Assert.True(failures.IsEmpty, Report());
+            Assert.True(Turns() >= 20, $"The two hardly ran at once.{Environment.NewLine}{Report()}");
 
-            LoadRow[] expected = [.. aceRows.Concat(libRedRows).OrderBy(r => r.Key).Select(r => r.Value with { Id = r.Key })];
+            LoadRow[] expected = [.. aceLeft.Rows.Concat(libRedLeft.Rows).OrderBy(r => r.Key).Select(r => r.Value with { Id = r.Key })];
+            (int, int)[] children = [.. aceLeft.Children.Concat(libRedLeft.Children).OrderBy(c => c.Key).Select(c => (c.Key, c.Value))];
             string[] orders = ["Id", "K, Id", "N, Id"];
+            const string childRows = "SELECT C.Id, S.Id FROM C INNER JOIN S ON C.SId = S.Id ORDER BY C.Id";
+            const string repeatedCounters = "SELECT COUNT(*) FROM (SELECT A FROM S GROUP BY A HAVING COUNT(*) > 1) AS R";
             using (OleDbConnection ace = AceTestDatabase.Open(path))
             {
                 foreach (string order in orders)
@@ -366,6 +374,14 @@ public class PageLockAccessTests
                 foreach (LoadRow row in expected)
                     Assert.True(Convert.ToInt32(Scalar(ace, $"SELECT COUNT(*) FROM S WHERE K = '{row.K}' AND Id = {row.Id}")) == 1,
                         $"ACE finds no row {row.Id} by K.{Environment.NewLine}{Report()}");
+                using OleDbCommand joined = ace.CreateCommand();
+                joined.CommandText = childRows;
+                using OleDbDataReader childReader = joined.ExecuteReader();
+                var found = new List<(int, int)>();
+                while (childReader.Read()) found.Add((childReader.GetInt32(0), childReader.GetInt32(1)));
+                Assert.Equal(children, found);
+                Assert.Equal(children.Length, Convert.ToInt32(Scalar(ace, "SELECT COUNT(*) FROM C")));
+                Assert.Equal(0, Convert.ToInt32(Scalar(ace, repeatedCounters)));
             }
             using (JetDatabase reopened = JetDatabase.Open(path, readOnly: false))
             {
@@ -381,15 +397,14 @@ public class PageLockAccessTests
                     Assert.True(engine.ExecuteQuery($"SELECT Id FROM S WHERE N = {row.N} AND Id = {row.Id}").Rows.Count() == 1,
                         $"LibRed finds no row {row.Id} by N.{Environment.NewLine}{Report()}");
                 }
+                Assert.Equal(children, engine.ExecuteQuery(childRows).Rows.Select(r => (Convert.ToInt32(r[0]), Convert.ToInt32(r[1]))));
+                Assert.Equal(children.Length, Convert.ToInt32(engine.ExecuteQuery("SELECT COUNT(*) FROM C").Rows.Single()[0]));
+                Assert.Equal(0, Convert.ToInt32(engine.ExecuteQuery(repeatedCounters).Rows.Single()[0]));
                 TestDatabases.AssertPageOwnership(reopened);
             }
             TestContext.Current.TestOutputHelper?.WriteLine(Report());
-            keep = false;
         }
-        finally
-        {
-            if (!keep) TemporaryDatabase.Delete(path);
-        }
+        finally { TemporaryDatabase.Delete(path); }
     }
 
     private sealed record LoadRow(int Id, string K, int N, string? F, string? M);
@@ -407,12 +422,23 @@ public class PageLockAccessTests
             + $"{Ids(extra)}. Twice {twice.Length}: {Ids(twice)}. Other values {different.Length}: {Ids(different)}.{Environment.NewLine}{report}");
     }
 
-    // One engine's statements: an INSERT, an UPDATE or a DELETE of a row of its own, chosen by the seed. A statement
-    // refused a lock is run again; the first that fails otherwise, or changes other than one row, ends the load.
-    private static void Load(int seed, int firstId, string owner, Dictionary<int, LoadRow> rows, int statements,
-        Func<string, int> run, Func<Exception, string?> refusal,
+    // What one engine's statements have left: its rows of S, and its rows of C with the row of S each refers to.
+    private sealed class LoadState
+    {
+        public Dictionary<int, LoadRow> Rows { get; init; } = [];
+        public Dictionary<int, int> Children { get; init; } = [];
+        public LoadState Copy() => new() { Rows = new(Rows), Children = new(Children) };
+    }
+
+    // One engine's statements, on rows of its own chosen by the seed: each on its own, or up to five in a transaction, one
+    // transaction in four rolled back. A statement refused a lock is run again, in a transaction by rolling it back and
+    // running all of it again; the first that fails otherwise, or changes another number of rows, ends the load.
+    private static LoadState Load(int seed, int firstId, string owner, bool transactions,
+        Func<string, int> run, Func<Exception, string?> refusal, System.Collections.Concurrent.ConcurrentQueue<string> done,
         System.Collections.Concurrent.ConcurrentDictionary<string, int> errors, System.Collections.Concurrent.ConcurrentQueue<string> failures)
     {
+        const int groups = 250, maxAttempts = 40;
+        var state = new LoadState();
         var random = new Random(seed);
         var pause = new Random();   // not the seed's: the statements are the same whatever was refused
         string Letters(int length) => new([.. Enumerable.Range(0, length).Select(_ => (char)('a' + random.Next(26)))]);
@@ -420,58 +446,88 @@ public class PageLockAccessTests
         string? Memo() => random.Next(4) switch { 0 => null, 1 => Letters(50), 2 => Letters(3000), _ => Letters(9000) };
         static string Text(string? value) => value is null ? "NULL" : $"'{value}'";
 
+        // The next statement and the rows it changes, made to the state given: a parent's DELETE after its children's.
         int next = firstId;
-        for (int statement = 0; statement < statements && failures.IsEmpty; statement++)
+        IEnumerable<(string Sql, int Rows)> Next(LoadState made)
         {
-            int kind = rows.Count < 5 ? 0 : random.Next(10);
-            string sql;
-            Action apply;
-            if (kind < 5)
+            int kind = made.Rows.Count < 5 ? 0 : random.Next(12);
+            int id = kind < 4 ? ++next : made.Rows.Keys.Order().ElementAt(random.Next(made.Rows.Count));
+            if (kind < 7)
             {
-                int id = ++next;
                 var row = new LoadRow(0, owner + Letters(1 + random.Next(35)), random.Next(50), Filler(), Memo());
-                sql = $"INSERT INTO S (Id, K, N, F, M) VALUES ({id}, '{row.K}', {row.N}, {Text(row.F)}, {Text(row.M)})";
-                apply = () => rows.Add(id, row);
+                made.Rows[id] = row;
+                yield return (kind < 4
+                    ? $"INSERT INTO S (Id, K, N, F, M) VALUES ({id}, '{row.K}', {row.N}, {Text(row.F)}, {Text(row.M)})"
+                    : $"UPDATE S SET K = '{row.K}', N = {row.N}, F = {Text(row.F)}, M = {Text(row.M)} WHERE Id = {id}", 1);
+            }
+            else if (kind < 10)
+            {
+                made.Children.Add(++next, id);
+                yield return ($"INSERT INTO C (Id, SId) VALUES ({next}, {id})", 1);
             }
             else
             {
-                int id = rows.Keys.Order().ElementAt(random.Next(rows.Count));
-                if (kind < 8)
-                {
-                    var row = new LoadRow(0, owner + Letters(1 + random.Next(35)), random.Next(50), Filler(), Memo());
-                    sql = $"UPDATE S SET K = '{row.K}', N = {row.N}, F = {Text(row.F)}, M = {Text(row.M)} WHERE Id = {id}";
-                    apply = () => rows[id] = row;
-                }
-                else
-                {
-                    sql = $"DELETE FROM S WHERE Id = {id}";
-                    apply = () => rows.Remove(id);
-                }
+                int[] children = [.. made.Children.Where(c => c.Value == id).Select(c => c.Key)];
+                foreach (int child in children) made.Children.Remove(child);
+                made.Rows.Remove(id);
+                if (children.Length > 0) yield return ($"DELETE FROM C WHERE SId = {id}", children.Length);
+                yield return ($"DELETE FROM S WHERE Id = {id}", 1);
             }
+        }
 
-            string Short() => sql.Length <= 90 ? sql : sql[..90] + "…";
-            for (int attempt = 1; ; attempt++)
+        for (int group = 0; group < groups && failures.IsEmpty; group++)
+        {
+            Thread.Sleep(pause.Next(0, 30));   // or one engine is done with its load while the other waits out one round
+            LoadState made = state.Copy();
+            (string Sql, int Rows)[] statements =
+                [.. Enumerable.Range(0, transactions ? 1 + random.Next(5) : 1).SelectMany(_ => Next(made))];
+            bool commit = !transactions || random.Next(4) != 0;
+            bool open = false;
+            string sql = "";
+            string Where(int attempt) => $"{owner} group {group}, attempt {attempt}, {(sql.Length <= 90 ? sql : sql[..90] + "…")}";
+            for (int attempt = 1, at = 0; failures.IsEmpty; attempt++)
             {
                 try
                 {
-                    int affected = run(sql);
-                    if (affected == 1) apply();
-                    else failures.Enqueue($"{owner} statement {statement}: {affected} rows affected by {Short()}");
+                    if (transactions)
+                    {
+                        run(sql = "BEGIN TRANSACTION");
+                        open = true;
+                        at = 0;
+                    }
+                    for (; at < statements.Length && failures.IsEmpty; at++)
+                    {
+                        int affected = run(sql = statements[at].Sql);
+                        if (affected != statements[at].Rows)
+                            failures.Enqueue($"{Where(attempt)}: {affected} rows affected, not {statements[at].Rows}");
+                    }
+                    if (transactions)
+                    {
+                        run(sql = commit ? "COMMIT" : "ROLLBACK");
+                        open = false;
+                    }
+                    if (commit) state = made;
+                    done.Enqueue(owner);
                     break;
                 }
                 catch (Exception e)
                 {
-                    string? refused = refusal(e);
+                    // A COMMIT refused is no refusal to run again: what it left is not known.
+                    string? refused = sql == "COMMIT" ? null : refusal(e);
                     errors.AddOrUpdate($"{owner} {refused ?? e.GetType().Name + ": " + e.Message}", 1, (_, n) => n + 1);
-                    if (refused is null || attempt == 12)
+                    if (refused is null || attempt == maxAttempts)
+                        failures.Enqueue($"{Where(attempt)}: {e.Message}{Environment.NewLine}{e.StackTrace}");
+                    if (open)
                     {
-                        failures.Enqueue($"{owner} statement {statement}, attempt {attempt}: {e.Message} — {Short()}{Environment.NewLine}{e.StackTrace}");
-                        break;
+                        open = false;
+                        try { run("ROLLBACK"); }
+                        catch (Exception r) { failures.Enqueue($"{Where(attempt)}, its ROLLBACK: {r.Message}"); }
                     }
-                    Thread.Sleep(pause.Next(20, 500));
+                    if (failures.IsEmpty) Thread.Sleep(pause.Next(20, 500));
                 }
             }
         }
+        return state;
     }
 
     // A chained memo: ACE's UPDATE of it locks the old chain's first page exclusively and lets it go about 500 ms after

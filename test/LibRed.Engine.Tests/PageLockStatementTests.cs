@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text;
 using LibRed.Core.Tests;
 using LibRed.IO;
+using LibRed.Pages;
 using LibRed.Storage;
 using Xunit;
 
@@ -2102,6 +2103,94 @@ public class PageLockStatementTests
         engine.ExecuteNonQuery("COMMIT");
         AssertNothingLocked(other, copy.Path);
         Assert.Equal(OnePage + "x", (string?)engine.ExecuteQuery("SELECT Notes FROM M WHERE Id = 2").Rows.Single()[0]);
+    }
+
+    // A connection whose cached free-pages map still offers a page another connection has emptied and given back puts no
+    // row on it (measured, ACE 16, two connections, this table, these rows and statements, the file calls traced): with the
+    // page before it held, it locks the page, reads it released, leaves it unwritten and puts the row on a page appended;
+    // with the page before it too full, it clears that one's bit and goes on from the map as read under its lock, which
+    // no longer has the released page, and does not lock it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void An_INSERT_puts_no_row_on_a_page_another_connection_gave_back(bool earlierPageHeld)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE G (Id LONG CONSTRAINT pkG PRIMARY KEY, T1 TEXT(255), T2 TEXT(255))");
+            for (int i = 1; i <= 10; i++) setup.ExecuteNonQuery($"INSERT INTO G (Id, T1) VALUES ({i}, String(240, 'a'))");
+            setup.ExecuteNonQuery("DELETE FROM G WHERE Id = 1");
+        }
+
+        using (JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false))
+        using (JetDatabase second = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var engine = new QueryEngine(database);
+            Assert.Equal(9, engine.ExecuteQuery("SELECT Id FROM G WHERE T1 > ''").Rows.Count());
+            int first = PageOfRow(database, "G", 2), last = PageOfRow(database, "G", 10);
+            Assert.NotEqual(first, last);
+            Assert.Equal(2, new QueryEngine(second).ExecuteNonQuery("DELETE FROM G WHERE Id IN (9, 10)"));
+            TestDatabases.AwaitDeferredWrite(second);
+            byte[] released = TestDatabases.ReadPage(copy.Path, last);
+            Assert.Equal(PageType.ReleasedDataPage, PageHeader.ReadType(released));
+            using JetLockFile other = OtherUserOf(copy.Path);
+
+            if (earlierPageHeld) HoldExclusive(other, first);
+            Assert.Equal(1, engine.ExecuteNonQuery(earlierPageHeld
+                ? "INSERT INTO G (Id, T1) VALUES (20, String(240, 'x'))"
+                : "INSERT INTO G (Id, T1, T2) VALUES (20, String(240, 'x'), String(240, 'y'))"));
+            Assert.Equal(!earlierPageHeld, ExclusiveIsFree(other, last));
+            if (earlierPageHeld) ReleaseExclusive(other, first);
+            TestDatabases.AwaitDeferredWrite(database);
+            Assert.Equal(released, TestDatabases.ReadPage(copy.Path, last));
+        }
+
+        using JetDatabase reopened = JetDatabase.Open(copy.Path, readOnly: false);
+        Assert.Equal("2,3,4,5,6,7,8,20", string.Join(",", new QueryEngine(reopened)
+            .ExecuteQuery("SELECT Id FROM G WHERE T1 > '' ORDER BY Id").Rows.Select(r => r[0])));
+        TestDatabases.AssertPageOwnership(reopened);
+    }
+
+    // The same of a Memo value kept on a page of several: the page another connection emptied is locked, read released and
+    // left, and the value goes on a page appended (measured, ACE 16, this table, these rows and statements).
+    [Fact]
+    public void A_Memo_value_goes_on_no_long_value_page_another_connection_gave_back()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE L (Id LONG CONSTRAINT pkL PRIMARY KEY, M MEMO)");
+            for (int i = 1; i <= 2; i++) setup.ExecuteNonQuery($"INSERT INTO L (Id, M) VALUES ({i}, String(200, 'm'))");
+            setup.ExecuteNonQuery("INSERT INTO L (Id) VALUES (3)");
+        }
+
+        using (JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false))
+        using (JetDatabase second = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var engine = new QueryEngine(database);
+            Assert.Equal(2, engine.ExecuteQuery("SELECT Id FROM L WHERE M > ''").Rows.Count());
+            Assert.Equal(2, new QueryEngine(second).ExecuteNonQuery("DELETE FROM L WHERE Id IN (1, 2)"));
+            TestDatabases.AwaitDeferredWrite(second);
+            int pages = FileBytes(copy.Path).Length / PageSize(copy.Path);
+            int page = Assert.Single(Enumerable.Range(1, pages - 1), p => TestDatabases.ReadPage(copy.Path, p) is var bytes
+                && PageHeader.ReadType(bytes) == PageType.ReleasedDataPage && bytes.AsSpan(4, 4).SequenceEqual("LVAL"u8));
+            byte[] released = TestDatabases.ReadPage(copy.Path, page);
+            using JetLockFile other = OtherUserOf(copy.Path);
+
+            Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO L (Id, M) VALUES (20, String(200, 'x'))"));
+            Assert.False(ExclusiveIsFree(other, page));
+            TestDatabases.AwaitDeferredWrite(database);
+            Assert.Equal(released, TestDatabases.ReadPage(copy.Path, page));
+        }
+
+        using JetDatabase reopened = JetDatabase.Open(copy.Path, readOnly: false);
+        Assert.Equal(new string('x', 200), new QueryEngine(reopened).ExecuteQuery("SELECT M FROM L WHERE Id = 20").Rows.Single()[0]);
+        TestDatabases.AssertPageOwnership(reopened);
     }
 
     // An UPDATE refused an index page has the old value's chain locked by then. It lets the row's page go as it fails,

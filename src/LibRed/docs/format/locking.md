@@ -1572,6 +1572,12 @@ other user's, and the index created meanwhile is written. An `UPDATE` of a uniqu
 another user inserted meanwhile, and a key another user deleted meanwhile is taken. A child row's check finds its
 parent deleted meanwhile (3201).
 
+**A page another user emptied and gave back** is no place for a row, though the cached free-pages map offers it: an
+`INSERT` locks the page, finds it released ([page-09](page-09-released-data.md)) as read under the lock, leaves it
+unwritten, its lock held to the batch, and puts the row on a page it appends; a Memo value bound for a shared
+long-value page does the same. An `INSERT` whose row does not fit an earlier page of the map clears that page's bit,
+reading the map under its lock, and goes on from the map as read: the released page is not in it and is not locked.
+
 **A parent's look for its children reads the cache.** A `DELETE` of a parent row, and an `UPDATE` of its referenced
 key, open the child table for writing and read its definition page, and look for the children with no page lock
 (§6.4) — in the child's index as cached. A child row another user committed since the poll is not found: the parent
@@ -1943,6 +1949,7 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | `UPDATE` through a join whose `SET` reads the other table | opens it for writing and locks each joined row's page there | takes its read byte alone |
 | An `UPDATE` of a referenced key | looks for the children before the new entry is placed | after |
 | A row failing two rules | refused by the first index in index order; a `CHECK` before any index | the same, but for a `CHECK` holding a subquery, which is evaluated after the row is written, its parents' bytes taken first |
+| An `INSERT` whose row does not fit a page of the free-pages map | locks the page before it clears the page's bit | clears the bit with no lock on the page |
 | A relocated row's `UPDATE` | locks a second data page with room and the usage-map page, writing neither | locks neither |
 | A row an `UPDATE` passes over, or a `DELETE` finds gone (§9.3) | works row by row: the page let go at once, unless the statement has written a row of it, and locked again for the next row on it | locks every row's page before it writes any, so a page is let go of a row passed over only once the statement holds it for no other row — a relocated row's page it was moved to on the same terms |
 | A `ROLLBACK` releasing | the table locks first | the referenced keys' bytes and the table locks as the first batch the rollback writes ends, then the pages; a failed `UPDATE`'s bytes go at once with them, not about 500 ms after |
@@ -2000,8 +2007,8 @@ Unmeasured, and so not stated as fact above:
   failing with 3239; a Jet 3 file's lock file.
 - DAO: DAO between processes; row-level locking for an ADO cursor's edits, and what the row-level byte of a row at an
   index above 255 on its page is; DAO deny-read / deny-write table opens; a recordset left open across `CommitTrans`.
-- A cache that is behind (§9): what an `INSERT` or a row-moving `UPDATE` does when the page read under the lock no
-  longer has the room its cached image had; what an `UPDATE` finds through a cached index page that another user has
+- A cache that is behind (§9): what an `INSERT` or a row-moving `UPDATE` does when the page read under the lock is
+  still the table's and no longer has the room its cached image had; what an `UPDATE` finds through a cached index page that another user has
   since split; whether OLE DB offers the refresh DAO's `Idle dbRefreshCache` makes (JRO's `RefreshCache` is not
   registered beside a 64-bit ACE 16); what a poll does that falls inside a statement.
 - Allocation: index page splits and an `UPDATE` moving a row beside another user's `INSERT` (alone, each takes page 1

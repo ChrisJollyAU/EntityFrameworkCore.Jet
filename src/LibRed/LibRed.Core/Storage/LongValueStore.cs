@@ -239,6 +239,8 @@ public sealed class LongValueStore(PageChannel channel)
         // Locked before it is read: the row goes into the room the page has as the file has it.
         _channel.LockForUpdate(pageNumber);
         PageBuffer buffer = _channel.ReadPage(pageNumber);
+        // Another user has emptied it and given it back since this connection read the map that offers it: no room here.
+        if (PageHeader.ReadType(buffer.Span) == PageType.ReleasedDataPage) return null;
         var parsed = new DataPage();
         parsed.Read(buffer, format);
         if (!parsed.IsLongValuePage)
