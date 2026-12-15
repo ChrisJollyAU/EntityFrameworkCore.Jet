@@ -2104,6 +2104,42 @@ public class PageLockStatementTests
         Assert.Equal(OnePage + "x", (string?)engine.ExecuteQuery("SELECT Notes FROM M WHERE Id = 2").Rows.Single()[0]);
     }
 
+    // An UPDATE refused an index page has the old value's chain locked by then. It lets the row's page go as it fails,
+    // and the chain's first page about 500 ms after (measured, ACE 16, this table, these rows and this statement, the
+    // file calls traced: 515 ms).
+    [Fact]
+    public void An_UPDATE_refused_an_index_page_lets_the_rows_page_go_and_the_old_chains_first_page_500_ms_after()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        engine.ExecuteNonQuery("CREATE TABLE S (Id LONG CONSTRAINT pkS PRIMARY KEY, K TEXT(40), N LONG, F TEXT(255), M MEMO)");
+        engine.ExecuteNonQuery("CREATE INDEX ixK ON S (K)");
+        engine.ExecuteNonQuery("CREATE INDEX ixN ON S (N)");
+        for (int i = 1; i <= 5; i++)
+            engine.ExecuteNonQuery($"INSERT INTO S (Id, K, N, F, M) VALUES ({i}, 'k{i}', {i}, 'f', '{new string('m', 3000)}')");
+        TestDatabases.AwaitDeferredWrite(database);
+        int data = PageOfRow(database, "S", 3);
+        int index = database.Catalog.FindTable("S")!.Indexes.Single(i => i.Name == "ixK").RootPage;
+        int pages = FileBytes(copy.Path).Length / PageSize(copy.Path);
+        int[] longValues = [.. Enumerable.Range(1, pages - 1).Where(p =>
+            TestDatabases.ReadPage(copy.Path, p).AsSpan(4, 4).SequenceEqual("LVAL"u8))];
+        TestDatabases.AwaitDeferredWrite(database);   // the byte of the read above
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        HoldExclusive(other, index);
+        var refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteNonQuery(
+            $"UPDATE S SET K = 'zz', N = 40, F = 'g', M = '{new string('q', 3000)}' WHERE Id = 3"));
+        Assert.Equal(CurrentlyLocked, refused.Message);
+        Assert.True(ExclusiveIsFree(other, data));
+        int chain = Assert.Single(longValues, p => !ExclusiveIsFree(other, p));
+        Assert.InRange(TestDatabases.AwaitPageFree(copy.Path, chain).TotalMilliseconds, 200, TestDatabases.DeferredWriteBound.TotalMilliseconds);
+        ReleaseExclusive(other, index);
+        TestDatabases.AwaitDeferredWrite(database);
+        AssertNothingLocked(other, copy.Path);
+    }
+
     // An INSERT never waits for a data page another user holds: ACE puts the row on the next page of the table's free map
     // that has room, in page order, and with all of those held on a page it appends — the full tail's bit cleared as
     // usual, each held page's bit left set — and once they are let go the next INSERT goes back to the first. No error,

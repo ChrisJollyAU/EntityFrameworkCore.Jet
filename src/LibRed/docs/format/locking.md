@@ -214,6 +214,12 @@ operations make more than one round: a table opened for reading is opened twice 
 several points of a statement (§5.6); an OLE DB reader's fetch makes a refused long-value read two or three times
 (§6.5).
 
+A statement refused a page lock keeps the page locks it has already taken through the whole round, and lets its data
+and index pages go as it fails, the last taken first; an `UPDATE`'s lock on an old chain's first page stays about
+500 ms more (§8.2). So two statements that each hold a page the other needs refuse each other a round at a time, and
+run again after one fixed pause they can stay in step and do so round after round: a lock let go for less than the
+108 ms between two attempts can be missed every time.
+
 A user that lets a lock go and takes it again for its next statement within a millisecond can win every round
 against another user's retries (§7.1). In **page-level mode** (§5.1) a user refused a lock tries, after its 21
 attempts, one byte at offset 256 of the window and one at 256 plus its own number — table and page locks alike; in
@@ -1290,7 +1296,7 @@ later opens succeed.
 | Statement on its own: page locks | with the waiting batch — about **500 ms** after the statement returns, or sooner (above) — after its slot write |
 | Statement on its own: table bytes (regions 4/5) | as it returns |
 | Long-value read byte | a statement's: about 500 ms after it, or at the connection's next statement — inside an explicit transaction too, not held to `COMMIT`; an open reader's or recordset's, on the row it has fetched: about 0.5 s after it moves to the next row or is closed (§6.5) |
-| An `UPDATE`'s or `DELETE`'s lock on the old chain's first page | about 500 ms after the statement, on its own or inside an explicit transaction, where the data and usage-map pages it wrote are held to `COMMIT` |
+| An `UPDATE`'s or `DELETE`'s lock on the old chain's first page | about 500 ms after the statement, on its own — an `UPDATE` refused a later page included — or inside an explicit transaction, where the data and usage-map pages it wrote are held to `COMMIT` |
 | A query's table-read byte | when its reader is closed — not before, though every row has been fetched or none; inside a transaction too, not held to `COMMIT`, and with it the table-write byte of an `UPDATE` of the table made while the reader was open; at the `ROLLBACK` of a transaction the reader was opened inside (§6.1) |
 | A foreign key's shared bytes | on its own, with the waiting batch — at once when an `INSERT` fails, about 500 ms after an `UPDATE` that fails; in an explicit transaction at the outer `COMMIT` / `ROLLBACK`, kept through a failed statement and a nested rollback. The parent's table-read byte goes at once, inside the statement, after each row's lookup (§6.4) |
 | Explicit transaction | data and index page locks and the table bytes of the tables it writes are **held until `COMMIT` / `ROLLBACK`** — it is the data and index page locks that refuse another user's `INSERT` into the table meanwhile. Exception: an `INSERT`'s locks on the table's TDEF page and on page 1 go about 500 ms after the `INSERT`, with the early write (§8.3); the TDEF page is locked again briefly at commit. A `DELETE`'s TDEF page is not held either: another user's `DELETE` beside it writes the page |
@@ -2018,8 +2024,6 @@ Unmeasured, and so not stated as fact above:
   an `UPDATE` refused 3202 leaves; what a read meets when another user's `DELETE` or `UPDATE` has freed the chain and
   the pages have been reused; what an `UPDATE` that recomputes a calculated column whose result is a chained long
   value locks, and what it does beside another user's byte on the chain's first page.
-- What ACE does to a page lock it is refused partway through a statement that already holds others — whether it lets
-  those go before retrying.
 - MSysObjects' definition page (§7.5): why the format version and a `MEMO` column decide whether an `ADD COLUMN`
   rewrites it; whether a `DELETE` or `INSERT` refused at a page lock (rather than by a rule) rewrites it; what a design
   change refused page 2 — or a catalog table's definition page — at its end or at `COMMIT` does with the counts it had
