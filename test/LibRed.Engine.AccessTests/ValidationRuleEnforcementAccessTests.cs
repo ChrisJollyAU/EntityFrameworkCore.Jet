@@ -21,10 +21,11 @@ public class ValidationRuleEnforcementAccessTests(ITestOutputHelper output)
 {
     private const string Long = "CREATE TABLE T (V LONG, W LONG)";
     private const string Text = "CREATE TABLE T (V TEXT(50), W LONG)";
+    private const string Hundred = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
     /// <param name="create">Statements run through ACE before the rules are set, separated by <c>;</c>.</param>
     /// <param name="rules">One per line: <c>Table.Column: rule</c> or <c>Table: rule</c>, then <c> ## text</c> for a
-    /// ValidationText.</param>
+    /// ValidationText; or <c>Table.Column TYPE AS expression</c>, a calculated column.</param>
     /// <param name="steps">What both engines then run.</param>
     [Theory]
     // A field rule's own forms.
@@ -96,6 +97,19 @@ public class ValidationRuleEnforcementAccessTests(ITestOutputHelper output)
         "T.V: < 100", "UPDATE P SET Id = 200 WHERE Id = 1")]
     [InlineData("CREATE TABLE P (Id LONG CONSTRAINT pkP PRIMARY KEY);CREATE TABLE T (V LONG CONSTRAINT fkT REFERENCES P (Id) ON UPDATE CASCADE, W LONG);INSERT INTO P VALUES (1);INSERT INTO T VALUES (1, 0)",
         "T: [V] < 100", "UPDATE P SET Id = 200 WHERE Id = 1")]
+    // A rule reading a calculated column, a table's or a CHECK, sees its result: the one an INSERT or an UPDATE that
+    // writes a column the expression reads works out, as the row stores it, and otherwise the stored one — an error
+    // among them, which is an error evaluating the rule.
+    [InlineData(Long, "T.C LONG AS [V]*2\nT: [C] < 10", "INSERT INTO T (V, W) VALUES (2, 0)", "INSERT INTO T (V, W) VALUES (7, 0)", "UPDATE T SET V = 8")]
+    [InlineData(Long, "T.C DOUBLE AS 10/[V]\nT: [C] < 100", "INSERT INTO T (V, W) VALUES (0, 0)", "INSERT INTO T (V, W) VALUES (5, 0)", "UPDATE T SET W = 1")]
+    [InlineData(Long, "T.C LONG AS [V]*2", "ALTER TABLE T ADD CONSTRAINT ckT CHECK (C < 10)", "INSERT INTO T (V, W) VALUES (2, 0)", "INSERT INTO T (V, W) VALUES (7, 0)", "UPDATE T SET V = 8")]
+    [InlineData(Long + ";INSERT INTO T VALUES (7, 0)", "T.C LONG AS [V]*2", "ALTER TABLE T ADD CONSTRAINT ckT CHECK (C < 10)", "UPDATE T SET W = 1", "UPDATE T SET V = V", "UPDATE T SET V = 2", "UPDATE T SET W = 2")]
+    [InlineData(Long + ";INSERT INTO T VALUES (0, 0)", "T.C DOUBLE AS 10/[V]", "ALTER TABLE T ADD CONSTRAINT ckT CHECK (C < 100)", "UPDATE T SET W = 1", "UPDATE T SET V = 1")]
+    [InlineData(Long + ";INSERT INTO T VALUES (0, 0)", "T.C DOUBLE AS 10/[V]", "ALTER TABLE T ADD CONSTRAINT ckT CHECK (C IS NOT NULL)", "UPDATE T SET W = 1", "UPDATE T SET V = 1")]
+    [InlineData("CREATE TABLE T (V TEXT(255), W LONG)", "T.C MEMO AS [V] & [V]", "ALTER TABLE T ADD CONSTRAINT ckT CHECK (Len(C) < 300)",
+        "INSERT INTO T (V, W) VALUES ('" + Hundred + "', 0)", "INSERT INTO T (V, W) VALUES ('" + Hundred + Hundred + "', 1)", "UPDATE T SET V = '" + Hundred + Hundred + "'")]
+    [InlineData("CREATE TABLE T (V TEXT(255), W LONG)", "T.C TEXT AS [V] & [V]", "ALTER TABLE T ADD CONSTRAINT ckT CHECK (Len(C) <> 243)",
+        "INSERT INTO T (V, W) VALUES ('" + Hundred + "', 0)", "INSERT INTO T (V, W) VALUES ('" + Hundred + Hundred + "', 1)", "UPDATE T SET V = '" + Hundred + Hundred + "'")]
     public void Libred_enforces_a_validation_rule_as_ace_does(string create, string rules, params string[] steps)
     {
         string origin = TemporaryDatabase.CopyPath(Path.Combine(AppContext.BaseDirectory, "Data", "Northwind.accdb"), "vrule-origin-");
@@ -172,7 +186,8 @@ public class ValidationRuleEnforcementAccessTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>Sets each rule of <paramref name="rules"/> through DAO, the only way to set one.</summary>
+    /// <summary>Sets each rule of <paramref name="rules"/> through DAO, the only way to set one — and adds each
+    /// calculated column a line declares, which ACE's SQL cannot add either.</summary>
     private static void SetRules(string path, string rules)
     {
         object engine = AceTestDatabase.CreateDaoEngine() ?? throw new InvalidOperationException("DAO is not registered in this bitness.");
@@ -182,6 +197,24 @@ public class ValidationRuleEnforcementAccessTests(ITestOutputHelper output)
             object tableDefs = Get(database, "TableDefs");
             foreach (string line in rules.Split('\n'))
             {
+                if (line.Split(" AS ", 2) is [var declared, var expression])
+                {
+                    // Table.Column TYPE AS expression; DAO's type codes, and a Text one as wide as a Text column gets.
+                    string[] column = declared.Split(' ');
+                    string[] qualified = column[0].Split('.');
+                    object table = Item(tableDefs, qualified[0]);
+                    object field = column[1] switch
+                    {
+                        "LONG" => Invoke(table, "CreateField", qualified[1], 4)!,
+                        "DOUBLE" => Invoke(table, "CreateField", qualified[1], 7)!,
+                        "TEXT" => Invoke(table, "CreateField", qualified[1], 10, 255)!,
+                        "MEMO" => Invoke(table, "CreateField", qualified[1], 12)!,
+                        _ => throw new ArgumentException($"No DAO type for '{column[1]}'.", nameof(rules)),
+                    };
+                    Set(field, "Expression", expression);
+                    Invoke(Get(table, "Fields"), "Append", field);
+                    continue;
+                }
                 int colon = line.IndexOf(':', StringComparison.Ordinal);
                 string target = line[..colon];
                 string[] parts = line[(colon + 2)..].Split(" ## ");

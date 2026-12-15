@@ -298,6 +298,14 @@ receives that set. Recomputing unconditionally would write bytes ACE would not h
 recomputing never would leave a stale cache that ACE would have refreshed. It also means a stale cache is a
 legitimate on-disk state, so LibRed reading it back verbatim is right.
 
+**A CHECK or a table `ValidationRule` that names a calculated column reads the result the row stores**
+(verified, ACE 16): the one an `INSERT`, or an `UPDATE` writing a column the expression reads, computes — after
+the cut to 243 characters below, so `Len(C) <> 243` refuses a 400-character Text result and `Len(C) < 300` lets
+it in — and on any other `UPDATE` the cached one, so `SET B = 1` over a row whose cached result breaks the rule
+is refused. A Memo result is read whole. A result that is an error, new or cached, is an error evaluating the
+rule (*"Error evaluating ckK CHECK constraint. ckK"*, or with no name for a `ValidationRule`), `C IS NOT NULL`
+included: to a rule an error is not Null. A rule that does not name the column lets such a row through.
+
 **A calculated column cannot be written directly, and the refusal is uniform.** ACE rejects an `INSERT` that
 names one and an `UPDATE` that sets one with the same message — *"Cannot update 'C'; field not updateable."*
 — so a value for it is an error rather than something to override or ignore. LibRed refuses both

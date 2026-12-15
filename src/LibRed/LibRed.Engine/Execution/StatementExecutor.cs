@@ -287,10 +287,12 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
     /// row once it is gone, against a row whose every column is Null — as ACE does (all verified). A CHECK is violated
     /// only when its expression is explicitly FALSE; NULL/unknown passes. A row a cascade wrote is refused in ACE's
     /// words for a cascade, and an expression that cannot be evaluated — a division by zero, an overflow, a type
-    /// mismatch — with ACE's error for that rather than the evaluator's own.</summary>
-    private void EnforceCheckConstraints(TableDefinition definition, object?[] values, bool cascaded) =>
+    /// mismatch — with ACE's error for that rather than the evaluator's own. <paramref name="written"/> is the row being
+    /// written, null for a deleted one.</summary>
+    private void EnforceCheckConstraints(TableDefinition definition, object?[] values, bool cascaded, WrittenRow? written) =>
         Enforce(definition, values, cascaded,
-            [.. definition.CheckConstraints.Select(c => new StoredRule(c.Name, c.Name, definition.Name, null, c.Expression, null))]);
+            [.. definition.CheckConstraints.Select(c => new StoredRule(c.Name, c.Name, definition.Name, null, c.Expression, null))],
+            written);
 
     /// <summary>Rejects a row written against a column's or the table's <c>ValidationRule</c>: on INSERT every column's,
     /// on UPDATE only those of the columns it writes, and the table's on both, in that order (all verified vs ACE). Called
@@ -298,7 +300,8 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
     /// and a refused row still uses up its AutoNumber — and never on DELETE. The rule sees the row as the columns store
     /// it (verified: <c>&gt; 1.5</c> on a Currency column refuses 1.50001, which it stores as 1.5). A rule is refused in
     /// its <c>ValidationText</c> where it has one; an error evaluating it is reported as a CHECK's, with no name.</summary>
-    private void EnforceValidationRules(TableDefinition definition, object?[] values, IEnumerable<ColumnDef> columns, bool cascaded)
+    private void EnforceValidationRules(TableDefinition definition, object?[] values, IEnumerable<ColumnDef> columns, bool cascaded,
+        WrittenRow written)
     {
         List<StoredRule> rules = [.. columns.Where(c => c.ValidationRule is not null).Select(c =>
             new StoredRule(c.ValidationRule!.TrimEnd('\0'), "", $"{definition.Name}.{c.Name}", c.ValidationText,
@@ -321,7 +324,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
                 {
                     // A value the column cannot store is the write's to refuse; the rule sees it as given.
                 }
-        Enforce(definition, stored, cascaded, rules);
+        Enforce(definition, stored, cascaded, rules, written);
     }
 
     /// <summary>A CHECK constraint or a <c>ValidationRule</c>: <paramref name="Name"/> is what a refusal names it by,
@@ -331,10 +334,18 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
     /// <see cref="ISqlParser.ParseExpression"/>).</summary>
     private readonly record struct StoredRule(string Name, string Evaluating, string SetFor, string? Text, string Expression, string? ImpliedColumn);
 
+    /// <summary>The row a rule is checked against as it is written into <paramref name="Table"/>: an INSERT's, with
+    /// <paramref name="Id"/> and <paramref name="Written"/> null, or an UPDATE's — the row at <paramref name="Id"/> and
+    /// the columns it writes. It says where a calculated column's result comes from, which the row's values do not
+    /// carry (see <see cref="CalculatedResult"/>).</summary>
+    private readonly record struct WrittenRow(Table Table, RowId? Id, IReadOnlySet<int>? Written);
+
     /// <summary>Rejects <paramref name="values"/> where a rule is explicitly FALSE; NULL/unknown passes. A row a cascade
     /// wrote is refused in ACE's words for a cascade, and an expression that cannot be evaluated — a division by zero, an
-    /// overflow, a type mismatch — with ACE's error for that rather than the evaluator's own (all verified).</summary>
-    private void Enforce(TableDefinition definition, object?[] values, bool cascaded, List<StoredRule> rules)
+    /// overflow, a type mismatch, a calculated column it reads whose result is an error — with ACE's error for that
+    /// rather than the evaluator's own (all verified). A calculated column a rule names holds its result for
+    /// <paramref name="written"/>; a deleted row's (<paramref name="written"/> null) stays Null with the rest.</summary>
+    private void Enforce(TableDefinition definition, object?[] values, bool cascaded, List<StoredRule> rules, WrittenRow? written)
     {
         if (rules.Count == 0) return;
         // A runner of its own, not the statement's: that one keeps a subquery's answer once it has worked it out, as
@@ -343,6 +354,10 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         // subquery could be the subquery's own table.
         List<OutputColumn> row = [.. definition.Columns.Select(c => OutputColumn.Of(CheckConstraint.RowQualifier, definition, c))];
         var scope = new EvalScope(row, values, null);
+        // The row's values with the calculated results the rules read so far, copied on the first: the caller's array
+        // is the row being written, which carries no result for a calculated column and must not be handed one.
+        object?[] seen = values;
+        var computed = new HashSet<int>();
         var runner = new QueryExecutor(_database, parameters, _session);
         foreach (StoredRule rule in rules)
         {
@@ -363,6 +378,19 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             object? holds;
             try
             {
+                // Only the calculated columns this rule names, as each rule comes to be evaluated: ACE lets a row through
+                // whose result is an error when no rule reads it (measured), and refuses it when one does.
+                if (written is { } writing && definition.Columns.Any(c => c.IsCalculated && !computed.Contains(c.Index)))
+                {
+                    HashSet<string>? names = Planning.ColumnPruning.ReferencedNames(parsed, _database.Catalog.Names);
+                    foreach (ColumnDef column in definition.Columns)
+                        if (column.IsCalculated && !computed.Contains(column.Index) && (names is null || names.Contains(column.Name)))
+                        {
+                            if (ReferenceEquals(seen, values)) scope = new EvalScope(row, seen = (object?[])values.Clone(), null);
+                            seen[column.Index] = CalculatedResult(definition, values, column, writing);
+                            computed.Add(column.Index);
+                        }
+                }
                 holds = new ExpressionEvaluator(scope, runner, _parameters, _session, kind).Evaluate(parsed);
             }
             catch (Exception e) when (ExpressionEvaluator.IsExpressionError(e))
@@ -378,6 +406,23 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
                           "Enter a value that the expression for this field can accept.");
         }
     }
+
+    /// <summary>The result a rule reads for calculated <paramref name="column"/> of the row being
+    /// <paramref name="written"/> — the one the write leaves in the row. An INSERT computes every result, and an UPDATE
+    /// one whose expression reads a column it writes (<see cref="CalculatedValue.ReferencedIndexes"/>); the result
+    /// is worked out from <paramref name="values"/> as the write works it out, and read as the row stores it (measured: a
+    /// Text result cut to 243 characters is 243 long to the rule). Any other result the UPDATE carries over
+    /// verbatim, and the rule reads it as stored (measured: ACE refuses <c>SET B = 1</c> over a row whose stored result
+    /// breaks the CHECK) — read from the row, since the statement need not have read it. A result that is an error, new
+    /// or stored, throws, which the rule reports as an error evaluating it (measured, both).</summary>
+    private object? CalculatedResult(TableDefinition definition, object?[] values, ColumnDef column, WrittenRow written) =>
+        written.Id is not { } id || written.Written is not { } columns
+            || CalculatedValue.ReferencedIndexes(column, definition.Columns).Overlaps(columns)
+            ? CalculatedValue.Decode(column, CalculatedValue.Encode(column,
+                CalculatedValue.Evaluate(column, definition.Columns, values, _database.Collation), _database.Format),
+                LibRed.Storage.Types.DateTimeProjection.RowValue)
+            : (written.Table.GetRow(id, written.Table.DecodeOnly([column.Index]))
+                ?? throw new InvalidOperationException($"Row {id} of '{written.Table.Name}' vanished while it was being checked."))[column.Index];
 
     /// <summary>A CHECK's or a validation rule's text parsed, and which rules ACE compares in it by
     /// (<see cref="ExpressionEvaluator.Stored"/>): one holding a subquery is a query's, one without works out as a
@@ -700,7 +745,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         foreach (var (table, id, cascaded) in order)
         {
             table.Delete(id);
-            EnforceCheckConstraints(table.Definition, new object?[table.Definition.Columns.Count], cascaded);
+            EnforceCheckConstraints(table.Definition, new object?[table.Definition.Columns.Count], cascaded, written: null);
         }
 
         void Begin(Table table, RowId id, object?[] values, bool cascaded)
@@ -856,7 +901,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             // stands until the column is written (verified vs ACE: SET ID = ID passes over it, SET A = A is refused).
             IReadOnlyList<ColumnDef> writtenColumns = [.. table.Definition.Columns.Where(c => written.Contains(c.Index))];
             EnforceRequired(table.Name, writtenColumns, row, cascaded);
-            EnforceValidationRules(table.Definition, row, writtenColumns, cascaded);
+            EnforceValidationRules(table.Definition, row, writtenColumns, cascaded, new WrittenRow(table, id, written));
 
             // A changed primary-key or WITH DISALLOW NULL column must not become Null, the insert rule.
             foreach (IndexDef index in table.Definition.Indexes
@@ -889,7 +934,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         stillToWrite?.Remove((table.Definition.DefinitionPage, id));
 
         // The updated row must still satisfy every CHECK constraint.
-        EnforceCheckConstraints(table.Definition, values, cascaded);
+        EnforceCheckConstraints(table.Definition, values, cascaded, new WrittenRow(table, id, written));
 
         // Parent side, once the row holds its new key: a changed referenced-key column triggers each relationship's
         // ON UPDATE action (CASCADE rewrites the children, NO ACTION rejects if any exist). After the write, so a
@@ -1531,10 +1576,10 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             validate: row =>
             {
                 EnforceRequired(tableName, table.Definition.Columns, row, cascaded: false);
-                EnforceValidationRules(table.Definition, row, table.Definition.Columns, cascaded: false);
+                EnforceValidationRules(table.Definition, row, table.Definition.Columns, cascaded: false, new WrittenRow(table, null, null));
             },
             reference: row => EnforceReferentialIntegrity(tableName, table, row));
-        EnforceCheckConstraints(table.Definition, values, cascaded: false);
+        EnforceCheckConstraints(table.Definition, values, cascaded: false, new WrittenRow(table, null, null));
         _database.AcceptCounters();   // the row stands: a later failure of the statement keeps its counting, as ACE's does
         return defaults.AutoNumber is { } autoNumber ? values[autoNumber.Index] : null;
     }
