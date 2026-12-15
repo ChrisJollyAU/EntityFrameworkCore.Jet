@@ -327,13 +327,13 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         (int targetPage, int targetRow) = WriteHiddenRow(format, record);
         var pointerBytes = new byte[PageBuffer.RecordPointerSize];
         PageBuffer.WriteRecordPointer(pointerBytes, 0, targetRow, targetPage);
-        TryRewriteRowInPlace(id.Page, id.Row, pointerBytes, addFlags: RowSlotFlags.Overflow);
+        TryRewriteRowInPlace(id.Page, id.Row, pointerBytes, overflow: true);
     }
 
     /// <summary>Rewrites the row at (page, slot) in place, repacking the page from the end in slot order so
-    /// every row id is preserved and each slot keeps its flags (plus <paramref name="addFlags"/> on the
-    /// target). Returns false without writing if the row no longer fits the page.</summary>
-    private bool TryRewriteRowInPlace(int pageNumber, int slot, byte[] record, RowSlotFlags addFlags = RowSlotFlags.None)
+    /// every row id is preserved and each slot keeps its flags — the target's overflow flag set or cleared when
+    /// <paramref name="overflow"/> says so. Returns false without writing if the row no longer fits the page.</summary>
+    private bool TryRewriteRowInPlace(int pageNumber, int slot, byte[] record, bool? overflow = null)
     {
         JetFormatBase format = _channel.Format;
         // Pool the transient working page: read into a rented buffer, repack in place, write back, return it —
@@ -359,7 +359,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
                 prevEnd = offset;
             }
             rows[slot] = record;
-            flags[slot] |= addFlags;
+            if (overflow is { } relocated)
+                flags[slot] = relocated ? flags[slot] | RowSlotFlags.Overflow : flags[slot] & ~RowSlotFlags.Overflow;
 
             if (!DataPage.LayRows(page.AsSpan(0, format.PageSize), format, rows, flags)) return false;
             _channel.WritePage(pageNumber, page.AsSpan(0, format.PageSize));
@@ -430,7 +431,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
                 DataPage.TryReadRow(new PageBuffer(page.AsMemory(0, format.PageSize), id.Page), format, id.Row,
                     out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
                 ReclaimRelocationTarget(format, DataPage.ResolveRelocation(
-                    _channel, _table.DefinitionPage, sourceSlot, sourceBytes));
+                    _channel, _table.DefinitionPage, sourceSlot, sourceBytes), release: false);
             }
 
             DataPage.ReclaimRow(page.AsSpan(0, format.PageSize), format, id.Row);
@@ -596,19 +597,20 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// live relocation pointer, so a pointer that does not resolve means the file already disagrees with
     /// itself, and carrying on strands the moved row silently. That is also how a bug in this engine's own
     /// relocation writer would look: nothing raised, a page quietly leaked.</para></summary>
-    private void ReclaimRelocationTarget(JetFormatBase format, DataPage.RelocatedRow target)
+    private void ReclaimRelocationTarget(JetFormatBase format, DataPage.RelocatedRow target, bool release)
     {
         byte[] page = ArrayPool<byte>.Shared.Rent(format.PageSize);
         try
         {
             target.Buffer.Span.CopyTo(page);
             DataPage.ReclaimRow(page.AsSpan(0, format.PageSize), format, target.RowNumber);
-            // Written back, never released, even when that was the page's last row — ACE keeps a page emptied
-            // this way as an ordinary data page (measured: deleting a relocated row leaves the page it had
-            // moved to at type 0x01 with a bare 4080 free and its one slot tombstoned, still in the table's
-            // maps). The release belongs to deleting a LIVE row (see WriteReclaimedPage); the row reclaimed
-            // here was already hidden, so emptying its page is a space operation rather than a deletion.
-            _channel.WritePage(target.Buffer.PageNumber, page.AsSpan(0, format.PageSize));
+            // Deleting a relocated row writes its page back, never released, even when that was the page's last
+            // row — ACE keeps a page emptied this way as an ordinary data page (measured: deleting a relocated row
+            // leaves the page it had moved to at type 0x01 with a bare 4080 free and its one slot tombstoned, still
+            // in the table's maps). A row going back home empties it as a deletion does, and that page is released
+            // (<paramref name="release"/>; measured).
+            if (release) WriteReclaimedPage(format, page, target.Buffer.PageNumber, keepLowestFree: false);
+            else _channel.WritePage(target.Buffer.PageNumber, page.AsSpan(0, format.PageSize));
         }
         finally { ArrayPool<byte>.Shared.Return(page); }
     }
@@ -632,12 +634,13 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// signature.</para>
     /// <para>"Emptied" is every slot deleted <b>and</b> zero-length, not merely every slot deleted: a hidden
     /// relocation target is a live row carrying the deleted flag, so a page holding one is not empty.</para>
-    /// <para>A page no lower page of the free-pages map stands before is the exception and is kept — see
-    /// <see cref="IsLowestFreePage"/>.</para>
+    /// <para>For a DELETE, a page no lower page of the free-pages map stands before is the exception and is kept —
+    /// see <see cref="IsLowestFreePage"/>. A row going back home releases the page it leaves even then
+    /// (<paramref name="keepLowestFree"/> false; measured).</para>
     /// </remarks>
-    private void WriteReclaimedPage(JetFormatBase format, byte[] page, int pageNumber)
+    private void WriteReclaimedPage(JetFormatBase format, byte[] page, int pageNumber, bool keepLowestFree = true)
     {
-        bool release = IsEmptied(format, page) && !IsLowestFreePage(pageNumber);
+        bool release = IsEmptied(format, page) && !(keepLowestFree && IsLowestFreePage(pageNumber));
         if (release) DataPage.MarkReleased(page);
         _channel.WritePage(pageNumber, page.AsSpan(0, format.PageSize));
         if (release) ReleaseDataPage(format, pageNumber);
@@ -701,11 +704,19 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
                 out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
             DataPage.RelocatedRow target = DataPage.ResolveRelocation(
                 _channel, _table.DefinitionPage, sourceSlot, sourceBytes);
+            // Back on its own page when it fits there again, the row it moved to reclaimed and that page released if
+            // that emptied it, as a delete's is (measured: a row moved off a full page and shrunk returns home whether
+            // or not its new page holds other rows; one too large for home is rewritten where it moved to).
+            if (TryRewriteRowInPlace(id.Page, id.Row, record, overflow: false))
+            {
+                ReclaimRelocationTarget(format, target, release: true);
+                return;
+            }
             if (TryRewriteRowInPlace(target.Buffer.PageNumber, target.RowNumber, record)) return;
 
             // Outgrown its new page as well, so it moves again — the old hidden row reclaimed while the
             // pointer still names it, then the pointer re-aimed.
-            ReclaimRelocationTarget(format, target);
+            ReclaimRelocationTarget(format, target, release: false);
             Relocate(format, id, record);
             return;
         }

@@ -145,6 +145,14 @@ rather than a chain: the pointer in the source slot is re-aimed at the row's thi
 leaving keeps a **zero-length deleted+overflow tombstone** where the hidden row was, its bytes returned to the
 page. There is never a pointer that points at a pointer.
 
+**A relocated row rewritten to fit its own page goes back there (verified).** The source slot takes the row
+again, its overflow flag cleared, and the hidden row becomes a zero-length deleted+overflow tombstone, whether
+or not other rows share its page. A page that leaves empty is released as a delete's emptied page is — stamped
+`0x0109`, taken out of the table's owned and free maps, its global bit set — even when it is the lowest page
+the table's free-pages map marks, which a delete keeps. A row still too large for its own page is rewritten
+where it moved to. The catalog does the same: a CREATE TABLE whose MSysObjects row outgrew its page while its
+properties were written inline brings it back once they move to a property page.
+
 Longer slots exist in real files all the same — e.g. live overflow slots of 45–63 bytes in
 `MSysAccessStorage`. Their content is the row **as it was before it moved**, with only the leading 4 bytes
 replaced by the pointer:

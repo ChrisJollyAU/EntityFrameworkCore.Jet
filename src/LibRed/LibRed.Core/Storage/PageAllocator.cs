@@ -197,15 +197,30 @@ internal sealed class PageAllocator
                     count += BitOperations.PopCount((uint)bits);
                 groups = count >= 8;
             }
+            // The group the owner continues in. A table's data takes the lowest of its own groups — an aligned eight pages
+            // holding its pages and free ones and no other owner's — with a page free, in a fresh session and as each
+            // group it held runs out (measured: a free page beside a long-value page in its last page's group is passed
+            // over for one beside its own pages lower down, so is a free page in its first group, which other pages
+            // share, and one own group follows another ahead of a fully free one). An index continues in the group of
+            // its last page.
+            int continueIn = -1;
+            int[]? owned = null;
             if (_owners.TryGetValue(pointer, out int last)) previousPage = last;
-            else if (previousPage < 0) previousPage = maps.PagesInMap(pointer.Row, pointer.Page).LastOrDefault(-1);
-            // The owner continues in the group of its last page — unless the global map is in reference form and that
-            // group lies before the selected bitmap, which no search goes back to (measured: an index whose last page
-            // sat in range 0 took its next statement's pages past range 1's start, its old group's pages still free).
-            if (groups && previousPage >= 0 && (free.Type == UsageMapType.Inline
-                || previousPage / _channel.Format.UsageMapPagesPerBitmapPage >= _bitmapSlot))
+            else if (previousPage < 0)
             {
-                int first = previousPage & ~7;
+                owned = [.. maps.PagesInMap(pointer.Row, pointer.Page)];
+                previousPage = owned.LastOrDefault(-1);
+            }
+            if (groups && data is null)
+                continueIn = LowestOwnGroup(owned ?? [.. maps.PagesInMap(pointer.Row, pointer.Page)], free, releasedPages);
+            else if (previousPage >= 0) continueIn = previousPage & ~7;
+            // Unless the global map is in reference form and that group lies before the selected bitmap, which no search
+            // goes back to (measured: an index whose last page sat in range 0 took its next statement's pages past range
+            // 1's start, its old group's pages still free).
+            if (groups && continueIn >= 0 && (free.Type == UsageMapType.Inline
+                || continueIn / _channel.Format.UsageMapPagesPerBitmapPage >= _bitmapSlot))
+            {
+                int first = continueIn;
                 for (int page = first; page < first + 8; page++)
                     if (IsFree(page, free, releasedPages))
                         return TakePage(page, free, released, releasedPages, owner, reserve: false);
@@ -236,6 +251,22 @@ internal sealed class PageAllocator
         }
         // An unrepresented page is not safely recorded as used. Grow the global map before appending.
         return GrowAndAllocate(owner, previousPage);
+    }
+
+    /// <summary>The first page of the lowest aligned eight-page group that holds some of <paramref name="owned"/> and
+    /// otherwise only free pages, one of them at least; -1 when there is none.</summary>
+    private int LowestOwnGroup(int[] owned, MapRecord free, ReleasedPages releasedPages)
+    {
+        var own = owned.ToHashSet();
+        foreach (int first in owned.Select(p => p & ~7).Distinct().Order())
+        {
+            bool any = false, foreign = false;
+            for (int page = first; page < first + 8 && !foreign; page++)
+                if (IsFree(page, free, releasedPages)) any = true;
+                else foreign = !own.Contains(page);
+            if (any && !foreign) return first;
+        }
+        return -1;
     }
 
     /// <summary>The lowest page <paramref name="group"/> holds from <paramref name="from"/> on, or -1.</summary>

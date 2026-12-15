@@ -156,8 +156,8 @@ public class WholeFileParityProbeTest(ITestOutputHelper output)
     /// transactions, every other group rolled back and then run again, the rest committed.</summary>
     [Theory]
     [InlineData(Ace12, false)]
-    // Open: a Jet 4 file differs at three statements (see the Jet 4 step run), and a run in transactions past its
-    // first 96 statements.
+    // Open: on a Jet 4 file the released-pages map ends four bytes short at the close, ACE having released a page at
+    // or past 1,984 that LibRed has not; and a run in transactions refuses DELETE FROM SelfRef in ACE, the table in use.
     [InlineData(Jet4, false, Explicit = true)]
     [InlineData(Ace12, true, Explicit = true)]
     [InlineData(Ace12, true, 12, Explicit = true)] // prefixes locate where a run in transactions diverges
@@ -1035,8 +1035,7 @@ public class WholeFileParityProbeTest(ITestOutputHelper output)
     [InlineData(0)]
     [InlineData(138)]
     [InlineData(-1)] // The bulk-allocation statement, independent of corpus numbering.
-    // Open on a Jet 4 file: #230 and #231 (CREATE TABLE with constraints) and #473 (the Late table's long values).
-    [InlineData(0, Jet4, Explicit = true)]
+    [InlineData(0, Jet4)]
     public void Each_statement_leaves_libred_and_ace_with_the_same_file(int statement, int version = Ace12)
     {
         string[] statements = Statements();
@@ -1111,6 +1110,73 @@ public class WholeFileParityProbeTest(ITestOutputHelper output)
             TemporaryDatabase.Delete(origin);
         }
     }
+
+    /// <summary>A table of one row per page, filled alternately with a second table that is then dropped, so free pages
+    /// lie in its own groups, in its first group beside pages other objects hold, and past the end; then
+    /// <paramref name="rows"/> more rows in a fresh session, taking its own groups lowest first.</summary>
+    [Theory]
+    [InlineData(Ace12, 12, 3)]
+    [InlineData(Ace12, 12, 12)]
+    [InlineData(Ace12, 20, 3)]
+    [InlineData(Ace12, 30, 6)]
+    [InlineData(Jet4, 12, 3)]
+    public void New_rows_take_the_tables_own_groups_as_ace_does(int version, int pairs, int rows)
+    {
+        const string Wide = "W1 TEXT(255), W2 TEXT(255), W3 TEXT(255), W4 TEXT(255), W5 TEXT(255), W6 TEXT(255), W7 TEXT(255)";
+        const string Values = "String(255,'a'), String(255,'b'), String(255,'c'), String(255,'d'), String(255,'e'), String(255,'f'), String(255,'g')";
+        string? origin = CreateThroughDao(version);
+        Assert.SkipWhen(origin is null, "DAO is not registered in this bitness.");
+        Assert.All(RunThroughAce(origin, [$"CREATE TABLE A (Id LONG, {Wide})", $"CREATE TABLE B (Id LONG, {Wide})",
+            .. Enumerable.Range(0, pairs).SelectMany(i => new[] { $"INSERT INTO A VALUES ({i}, {Values})", $"INSERT INTO B VALUES ({i}, {Values})" })]),
+            Assert.Null);
+        Assert.All(RunThroughAce(origin, ["DROP TABLE B"]), Assert.Null);
+        AssertSameFile(origin, [.. Enumerable.Range(100, rows).Select(i => $"INSERT INTO A VALUES ({i}, {Values})")]);
+    }
+
+    /// <summary>Pages released low (a small table dropped) and in the middle of a larger file (a range of one-row pages
+    /// deleted) in one session: the close lengthens the released-pages map to the highest page released, not to the end
+    /// of the file (measured: 89 bytes in a 739-page file, the released pages reaching the 600s).</summary>
+    [Theory]
+    [InlineData(Jet4, 600)]
+    [InlineData(Ace12, 600)]
+    [InlineData(Jet4, 0)]
+    public void The_released_map_reaches_the_highest_released_page_as_ace_does(int version, int deleteFrom)
+    {
+        const string Wide = "W1 TEXT(255), W2 TEXT(255), W3 TEXT(255), W4 TEXT(255), W5 TEXT(255), W6 TEXT(255), W7 TEXT(255)";
+        string? origin = CreateThroughDao(version);
+        Assert.SkipWhen(origin is null, "DAO is not registered in this bitness.");
+        Assert.All(RunThroughAce(origin, ["CREATE TABLE S (Id LONG, B MEMO)", .. Enumerable.Range(0, 6).Select(i => $"INSERT INTO S VALUES ({i}, String(3000, 's'))"),
+            $"CREATE TABLE A (Id LONG, {Wide})", .. LargeFileStatements()[..11]]), Assert.Null);
+        Assert.All(RunThroughAce(origin, ["INSERT INTO A (Id, W1, W2, W3, W4, W5, W6, W7) SELECT a.D * 100 + b.D * 10 + c.D, " +
+            string.Join(", ", Enumerable.Repeat("String(255, 'w')", 7)) + " FROM Digit a, Digit b, Digit c WHERE a.D * 100 + b.D * 10 + c.D < 700 ORDER BY 1"]),
+            Assert.Null);
+        AssertSameFile(origin, ["DROP TABLE S", .. deleteFrom > 0 ? [$"DELETE FROM A WHERE Id >= {deleteFrom} AND Id < {deleteFrom + 6}"] : Array.Empty<string>()]);
+    }
+
+    /// <summary>A row moved off a full page by growing, then rewritten: back on its own page when it fits there again —
+    /// the page it moved to released if that empties it, or rewritten without the row if other rows share it — and
+    /// rewritten where it moved to when it does not fit: shrunk too little, its own page filled meanwhile by another
+    /// row growing there, or grown again.</summary>
+    [Theory]
+    [InlineData("fits")]
+    [InlineData("target-has-rows")]
+    [InlineData("still-too-big")]
+    [InlineData("home-filled")]
+    [InlineData("grows-again")]
+    public void A_moved_row_rewritten_goes_home_when_it_fits_as_ace_does(string kind) =>
+        AssertSameFile(CreateThroughDao(Ace12),
+        [
+            "CREATE TABLE T (Id LONG, V TEXT(255), W TEXT(255), X TEXT(255))",
+            .. Enumerable.Range(1, kind == "target-has-rows" ? 10 : 14).Select(i => $"INSERT INTO T (Id, V) VALUES ({i}, String(255, 'a'))"),
+            "UPDATE T SET W = String(255, 'b') WHERE Id = 3",
+            .. kind == "home-filled" ? ["UPDATE T SET W = String(255, 'd') WHERE Id = 4"] : Array.Empty<string>(),
+            kind switch
+            {
+                "still-too-big" => "UPDATE T SET W = String(200, 'c') WHERE Id = 3",
+                "grows-again" => "UPDATE T SET X = String(255, 'e') WHERE Id = 3",
+                _ => "UPDATE T SET W = NULL WHERE Id = 3",
+            },
+        ]);
 
     /// <summary>A statement whose MSysObjects row is the one that does not fit, so the catalog takes a new page during it
     /// and that page's place among what the statement allocates alongside it — index roots, definition continuations,
@@ -2560,7 +2626,8 @@ public class WholeFileParityProbeTest(ITestOutputHelper output)
         for (int page = 1; page < file.Length / pageSize; page++)
         {
             int at = page * pageSize;
-            if (PageHeader.ReadType(file.AsSpan(at)) != PageType.DataPage) continue;
+            // A released data page as well: a catalog row that moved home leaves its old image on the page it left.
+            if (PageHeader.ReadType(file.AsSpan(at)) is not (PageType.DataPage or PageType.ReleasedDataPage)) continue;
             for (int i = format.DataChainStampOffset; i < format.DataChainStampOffset + sizeof(int); i++) masks[page].Add(i);
             ReadOnlySpan<byte> bytes = file.AsSpan(at, pageSize);
             int from = DataPage.DirectoryEnd(format, DataPage.ReadRowCount(bytes, format));

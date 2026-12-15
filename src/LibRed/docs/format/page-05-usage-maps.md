@@ -345,10 +345,15 @@ these that applies:
    runs through the selected bitmap, then later bitmap slots, skipping a slot with no bitmap page; it does not
    wrap back to an earlier bitmap.
 3. **An owner group** — for a table's data or a B-tree at eight pages or more, or with a reference-form owned
-   map; the data map and each B-tree map cross that boundary independently. The owner continues in its current
-   8-page group, then takes the lowest **fully free aligned** 8-page group anywhere in the global map, earlier
-   bitmaps included, holding that group's other free pages privately. Partly used groups are skipped, so the
-   file can grow while free pages remain below it.
+   map; the data map and each B-tree map cross that boundary independently. A B-tree continues in the 8-page
+   group of its last page. A table's data takes the lowest of **its own groups** — an aligned 8-page group
+   holding some of its pages and otherwise only free ones — with a page free: a group that also holds another
+   owner's page (a long-value page, a definition, another table's row) is passed over, its free pages
+   included, and the group of the data's highest page is not preferred. It does so in a fresh session and
+   again each time the group it holds runs out, one own group after another. Either then takes the lowest
+   **fully free aligned** 8-page group anywhere in the global map, earlier bitmaps included, holding that
+   group's other free pages privately. Partly used groups are skipped, so the file can grow while free pages
+   remain below it.
 4. **A B-tree works two groups** — its **current** group, whose free remainder it holds, and its **other**
    group, the one it left last, whose remainder is back in the free map. For a new **leaf**:
    - when the table's data has moved to another 8-page group since the index's previous page, the leaf takes
