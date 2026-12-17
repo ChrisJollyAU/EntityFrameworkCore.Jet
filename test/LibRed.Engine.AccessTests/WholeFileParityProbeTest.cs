@@ -156,9 +156,8 @@ public class WholeFileParityProbeTest(ITestOutputHelper output)
     /// transactions, every other group rolled back and then run again, the rest committed.</summary>
     [Theory]
     [InlineData(Ace12, false)]
-    // Open: on a Jet 4 file the released-pages map ends four bytes short at the close, ACE having released a page at
-    // or past 1,984 that LibRed has not; and a run in transactions refuses DELETE FROM SelfRef in ACE, the table in use.
-    [InlineData(Jet4, false, Explicit = true)]
+    [InlineData(Jet4, false)]
+    // Open: a run in transactions refuses DELETE FROM SelfRef in ACE, the table in use (libred-jet-locking).
     [InlineData(Ace12, true, Explicit = true)]
     [InlineData(Ace12, true, 12, Explicit = true)] // prefixes locate where a run in transactions diverges
     [InlineData(Ace12, true, 24, Explicit = true)]
@@ -1135,13 +1134,13 @@ public class WholeFileParityProbeTest(ITestOutputHelper output)
     }
 
     /// <summary>Pages released low (a small table dropped) and in the middle of a larger file (a range of one-row pages
-    /// deleted) in one session: the close lengthens the released-pages map to the highest page released, not to the end
-    /// of the file (measured: 89 bytes in a 739-page file, the released pages reaching the 600s).</summary>
+    /// deleted) in one session: the close lengthens the released-pages map over the pages released, not to the end of
+    /// the file (measured: 89 bytes in a 739-page file, the released pages reaching the 600s).</summary>
     [Theory]
     [InlineData(Jet4, 600)]
     [InlineData(Ace12, 600)]
     [InlineData(Jet4, 0)]
-    public void The_released_map_reaches_the_highest_released_page_as_ace_does(int version, int deleteFrom)
+    public void The_released_map_reaches_the_released_pages_not_the_end_of_the_file_as_ace_does(int version, int deleteFrom)
     {
         const string Wide = "W1 TEXT(255), W2 TEXT(255), W3 TEXT(255), W4 TEXT(255), W5 TEXT(255), W6 TEXT(255), W7 TEXT(255)";
         string? origin = CreateThroughDao(version);
@@ -1152,6 +1151,57 @@ public class WholeFileParityProbeTest(ITestOutputHelper output)
             string.Join(", ", Enumerable.Repeat("String(255, 'w')", 7)) + " FROM Digit a, Digit b, Digit c WHERE a.D * 100 + b.D * 10 + c.D < 700 ORDER BY 1"]),
             Assert.Null);
         AssertSameFile(origin, ["DROP TABLE S", .. deleteFrom > 0 ? [$"DELETE FROM A WHERE Id >= {deleteFrom} AND Id < {deleteFrom + 6}"] : Array.Empty<string>()]);
+    }
+
+    /// <summary>How the close sizes the released-pages map: the record keeps its length and takes the released pages from
+    /// its window's start up, each one past what it covers taking it to seven pages past that page. <paramref name="kind"/>
+    /// "run" frees a row-by-row run of <paramref name="width"/> one-page rows, "two" two runs 40 rows apart, both beside a
+    /// low table dropped so the window stays at page 0; "onego" empties a new table with no WHERE beside the low table;
+    /// "move" drops a 602-page table past page 512 alone, so the window moves to it. <paramref name="shift"/> places the
+    /// pages either side of a word: a single page at 664 and 665, a run from 664 and from 665, a page at 663 and at 690
+    /// with a second run past it, the one-go data page at 607 and 608, the moved window from 590 and from 591.</summary>
+    [Theory]
+    [InlineData("run", 2, 5)]
+    [InlineData("run", 2, 6)]
+    [InlineData("run", 8, 5)]
+    [InlineData("run", 8, 6)]
+    [InlineData("two", 2, 4)]
+    [InlineData("two", 2, 31)]
+    [InlineData("onego", 0, 6)]
+    [InlineData("onego", 0, 7)]
+    [InlineData("move", 0, 3)]
+    [InlineData("move", 0, 4)]
+    public void The_released_map_takes_the_released_pages_as_ace_does(string kind, int width, int shift)
+    {
+        const string Wide = "W1 TEXT(255), W2 TEXT(255), W3 TEXT(255), W4 TEXT(255), W5 TEXT(255), W6 TEXT(255), W7 TEXT(255)";
+        string Rows(string table, int count) => $"INSERT INTO {table} (Id, W1, W2, W3, W4, W5, W6, W7) SELECT a.D * 1000 + b.D * 100 + c.D * 10 + d.D, "
+            + string.Join(", ", Enumerable.Repeat("String(255, 'w')", 7))
+            + $" FROM Digit a, Digit b, Digit c, Digit d WHERE a.D * 1000 + b.D * 100 + c.D * 10 + d.D < {count} ORDER BY 1";
+        string[] low = ["CREATE TABLE Low (Id LONG, M MEMO)", .. Enumerable.Range(0, 4).Select(i => $"INSERT INTO Low VALUES ({i}, String(3000, 'l'))")];
+        string? origin = CreateThroughDao(Ace12);
+        Assert.SkipWhen(origin is null, "DAO is not registered in this bitness.");
+        string[] session;
+        if (kind == "move")
+        {
+            Assert.All(RunThroughAce(origin, [.. LargeFileStatements()[..11], $"CREATE TABLE F (Id LONG, {Wide})", Rows("F", 540 + shift),
+                $"CREATE TABLE M (Id LONG, {Wide})", Rows("M", 600)]), Assert.Null);
+            session = ["DROP TABLE M"];
+        }
+        else if (kind == "onego")
+        {
+            Assert.All(RunThroughAce(origin, [.. low, .. LargeFileStatements()[..11], $"CREATE TABLE F (Id LONG, {Wide})", Rows("F", 540 + shift)]),
+                Assert.Null);
+            session = ["DROP TABLE Low", "CREATE TABLE S (Id LONG CONSTRAINT pkS PRIMARY KEY, Body TEXT(200))",
+                .. Enumerable.Range(1, 3).Select(i => $"INSERT INTO S VALUES ({i}, String(200, 'a'))"), "DELETE FROM S"];
+        }
+        else
+        {
+            Assert.All(RunThroughAce(origin, [.. low, .. LargeFileStatements()[..11], $"CREATE TABLE A (Id LONG, {Wide})", Rows("A", 800)]), Assert.Null);
+            int from = 600 + shift;
+            session = ["DROP TABLE Low", $"DELETE FROM A WHERE Id >= {from} AND Id < {from + width}",
+                .. kind == "two" ? [$"DELETE FROM A WHERE Id >= {from + 40} AND Id < {from + 40 + width}"] : Array.Empty<string>()];
+        }
+        AssertSameFile(origin, session);
     }
 
 

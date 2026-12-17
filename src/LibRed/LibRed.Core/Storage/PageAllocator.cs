@@ -538,16 +538,16 @@ internal sealed class PageAllocator
 
     /// <summary>
     /// Sizes the released-pages map for <paramref name="pages"/> the way ACE's close does, before they are merged.
-    /// An inline record that already covers them is left alone. Otherwise, when its window reaches the lowest page
-    /// released, it is lengthened, keeping its start page, to the shortest that covers the highest page — the
-    /// header, then the bitmap in whole growth steps — as long as its holder keeps
-    /// <see cref="JetFormatBase.UsageMapHolderReserve"/> bytes free. When it does not, or that is too long, the
-    /// window moves instead: the start becomes the lowest page released rounded down to a byte, and the
-    /// record is sized from there. When even that is too long, the record is grown at its old start to cover the
-    /// highest released page it can reach, the released pages it covers are marked in it, and it is converted to
-    /// reference form: a bitmap page is allocated for each range holding a released page, in range order, and a
-    /// reference record takes its place, the longer record's bytes staying on the page below it. A map already in
-    /// reference form gains a bitmap page for each range holding a released page that it has none for.
+    /// An inline record keeps its length and takes the released pages from its window's start up, lowest first: each
+    /// one past what it covers takes it to seven pages past that page — the header, then the bitmap in whole growth
+    /// steps. Its window stays where it is when it reaches the lowest page released and the record stays short
+    /// enough for its holder to keep <see cref="JetFormatBase.UsageMapHolderReserve"/> bytes free; otherwise the
+    /// window moves to start at the lowest page released, rounded down to a byte, and is sized the same way from there.
+    /// When even that is too long, the record is grown at its old start to cover the highest released page it can
+    /// reach, the released pages it covers are marked in it, and it is converted to reference form: a bitmap page is
+    /// allocated for each range holding a released page, in range order, and a reference record takes its place, the
+    /// longer record's bytes staying on the page below it. A map already in reference form gains a bitmap page for
+    /// each range holding a released page that it has none for.
     /// </summary>
     private void SizeReleasedMap(SortedSet<int> pages)
     {
@@ -564,11 +564,25 @@ internal sealed class PageAllocator
 
         int headerSize = format.UsageMapInlineHeaderSize;
         int start = UsageMap.StartPage(released.Record, format);
-        int lowest = pages.Min, highest = pages.Max;
-        int Covering(int from) => headerSize + UsageMap.InlineBitmapBytes(format, highest - from + 1);
+        int lowest = pages.Min;
         // A map starting below page 0 is left as it was, and the pages are freed all the same: ACE's close does
         // (measured, start -2,147,483,648).
-        if (start < 0 || lowest >= start && highest < start + (released.Slot.Length - headerSize) * 8) return;
+        if (start < 0) return;
+
+        // The record's length once a window starting at `from` has taken the released pages (measured from page 0: one
+        // page released at 664 leaves 84 bitmap bytes, at 665 88; a run 664-670 84 and 665-671 88; page 690 then 729
+        // 96; a 602-page table dropped past page 512 moves the window to its lowest page and covers its highest).
+        int span = (released.Slot.Length - headerSize) * 8;   // the pages the record covers now
+        int Sized(int from)
+        {
+            int covered = from + span - 1;
+            foreach (int page in pages.GetViewBetween(from, int.MaxValue))
+                if (page > covered) covered = from + UsageMap.InlineBitmapBytes(format, page + 7 - from + 1) * 8 - 1;
+            return headerSize + (covered - from + 1) / 8;
+        }
+        bool inWindow = lowest >= start && lowest < start + span;
+        int lengthened = inWindow ? Sized(start) : 0;
+        if (inWindow && lengthened == released.Slot.Length) return;   // it covers them already
 
         var holder = new DataPage();
         holder.Read(new PageBuffer(released.Page, released.PageNumber), format);
@@ -579,20 +593,19 @@ internal sealed class PageAllocator
         int growth = format.UsageMapInlineGrowthSize;
         int longest = Math.Max(released.Slot.Length, headerSize + (room - headerSize) / growth * growth);
 
-        // Lengthened only when its window already reaches the lowest page released; past it, the window moves
+        // The window stays only when it already reaches the lowest page released; past it, the window moves
         // (verified vs ACE: pages 664-669 released into a 69-byte record at page 0 move it to 664, where pages
         // below 512 released with pages near 1968 lengthen it to 253 bytes).
-        if (lowest >= start && lowest < start + (released.Slot.Length - headerSize) * 8 && Covering(start) <= longest)
+        if (inWindow && lengthened <= longest)
         {
-            LayMapRecord(released, UsageMap.NewInlineRecord(format, start, Covering(start) - headerSize));
+            LayMapRecord(released, UsageMap.NewInlineRecord(format, start, lengthened - headerSize));
             return;
         }
 
-        int moved = lowest / 8 * 8;
-        if (Covering(moved) <= longest)
+        int moved = lowest / 8 * 8, movedLength = Sized(moved);
+        if (movedLength <= longest)
         {
-            LayMapRecord(released,
-                UsageMap.NewInlineRecord(format, moved, Math.Max(Covering(moved), released.Slot.Length) - headerSize));
+            LayMapRecord(released, UsageMap.NewInlineRecord(format, moved, movedLength - headerSize));
             return;
         }
 

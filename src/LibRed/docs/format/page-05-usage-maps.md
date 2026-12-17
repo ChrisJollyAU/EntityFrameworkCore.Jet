@@ -292,18 +292,24 @@ Two kinds of page are freed sooner (verified):
 
 Any page set in the released-pages map is likewise **never allocated**, and at close its pages are merged into
 the free map and the map is left empty. Before that merge, the close sizes the map to cover every page released.
-An inline record that already covers them stays as it is. Otherwise, in order of preference:
 
-- **Lengthen it** — only when its window already reaches the lowest page released. Keeping its start page, the
-  record grows, never shrinks, to the shortest that covers the highest page released: 5 header bytes plus
-  `roundUp(⌈(highest + 1 − start) / 8⌉, 4)` bitmap bytes — pages below 512 released with pages up to 1,969 give
-  a 253-byte record from page 0. The record grows only while its holder
-  keeps **4 bytes free**, the same limit as the free map's growth below.
+**How an inline record is sized.** From a window's start page, the record keeps its length and takes the released
+pages from that start up, lowest first: each one past what the record covers takes it to cover **seven pages past
+that page** — 5 header bytes plus `roundUp(⌈(page + 8 − start) / 8⌉, 4)` bitmap bytes — and the pages that then
+covers take it no further. It never shrinks, and a record that already covers every page released stays as it is.
+Measured from page 0 with low pages released alongside: one page released at 664 leaves 84 bitmap bytes and at 665
+88; a run 664–670 leaves 84 and 665–671 88 (the lowest page decides, not the highest); page 663 with 702–703 leaves
+92, and 690 with 729–730 96 (690 takes it to 88, then 729 past that); a table emptied with no WHERE, its data page at
+607, leaves 80; pages below 512 with pages up to 1,969 give a 253-byte record. In order of preference:
+
+- **Lengthen it** — only when its window already reaches the lowest page released: sized as above from its own
+  start page, while its holder keeps **4 bytes free**, the same limit as the free map's growth below.
 - **Move its window.** When every page released lies past the window, or lengthening is too long, the start page
-  becomes the lowest page released rounded down to a multiple of 8, and the record is sized the same way from
-  there, never shrinking — pages 664–669 released into a 69-byte record starting at page 0 give start page 664 and
-  the same 69 bytes, though lengthening would have taken only 89; pages 32,819–33,825 give start page 32,816 and a
-  133-byte record.
+  becomes the lowest page released rounded down to a multiple of 8, and the record is sized as above from there,
+  keeping its length — pages 664–669 released into a 69-byte record starting at page 0 give start page 664 and the
+  same 69 bytes; pages 32,819–33,825 give start page 32,816 and a 133-byte record; a 602-page table released from
+  590 gives start page 584 and an 81-byte record, from 591 85. Over contiguous pages each one past the record's
+  reach starts a new word, so the record ends at the word holding the highest page.
 - **Convert it to reference form.** When even the moved window is too long:
   1. the inline record grows at its old start just far enough to cover the highest released page it can reach
      — at most 4,005 bytes beside a 69-byte free map, covering 32,000 pages — and the released pages it covers
