@@ -71,9 +71,13 @@ public static class JetTypeCodec
                 return BinaryPrimitives.ReadDoubleLittleEndian(value);
             case JetDataType.DateTime:
                 double serial = BinaryPrimitives.ReadDoubleLittleEndian(value);
-                return TryFromOaDate(serial, out DateTime date)
-                    ? date
-                    : throw new InvalidDataException($"Column '{column.Name}' holds {serial}, which is not a date.");
+                if (!TryFromOaDate(serial, out DateTime date))
+                    throw new InvalidDataException($"Column '{column.Name}' holds {serial}, which is not a date.");
+                object boxed = date;
+                // FromOADate keeps whole milliseconds, so a serial finer than that keeps its field (see ToOaDate).
+                if (BitConverter.DoubleToInt64Bits(date.ToOADate()) != BitConverter.DoubleToInt64Bits(serial))
+                    StoredDateTimeFields.Add(boxed, value.ToArray());
+                return boxed;
             case JetDataType.DateTimeExtended: // ACE 17 DATETIME2
                 return ProjectExtendedDateTime(value, dateTimes);
             case JetDataType.Currency:
@@ -145,7 +149,12 @@ public static class JetTypeCodec
     // A projected column travels through object-valued rows as a boxed DateTime. Keep its original field
     // with that box when the date alone cannot reproduce it. A fresh literal or a computed DateTime has
     // its own box. Equal dates from different records can therefore be copied or sought independently.
-    private static readonly ConditionalWeakTable<object, byte[]> ExtendedDateTimeFields = new();
+    // A Date/Time field is 8 bytes and a Date/Time Extended one 42, so each type takes back only its own.
+    private static readonly ConditionalWeakTable<object, byte[]> StoredDateTimeFields = new();
+
+    /// <summary>The field <paramref name="value"/> was decoded from, when it is <paramref name="length"/> bytes long.</summary>
+    private static byte[]? StoredDateTimeField(object value, int length) =>
+        value is DateTime && StoredDateTimeFields.TryGetValue(value, out byte[]? field) && field.Length == length ? field : null;
 
     internal static object ProjectExtendedDateTime(ReadOnlySpan<byte> field, DateTimeProjection projection = DateTimeProjection.RowValue)
     {
@@ -157,7 +166,7 @@ public static class JetTypeCodec
                 : throw new OverflowException("The stored Access value exceeds the range of DateTime.");
         object date = new DateTime((long)ticks);
         if (form != ExtendedDateTimeForm.PrecisionSeven || day > MaxExtendedDay || time >= TimeSpan.TicksPerDay)
-            ExtendedDateTimeFields.Add(date, field.ToArray());
+            StoredDateTimeFields.Add(date, field.ToArray());
         return date;
     }
 
@@ -249,7 +258,7 @@ public static class JetTypeCodec
     {
         long day, ticks;
         byte[]? field = value as byte[];
-        bool projected = field is null && value is DateTime && ExtendedDateTimeFields.TryGetValue(value, out field);
+        bool projected = field is null && (field = StoredDateTimeField(value, ExtendedDateTimeLength)) is not null;
         if (field is not null)
         {
             (day, ticks, int stored, ExtendedDateTimeForm form) = DecodeExtendedDateTime(field);
@@ -888,9 +897,14 @@ public static class JetTypeCodec
     /// (verified). .NET's <c>ToOADate</c> would instead throw for such a date without naming the column — or,
     /// for <see cref="DateTime.MinValue"/>, return 0.0 and store the epoch — so the floor is checked here. The
     /// index key encodes through this too, so a key can never name a date its row could not hold.</para>
+    /// <para>A date read from a Date/Time field whose serial is finer than a millisecond is that serial again, so a
+    /// row an UPDATE rewrites keeps the bytes of a date it does not write, as ACE does (verified), and its key with
+    /// them. <c>ToOADate</c> would round it to the millisecond.</para>
     /// </summary>
     internal static double ToOaDate(ColumnDef column, object value, IFormatProvider c)
     {
+        if (StoredDateTimeField(value, sizeof(double)) is { } field)
+            return BinaryPrimitives.ReadDoubleLittleEndian(field);
         DateTime date = ToDate(value, c);
         if (date < MinOaDate)
             throw new InvalidOperationException(

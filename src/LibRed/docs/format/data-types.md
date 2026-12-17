@@ -25,6 +25,11 @@
 | `0x13` | Int64 — **BIGINT** (ACE 16 / Access 2016) | 8-byte little-endian signed integer. Stored as a *variable*-length column (see below) |
 | `0x14` | DateTimeExtended — **DATETIME2** (ACE 17 / Access 2019+) | fixed 42-byte ASCII `<day>:<time>:<precision>`, or an OLE DB `DBTIMESTAMP` (see below) |
 
+> **A DateTime holds the whole double, finer than a millisecond** (verified). `CDate(45000.1234567891234)` stores
+> that serial's double, and ACE keeps its 8 bytes through an `UPDATE` of another column, a self-assignment and an
+> `INSERT … SELECT`; the index key is built from the same double. .NET's `DateTime.FromOADate` keeps whole
+> milliseconds, so LibRed carries such a field with the value it reads and writes it back unchanged.
+
 > **`0x0D` and `0x0E` are not types ACE has** (verified). ACE treats a column carrying either as present but
 > unusable, not as a damaged table: the database and the table open, the other columns read and take inserts —
 > the column left Null — and OLE DB lists the column as binary (`DBTYPE_BYTES`) at its declared length. But ACE
