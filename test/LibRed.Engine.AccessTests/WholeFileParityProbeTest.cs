@@ -812,14 +812,15 @@ public class WholeFileParityProbeTest(ITestOutputHelper output)
         }
     }
 
-    // PROBE: rows inserted in key order, zeros of key 0 then 300 of key 1, into an index made before (indexFirst) or
-    // after: whether a leaf the new key would store at a smaller prefix takes it or splits.
-    [Theory(Explicit = true)]
+    /// <summary>Rows inserted in key order, <paramref name="zeros"/> of key 0 then 300 of key 1, into an index made
+    /// before them (<paramref name="indexFirst"/>) or built over them after: key 1 arrives at the right edge of a leaf
+    /// of key 0's duplicates, which could store it at a smaller prefix or split.</summary>
+    [Theory]
     [InlineData(2304, true)]
     [InlineData(2304, false)]
     [InlineData(2604, true)]
     [InlineData(2604, false)]
-    public void Probe_a_new_key_at_the_right_edge_of_a_leaf_of_duplicates(int zeros, bool indexFirst)
+    public void A_new_key_at_the_right_edge_of_a_leaf_of_duplicates_leaves_libred_and_ace_with_the_same_file(int zeros, bool indexFirst)
     {
         const string n = "a.D * 1000 + b.D * 100 + c.D * 10 + d.D";
         string insert = $"INSERT INTO T (Id, G) SELECT {n}, IIf({n} < {zeros}, 0, 1) FROM Digit a, Digit b, Digit c, Digit d "
@@ -1152,6 +1153,7 @@ public class WholeFileParityProbeTest(ITestOutputHelper output)
             Assert.Null);
         AssertSameFile(origin, ["DROP TABLE S", .. deleteFrom > 0 ? [$"DELETE FROM A WHERE Id >= {deleteFrom} AND Id < {deleteFrom + 6}"] : Array.Empty<string>()]);
     }
+
 
     /// <summary>A row moved off a full page by growing, then rewritten: back on its own page when it fits there again —
     /// the page it moved to released if that empties it, or rewritten without the row if other rows share it — and
