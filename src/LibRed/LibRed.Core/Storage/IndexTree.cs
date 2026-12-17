@@ -25,7 +25,7 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     private readonly PageChannel _channel = channel;
     private readonly TableDefinition _table = table;
     private readonly PageAllocator _allocator = channel.Allocator;
-    private readonly UsageMap _usageMaps = new(channel);
+    private readonly UsageMap _usageMaps = new(channel, table);
 
     private readonly record struct Entry(byte[] Key, int Trailer);
 
@@ -289,6 +289,7 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// page. Its bytes are left as they were.</summary>
     private void ReleaseIndexPage(IndexDef index, int page)
     {
+        _usageMaps.CatchUpWith(index.UsageMap, page);
         _usageMaps.SetBit(index.UsageMap.Row, index.UsageMap.Page, page, set: false);
         _allocator.Release(page);
     }
@@ -838,8 +839,7 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// index's own group, as ACE's CREATE INDEX does (measured).</summary>
     private int AllocateIndexPage(IndexDef index, bool leaf, bool build = false)
     {
-        (int Row, int Page)? data = build ? null
-            : _channel.ReadPageShared(_table.DefinitionPage).ReadRecordPointer(_channel.Format.TdefOwnedPagesOffset);
+        (int Row, int Page)? data = build ? null : _usageMaps.Pointer(_channel.Format.TdefOwnedPagesOffset);
         int page = _allocator.Allocate(index.UsageMap, data: data, leaf: leaf);
         _usageMaps.SetBit(index.UsageMap.Row, index.UsageMap.Page, page, set: true);
         return page;

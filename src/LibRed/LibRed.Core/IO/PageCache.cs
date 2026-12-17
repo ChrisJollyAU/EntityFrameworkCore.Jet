@@ -334,9 +334,8 @@ internal sealed class PageCache : IDisposable
     /// <summary>A registered user's read of the commit slots, which ACE's user makes every <c>PageTimeout</c> from its
     /// connect on a thread of its own, inside a running statement as between two (measured, docs/format/locking.md
     /// §6): the 512-byte table is read through <paramref name="file"/>, the channel's handle, and a slot other than its
-    /// own that moved drops the whole pool at once — every page image and parse — measures the file again, since
-    /// another user may have grown it, and marks the schema changed, so the catalog and the format are read again. One
-    /// that finds no slot moved changes nothing. Nothing else looks at the slots, and nothing else drops the pool.
+    /// own that moved drops the whole pool at once (<see cref="Drop"/>). One that finds no slot moved changes nothing.
+    /// Nothing else looks at the slots.
     /// The slot of <paramref name="user"/>, the pool's own user, does not count, whoever wrote it: its own batches
     /// drop nothing, and neither does its slot overwritten from outside (measured).</summary>
     public void Poll(SafeFileHandle file, int user)
@@ -349,6 +348,19 @@ internal sealed class PageCache : IDisposable
             table.Slice(user * _commitSlotSize, _commitSlotSize).CopyTo(seen.AsSpan(user * _commitSlotSize));
             if (table.SequenceEqual(seen)) return;
             table.CopyTo(seen);
+        }
+        Drop(file);
+    }
+
+    /// <summary>Drops the whole pool, every page image and parse, measures the file again through
+    /// <paramref name="file"/>, since another user may have grown it, and marks the schema changed, so the catalog and
+    /// the format are read again: at a poll that finds another user's slot moved; where a row cannot be read from
+    /// pages of two times (<see cref="Storage.Table.ReadAgain"/>), with no look at the slots (measured, locking.md
+    /// §9.3); and where an owned-pages map is found behind (<see cref="Storage.UsageMap.CatchUpWith"/>).</summary>
+    public void Drop(SafeFileHandle file)
+    {
+        lock (_gate)
+        {
             _map.Clear();
             _lru.Clear();
         }
@@ -359,7 +371,7 @@ internal sealed class PageCache : IDisposable
 
     private long _drops;
 
-    /// <summary>How many times <see cref="Poll"/> has dropped the pool: what a connection kept of the file besides its
+    /// <summary>How many times the pool has been dropped (<see cref="Drop"/>): what a connection kept of the file besides its
     /// pages since the last of them is as old as the pages it dropped.</summary>
     public long Drops => Interlocked.Read(ref _drops);
 

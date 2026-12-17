@@ -51,7 +51,14 @@ public sealed class LongValueStore(PageChannel channel)
 
         if (storage == StorageKind.SinglePage)
         {
-            byte[] value = ReadLvalRow(page, row);
+            byte[] value;
+            try { value = ReadLvalRow(page, row); }
+            catch (InvalidDataException) when (_channel.UserNumber is not null)
+            {
+                // The page as a Jet user has it cached may be older than the row: the value is looked for again on the page
+                // as the file has it, as ACE looks (measured, locking.md §9.3).
+                value = _channel.Locks.ReadLongValue(page, Table?.ReadingUnder, () => ReadLvalRow(page, row), again: true);
+            }
             if (value.Length != length)
                 throw new InvalidDataException(
                     $"Single-page long value declares {length} bytes but row {page}:{row} has {value.Length}.");

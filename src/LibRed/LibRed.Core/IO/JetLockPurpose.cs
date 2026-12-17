@@ -81,6 +81,12 @@ internal sealed class JetLockPurpose
     public static readonly JetLockPurpose LongValueLaterRow =
         new(exclusive: false, 2 * LockAttempts, static _ => JetUserRegistration.CouldNotReadMessage);
 
+    /// <summary>The page of a single-page long value that the cached image of it does not have, read again for a row of a
+    /// statement's result: region 2, the shared byte; refused after one round of retries, nothing is raised and the page
+    /// is read from the file without it (measured: an <c>UPDATE</c>'s and a <c>WHERE</c>'s read fail there with 3624,
+    /// <see cref="LongValueRead"/>).</summary>
+    public static readonly JetLockPurpose LongValueAgain = new(exclusive: false, LockAttempts, refusal: null);
+
     /// <summary>A chained long value an <c>UPDATE</c> replaces: region 2, exclusive on the old chain's first page, on
     /// top of the shared byte its read took (<see cref="LongValueRead"/>); refused with 3202 after one round
     /// (measured).</summary>

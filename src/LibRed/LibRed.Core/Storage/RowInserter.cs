@@ -16,7 +16,7 @@ namespace LibRed.Storage;
 internal sealed class RowInserter(PageChannel channel, TableDefinition table, Collation? databaseCollation)
 {
     private readonly PageChannel _channel = channel;
-    private readonly UsageMap _usageMaps = new(channel);
+    private readonly UsageMap _usageMaps = new(channel, table);
     private readonly TableDefinition _table = table;
 
     // The database's collation, which a calculated column's text compares in, and its InStr under — its locale ID,
@@ -802,6 +802,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// closes, the route ACE takes for a delete's pages.</summary>
     private void ReleaseDataPage(JetFormatBase format, int pageNumber)
     {
+        _usageMaps.CatchUpWith(_usageMaps.Pointer(format.TdefOwnedPagesOffset), pageNumber);
         UpdateUsageBit(format.TdefOwnedPagesOffset, pageNumber, set: false);
         UpdateUsageBit(format.TdefFreePagesOffset, pageNumber, set: false);
         _channel.Allocator.Release(pageNumber);
@@ -925,6 +926,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         {
             var reader = new LongValueStore(_channel);
             _ = reader.ResolveWithPages(descriptor, out IReadOnlyList<int> pages);
+            foreach (int page in pages) _usageMaps.CatchUpWith(owned, page);
             var maps = new UsageMap(_channel, _table);
             HashSet<int> ownedPages = maps.PagesInMap(owned.Row, owned.Page).ToHashSet();
             if (free.Page != 0) _ = maps.PagesInMap(free.Row, free.Page); // validate both mutation targets before the first free
@@ -1028,6 +1030,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         // map and allocated in the global one, and the column's next value takes a fresh page all the same
         // (measured). A chained value's pages are freed as usual — ACE does that for such a column too.
         if (free.Page == 0) return;
+        _usageMaps.CatchUpWith(owned, pageNumber);
         ReleaseLongValuePage(pageNumber, owned, free, atLook: !releaseAtClose);
     }
 
@@ -1160,7 +1163,13 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
                 page = _channel.ReadPageShared(pageNumber).Span.ToArray();
                 if (PageHeader.ReadType(page) == PageType.DataPage
                     && DataPage.ReadFreeSpace(page, format) >= needed && DataPage.ReadRowCount(page, format) < format.MaxRowsPerPage)
+                {
+                    // The connection's scans go by the owned-pages map: behind, it would leave the row out of them until the
+                    // poll, as ACE's do (measured, locking.md §9.3). A connection always finds its own rows, by the
+                    // owner's choice.
+                    _usageMaps.CatchUpWith(_usageMaps.Pointer(format.TdefOwnedPagesOffset), pageNumber);
                     return (pageNumber, page);
+                }
             }
             // Access clears a page from the free-pages map when an insert finds it too full and moves on, so only
             // the page being appended to stays marked free (page-05).
@@ -1181,8 +1190,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         // Only reached when no page in the free map had room, and FindPageWithRoom has cleared each of those, so
         // the new page is the only one that can be marked free. (Verified against an ACE sequential fill: only the
         // last of six equally-full pages stays in the free map.)
-        var owned = _channel.ReadPageShared(_table.DefinitionPage).ReadRecordPointer(format.TdefOwnedPagesOffset);
-        int pageNumber = _channel.Allocator.Allocate(owned);
+        int pageNumber = _channel.Allocator.Allocate(_usageMaps.Pointer(format.TdefOwnedPagesOffset));
 
         byte[] page = DataPage.NewPage(format, (uint)_table.DefinitionPage);
         _channel.WritePage(pageNumber, page);
@@ -1200,7 +1208,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// referenced by the TDEF pointer at <paramref name="tdefPointerOffset"/> (row byte + 3-byte page).</summary>
     private void UpdateUsageBit(int tdefPointerOffset, int targetPage, bool set)
     {
-        (int row, int page) = _channel.ReadPageShared(_table.DefinitionPage).ReadRecordPointer(tdefPointerOffset);
+        (int row, int page) = _usageMaps.Pointer(tdefPointerOffset);
         _usageMaps.SetBit(row, page, targetPage, set);
     }
 

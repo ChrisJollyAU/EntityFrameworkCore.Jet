@@ -297,7 +297,8 @@ public class PageLockAccessTests
 
     // ACE and LibRed each insert, update and delete rows of their own in one table and its child table at once, on their
     // own or in transactions, the rows of both on the same data pages and in the same indexes. What is refused a lock is
-    // run again; nothing else may fail, and the file must then hold exactly the rows each engine left, read by both.
+    // run again; nothing else may fail, and the file must then hold exactly the rows each engine left, read by both. They
+    // read meanwhile too: LibRed every row of the other's whole, as it was committed at some time.
     //
     // A refused statement is run again after a pause of varying length: two that each hold a page the other needs refuse
     // each other a round at a time, and after one fixed pause can stay in step and do so round after round (measured,
@@ -316,6 +317,7 @@ public class PageLockAccessTests
         {
             LoadState aceLeft = new(), libRedLeft = new();
             var done = new System.Collections.Concurrent.ConcurrentQueue<string>();   // whose group was done, in turn
+            var written = new System.Collections.Concurrent.ConcurrentDictionary<LoadRow, bool>();   // every row as committed
             var errors = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
             var failures = new System.Collections.Concurrent.ConcurrentQueue<string>();
             int Turns() => done.Zip(done.Skip(1)).Count(pair => pair.First != pair.Second);
@@ -336,8 +338,9 @@ public class PageLockAccessTests
                 using OleDbConnection ace = AceTestDatabase.Open(path);
                 string[] aceRefusals = ["3218", "3202", "3260", "3046", "3188", "3189", "3186", "3187", "3158", "3008", "3009", "3211", "3624"];
                 var libRed = new Thread(() => libRedLeft = Load(seed, 0, "lib", transactions, sql => engine.ExecuteNonQuery(sql),
+                    sql => LoadRows(engine, sql),
                     e => e is InvalidOperationException && e.Message.Contains("lock", StringComparison.Ordinal) ? e.Message : null,
-                    done, errors, failures));
+                    written, done, errors, failures));
                 libRed.Start();
                 aceLeft = Load(seed + 1000, 1_000_000, "ace", transactions, sql =>
                     {
@@ -345,8 +348,9 @@ public class PageLockAccessTests
                         command.CommandText = sql;
                         return command.ExecuteNonQuery();
                     },
+                    sql => LoadRows(ace, sql),
                     e => e is OleDbException { Errors.Count: > 0 } o && aceRefusals.Contains(o.Errors[0].SQLState) ? o.Errors[0].SQLState : null,
-                    done, errors, failures);
+                    written, done, errors, failures);
                 libRed.Join();
                 Scalar(ace, "SELECT COUNT(*) FROM S");   // ACE's last write goes out with its next statement
             }
@@ -362,14 +366,8 @@ public class PageLockAccessTests
             {
                 foreach (string order in orders)
                 {
-                    using OleDbCommand command = ace.CreateCommand();
-                    command.CommandText = $"SELECT Id, K, N, F, M FROM S ORDER BY {order}";
-                    using OleDbDataReader reader = command.ExecuteReader();
-                    var read = new List<LoadRow>();
-                    while (reader.Read())
-                        read.Add(new(reader.GetInt32(0), reader.GetString(1), reader.GetInt32(2),
-                            reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4)));
-                    AssertRows(expected, read, $"ACE by {order}", Report());
+                    string? differ = Differences(expected, LoadRows(ace, $"SELECT Id, K, N, F, M FROM S ORDER BY {order}"));
+                    Assert.True(differ is null, $"ACE by {order}: {differ}{Environment.NewLine}{Report()}");
                 }
                 foreach (LoadRow row in expected)
                     Assert.True(Convert.ToInt32(Scalar(ace, $"SELECT COUNT(*) FROM S WHERE K = '{row.K}' AND Id = {row.Id}")) == 1,
@@ -387,9 +385,10 @@ public class PageLockAccessTests
             {
                 var engine = new QueryEngine(reopened);
                 foreach (string order in orders)
-                    AssertRows(expected, [.. engine.ExecuteQuery($"SELECT Id, K, N, F, M FROM S ORDER BY {order}").Rows.Select(r =>
-                        new LoadRow(Convert.ToInt32(r[0]), (string)r[1]!, Convert.ToInt32(r[2]), (string?)r[3], (string?)r[4]))],
-                        $"LibRed by {order}", Report());
+                {
+                    string? differ = Differences(expected, LoadRows(engine, $"SELECT Id, K, N, F, M FROM S ORDER BY {order}"));
+                    Assert.True(differ is null, $"LibRed by {order}: {differ}{Environment.NewLine}{Report()}");
+                }
                 foreach (LoadRow row in expected)
                 {
                     Assert.True(engine.ExecuteQuery($"SELECT Id FROM S WHERE K = '{row.K}' AND Id = {row.Id}").Rows.Count() == 1,
@@ -409,7 +408,24 @@ public class PageLockAccessTests
 
     private sealed record LoadRow(int Id, string K, int N, string? F, string? M);
 
-    private static void AssertRows(LoadRow[] expected, List<LoadRow> read, string reader, string report)
+    private static List<LoadRow> LoadRows(QueryEngine engine, string sql) =>
+        [.. engine.ExecuteQuery(sql).Rows.Select(r =>
+            new LoadRow(Convert.ToInt32(r[0]), (string)r[1]!, Convert.ToInt32(r[2]), (string?)r[3], (string?)r[4]))];
+
+    private static List<LoadRow> LoadRows(OleDbConnection ace, string sql)
+    {
+        using OleDbCommand command = ace.CreateCommand();
+        command.CommandText = sql;
+        using OleDbDataReader reader = command.ExecuteReader();
+        var read = new List<LoadRow>();
+        while (reader.Read())
+            read.Add(new(reader.GetInt32(0), reader.GetString(1), reader.GetInt32(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4)));
+        return read;
+    }
+
+    // What the rows read differ from those expected in; null when in nothing.
+    private static string? Differences(LoadRow[] expected, List<LoadRow> read)
     {
         string Ids(IEnumerable<int> ids) => string.Join(", ", ids.Take(20));
         var byId = read.GroupBy(r => r.Id).ToDictionary(g => g.Key, g => g.ToArray());
@@ -417,9 +433,9 @@ public class PageLockAccessTests
         int[] extra = [.. byId.Keys.Except(expected.Select(e => e.Id)).Order()];
         int[] twice = [.. byId.Where(g => g.Value.Length > 1).Select(g => g.Key).Order()];
         int[] different = [.. expected.Where(e => byId.TryGetValue(e.Id, out LoadRow[]? rows) && rows[0] != e).Select(e => e.Id)];
-        Assert.True(missing.Length + extra.Length + twice.Length + different.Length == 0,
-            $"{reader}: {read.Count} rows for {expected.Length}. Missing {missing.Length}: {Ids(missing)}. Not expected {extra.Length}: "
-            + $"{Ids(extra)}. Twice {twice.Length}: {Ids(twice)}. Other values {different.Length}: {Ids(different)}.{Environment.NewLine}{report}");
+        return missing.Length + extra.Length + twice.Length + different.Length == 0 ? null
+            : $"{read.Count} rows for {expected.Length}. Missing {missing.Length}: {Ids(missing)}. Not expected {extra.Length}: "
+            + $"{Ids(extra)}. Twice {twice.Length}: {Ids(twice)}. Other values {different.Length}: {Ids(different)}.";
     }
 
     // What one engine's statements have left: its rows of S, and its rows of C with the row of S each refers to.
@@ -432,9 +448,12 @@ public class PageLockAccessTests
 
     // One engine's statements, on rows of its own chosen by the seed: each on its own, or up to five in a transaction, one
     // transaction in four rolled back. A statement refused a lock is run again, in a transaction by rolling it back and
-    // running all of it again; the first that fails otherwise, or changes another number of rows, ends the load.
+    // running all of it again; the first that fails otherwise, or changes another number of rows, ends the load. After
+    // each, and before a transaction's end, it reads: its own rows as it has left them, and of the other's, which it may
+    // read as they were up to a poll ago, none that was never committed.
     private static LoadState Load(int seed, int firstId, string owner, bool transactions,
-        Func<string, int> run, Func<Exception, string?> refusal, System.Collections.Concurrent.ConcurrentQueue<string> done,
+        Func<string, int> run, Func<string, List<LoadRow>> read, Func<Exception, string?> refusal,
+        System.Collections.Concurrent.ConcurrentDictionary<LoadRow, bool> written, System.Collections.Concurrent.ConcurrentQueue<string> done,
         System.Collections.Concurrent.ConcurrentDictionary<string, int> errors, System.Collections.Concurrent.ConcurrentQueue<string> failures)
     {
         const int groups = 250, maxAttempts = 40;
@@ -475,6 +494,67 @@ public class PageLockAccessTests
             }
         }
 
+        bool ace = owner == "ace";
+        bool Own(int id) => id >= firstId && id < firstId + 1_000_000;
+        void Read(LoadState left, string when)
+        {
+            int n = pause.Next(50);
+            (string where, Func<LoadRow, bool> matches) = pause.Next(4) switch
+            {
+                0 => ("", _ => true),
+                1 => ($" WHERE Id BETWEEN {firstId} AND {firstId + 999_999}", r => Own(r.Id)),
+                2 => ($" WHERE N = {n}", r => r.N == n),
+                _ => (" ORDER BY K", (Func<LoadRow, bool>)(_ => true)),
+            };
+            if (Rows(where) is not { } rows) return;
+            LoadRow[] own = [.. left.Rows.Select(r => r.Value with { Id = r.Key }).Where(matches)];
+            LoadRow[] ownRead = [.. rows.Where(r => Own(r.Id))];
+            // A scan of ACE's can leave out a row of its own until its next poll (measured, two ACE connections).
+            if (ace) own = [.. own.Where(o => ownRead.Any(r => r.Id == o.Id))];
+            if (Differences(own, [.. ownRead]) is { } differ)
+                failures.Enqueue($"{owner} {when}, its own rows{where}: {differ}");
+
+            LoadRow[] others = [.. rows.Where(r => !Own(r.Id))];
+            // ACE's provider gives a chained Memo it was refused once and then granted as the last Memo it read, of another
+            // row (measured, ACE alone, locking.md §6.5). Asked again, the row must be as it was written.
+            foreach (LoadRow odd in others.Where(r => !Written(r)))
+                if (ace && Enumerable.Range(0, 3).Any(_ => Rows($" WHERE Id = {odd.Id}") is { } again && again.All(Written)))
+                    Count("another row's Memo");
+                else failures.Enqueue($"{owner} {when}, the other's row {odd.Id}{where}: never written so");
+            if (others.DistinctBy(r => r.Id).Count() != others.Length)
+                failures.Enqueue($"{owner} {when}, the other's rows{where}: one read twice");
+        }
+
+        // The rows, or null where the read is refused a lock or meets a row the other has deleted since the cache led to it
+        // (3167, locking.md §9.3). Any other error is a failure — of ACE's, only when it comes three times running: its
+        // provider leaves a chained Memo it was refused unavailable, with an error of its own (measured, locking.md §6.5).
+        List<LoadRow>? Rows(string where)
+        {
+            for (int attempt = 1; ; attempt++)
+                try
+                {
+                    List<LoadRow> rows = read("SELECT Id, K, N, F, M FROM S" + where);
+                    Count("reads");
+                    return rows;
+                }
+                catch (Exception e)
+                {
+                    string? refused = refusal(e) ?? (e.Message == "Record is deleted." ? "3167" : null);
+                    Count($"reading: {refused ?? e.GetType().Name + ": " + e.Message}");
+                    if (refused is not null) return null;
+                    if (ace && attempt < 3) continue;
+                    failures.Enqueue($"{owner}, reading{where}: {e.Message}{Environment.NewLine}{e.StackTrace}");
+                    return null;
+                }
+        }
+
+        // Whether the row is one the other has committed. ACE can return the Memo a row has now beside the columns it had
+        // (measured, locking.md §9.3).
+        bool Written(LoadRow row) => written.ContainsKey(row)
+            || ace && written.Keys.Any(w => w with { M = row.M } == row) && written.Keys.Any(w => w.Id == row.Id && w.M == row.M);
+
+        void Count(string what) => errors.AddOrUpdate($"{owner} {what}", 1, (_, n) => n + 1);
+
         for (int group = 0; group < groups && failures.IsEmpty; group++)
         {
             Thread.Sleep(pause.Next(0, 30));   // or one engine is done with its load while the other waits out one round
@@ -482,6 +562,8 @@ public class PageLockAccessTests
             (string Sql, int Rows)[] statements =
                 [.. Enumerable.Range(0, transactions ? 1 + random.Next(5) : 1).SelectMany(_ => Next(made))];
             bool commit = !transactions || random.Next(4) != 0;
+            // Before the commit: the other may read them as soon as they are in the file.
+            if (commit) foreach ((int id, LoadRow row) in made.Rows) written[row with { Id = id }] = true;
             bool open = false;
             string sql = "";
             string Where(int attempt) => $"{owner} group {group}, attempt {attempt}, {(sql.Length <= 90 ? sql : sql[..90] + "…")}";
@@ -501,12 +583,15 @@ public class PageLockAccessTests
                         if (affected != statements[at].Rows)
                             failures.Enqueue($"{Where(attempt)}: {affected} rows affected, not {statements[at].Rows}");
                     }
+                    if (at < statements.Length) return state;   // the other has failed, and this group is not all done
                     if (transactions)
                     {
+                        Read(made, $"group {group}, before its {(commit ? "COMMIT" : "ROLLBACK")}");
                         run(sql = commit ? "COMMIT" : "ROLLBACK");
                         open = false;
                     }
                     if (commit) state = made;
+                    Read(state, $"after group {group}");
                     done.Enqueue(owner);
                     break;
                 }
@@ -514,7 +599,7 @@ public class PageLockAccessTests
                 {
                     // A COMMIT refused is no refusal to run again: what it left is not known.
                     string? refused = sql == "COMMIT" ? null : refusal(e);
-                    errors.AddOrUpdate($"{owner} {refused ?? e.GetType().Name + ": " + e.Message}", 1, (_, n) => n + 1);
+                    Count(refused ?? e.GetType().Name + ": " + e.Message);
                     if (refused is null || attempt == maxAttempts)
                         failures.Enqueue($"{Where(attempt)}: {e.Message}{Environment.NewLine}{e.StackTrace}");
                     if (open)
@@ -527,6 +612,8 @@ public class PageLockAccessTests
                 }
             }
         }
+        // What the last read left held goes with a statement that reads no Memo: an ACE connection then idle can keep it.
+        if (failures.IsEmpty) read("SELECT Id, K, N, F, M FROM S WHERE Id = 0");
         return state;
     }
 

@@ -456,6 +456,362 @@ public class PageLockStatementTests
         AssertNothingLocked(other, copy.Path);
     }
 
+    // A row and the page its Memo is on, of two times (measured, ACE 16, two connections, this table, these rows and
+    // statements, the file calls traced; locking.md §9.3). The first connection has read the table; the other has then
+    // changed rows 2 and 9, and the first's UPDATE of row 1 has read row 2's page again, and not row 9's. Row 2's new
+    // Memo is not in the long-value page as cached: the page is read again under its shared byte and has it. Row 9's old
+    // one is then no longer there: the cache is dropped and the row read again — replaced, set to Null, or deleted, which
+    // fails with 3167. ACE returns the new Memo beside the columns it had read of the old row; LibRed, by its owner's
+    // choice, the row as read again.
+    [Theory]
+    [InlineData("UPDATE L SET K = 'new', M = String(150, 'z') WHERE Id = 9", "1,mine,51;2,k2,140;3,k3,53;4,k4,54;5,k5,55;6,k6,56;7,k7,57;8,k8,58;9,new,150;10,k10,60")]
+    [InlineData("UPDATE L SET K = 'new', M = Null WHERE Id = 9", "1,mine,51;2,k2,140;3,k3,53;4,k4,54;5,k5,55;6,k6,56;7,k7,57;8,k8,58;9,new,;10,k10,60")]
+    [InlineData("DELETE FROM L WHERE Id = 9", null)]
+    public void A_row_whose_Memo_another_connection_replaced_is_read_again_whole(string other, string? rows)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase firstDb = OpenMemosChangedSince(copy.Path, out JetDatabase secondDb, other);
+        using JetDatabase second = secondDb;
+        var first = new QueryEngine(firstDb);
+        string Read(string sql) => string.Join(";", first.ExecuteQuery(sql).Rows.Select(r => string.Join(",", r)));
+
+        const string scan = "SELECT Id, K, Len(M) FROM L";
+        if (rows is null)
+        {
+            Assert.Equal("Record is deleted.", Assert.Throws<InvalidOperationException>(() => Read(scan)).Message);
+            rows = "1,mine,51;2,k2,140;3,k3,53;4,k4,54;5,k5,55;6,k6,56;7,k7,57;8,k8,58;10,k10,60";
+        }
+        else Assert.Equal(rows, Read(scan));
+        Assert.Equal(rows, Read(scan));
+    }
+
+    // The writes that read such a Memo, each on the first connection as above: in the WHERE, an UPDATE and a DELETE reach
+    // both rows; in the SET, and where the SET replaces the Memo, row 2 alone, its page locked first (measured as above).
+    [Theory]
+    [InlineData("UPDATE L SET F = 'w' WHERE M LIKE 'z%'", 2, "1,mine,51;2,new,150;9,new,150")]
+    [InlineData("DELETE FROM L WHERE M LIKE 'z%'", 2, "1,mine,51")]
+    [InlineData("UPDATE L SET F = Left(M, 3) WHERE Id = 2", 1, "1,mine,51;2,new,150;9,new,150")]
+    [InlineData("UPDATE L SET M = 'own' WHERE Id = 2", 1, "1,mine,51;2,new,3;9,new,150")]
+    [InlineData("DELETE FROM L WHERE Id = 2", 1, "1,mine,51;9,new,150")]
+    public void A_write_reading_a_Memo_another_connection_replaced_reads_it_again(string statement, int affected, string rows)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase firstDb = OpenMemosChangedSince(copy.Path, out JetDatabase secondDb,
+            "UPDATE L SET K = 'new', M = String(150, 'z') WHERE Id = 9", "UPDATE L SET K = 'new', M = String(150, 'z') WHERE Id = 2"))
+        using (secondDb)
+            Assert.Equal(affected, new QueryEngine(firstDb).ExecuteNonQuery(statement));
+
+        using JetDatabase reopened = JetDatabase.Open(copy.Path, readOnly: false);
+        Assert.Equal(rows, string.Join(";", new QueryEngine(reopened)
+            .ExecuteQuery("SELECT Id, K, Len(M) FROM L WHERE Id IN (1, 2, 9) ORDER BY Id").Rows.Select(r => string.Join(",", r))));
+        TestDatabases.AssertPageOwnership(reopened);
+    }
+
+    // The page such a Memo is looked for on held by another user: one round of retries, and then a row being fetched is
+    // read with no lock — the Memo is there — where an UPDATE reading it fails with 3624 (measured as above).
+    [Theory]
+    [InlineData("SELECT K, M FROM L WHERE Id = 2", false)]
+    [InlineData("UPDATE L SET F = 'w' WHERE M LIKE 'w%'", true)]
+    [InlineData("UPDATE L SET F = Left(M, 3) WHERE Id = 2", true)]
+    public void A_Memo_looked_for_again_on_a_page_another_user_holds_is_fetched_and_refused_to_an_UPDATE(string statement, bool refused)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using JetDatabase firstDb = OpenMemosChangedSince(copy.Path, out JetDatabase secondDb);
+        using JetDatabase second = secondDb;
+        var first = new QueryEngine(firstDb);
+        int pages = FileBytes(copy.Path).Length / PageSize(copy.Path);
+        int page = Assert.Single(Enumerable.Range(1, pages - 1), p => TestDatabases.ReadPage(copy.Path, p) is var bytes
+            && bytes.AsSpan(4, 4).SequenceEqual("LVAL"u8) && bytes.AsSpan().IndexOf(Encoding.Unicode.GetBytes(new string('w', 140))) >= 0);
+        TestDatabases.AwaitDeferredWrite(firstDb);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        HoldExclusive(other, page);
+        var wait = Stopwatch.StartNew();
+        if (refused)
+            Assert.Equal(CouldNotRead, Assert.Throws<InvalidOperationException>(() => first.ExecuteNonQuery(statement)).Message);
+        else Assert.Equal(new string('w', 140), Assert.Single(first.ExecuteQuery(statement).Rows)[1]);
+        Assert.InRange(wait.ElapsedMilliseconds, 1900, 3500);
+        ReleaseExclusive(other, page);
+    }
+
+    // A row moved out of its page, its pointer and the page it was moved to of two times (measured, ACE 16, two
+    // connections, this table, these rows and statements): just moved, the pointer newer than the page; and the page
+    // newer than the pointer, the row there changed, moved back, or deleted, which fails with 3167.
+    [Theory]
+    [InlineData(false, "UPDATE R SET K = 'new', F2 = String(200, 'g') WHERE Id = 3", 1, "3,new,200")]
+    [InlineData(true, "UPDATE R SET K = 'new', F2 = String(150, 'h') WHERE Id = 3", 17, "3,new,150")]
+    [InlineData(true, "UPDATE R SET K = 'new', F1 = 'x', F2 = Null WHERE Id = 3", 17, "3,new,")]
+    [InlineData(true, "DELETE FROM R WHERE Id = 3", 17, null)]
+    public void A_moved_row_another_connection_changed_is_read_again_whole(bool moved, string other, int own, string? row)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE R (Id LONG CONSTRAINT pkR PRIMARY KEY, K TEXT(20), F1 TEXT(255), F2 TEXT(255))");
+            for (int i = 1; i <= 18; i++) setup.ExecuteNonQuery($"INSERT INTO R (Id, K, F1) VALUES ({i}, 'k{i}', String(220, 'f'))");
+            if (moved) setup.ExecuteNonQuery("UPDATE R SET F2 = String(200, 'g') WHERE Id = 3");
+        }
+
+        foreach (string where in new[] { "", " WHERE Id = 3" })
+        {
+            using var run = TemporaryDatabase.CopyOf(copy.Path, "libred-stmtlock-");
+            using JetDatabase firstDb = JetDatabase.Open(run.Path, readOnly: false);
+            using JetDatabase secondDb = JetDatabase.Open(run.Path, readOnly: false);
+            var first = new QueryEngine(firstDb);
+            string sql = "SELECT Id, K, Len(F2) FROM R" + where;
+            string[] Read() => [.. first.ExecuteQuery(sql).Rows.Select(r => string.Join(",", r))];
+            Assert.Equal(18, first.ExecuteQuery("SELECT Id, F1, F2 FROM R").Rows.Count());
+            Assert.Single(first.ExecuteQuery("SELECT K FROM R WHERE Id = 3").Rows);
+            Assert.Equal(1, new QueryEngine(secondDb).ExecuteNonQuery(other));
+            TestDatabases.AwaitDeferredWrite(secondDb);
+            Assert.Equal(1, first.ExecuteNonQuery($"UPDATE R SET K = 'mine' WHERE Id = {own}"));
+
+            if (row is null)
+            {
+                Assert.Equal("Record is deleted.", Assert.Throws<InvalidOperationException>(() => Read()).Message);
+                Assert.DoesNotContain(Read(), r => r.StartsWith("3,", StringComparison.Ordinal));
+            }
+            else
+            {
+                string[] read = Read();
+                Assert.Equal(where.Length == 0 ? 18 : 1, read.Length);
+                Assert.Contains(row, read);
+            }
+        }
+    }
+
+    // A row whose Memo the file itself does not have is damaged, and is said to be, by a Jet user too: the row read again
+    // from the file is no better.
+    [Fact]
+    public void A_Memo_missing_from_the_file_is_damage_to_a_shared_connection_too()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase firstDb = OpenMemosChangedSince(copy.Path, out JetDatabase secondDb)) secondDb.Dispose();
+        int pages = FileBytes(copy.Path).Length / PageSize(copy.Path);
+        int page = Assert.Single(Enumerable.Range(1, pages - 1), p => TestDatabases.ReadPage(copy.Path, p) is var bytes
+            && bytes.AsSpan(4, 4).SequenceEqual("LVAL"u8) && bytes.AsSpan().IndexOf(Encoding.Unicode.GetBytes(new string('w', 140))) >= 0);
+        byte[] damaged = TestDatabases.ReadPage(copy.Path, page);
+        damaged[14 + 2 * 9 + 1] |= 0xC0;   // the slot of row 10's Memo, the tenth stored: deleted
+        TestDatabases.WritePage(copy.Path, page, damaged);
+
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        foreach (string sql in new[] { "SELECT Id, M FROM L", "SELECT M FROM L WHERE Id = 10" })
+            Assert.Contains("targets a deleted", Assert.Throws<InvalidDataException>(() => engine.ExecuteQuery(sql).Rows.ToList()).Message);
+        Assert.Single(engine.ExecuteQuery("SELECT M FROM L WHERE Id = 9").Rows);
+    }
+
+    // A row put on a page another connection has added to the table since this one read the table's owned-pages map: the
+    // free-pages map, on a bitmap page of its own, is read again under its lock and leads to the page, and the owned map is
+    // not. ACE's scans leave such a row of its own out until its poll (measured, locking.md §9.3); by the owner's choice
+    // LibRed's do not.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_row_inserted_on_a_page_another_connection_added_is_in_the_connections_next_scan(bool transaction)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        static string Insert(int id) => $"INSERT INTO R (Id, F1, F2) VALUES ({id}, String(250, 'f'), String(250, 'g'))";
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE R (Id LONG CONSTRAINT pkR PRIMARY KEY, F1 TEXT(255), F2 TEXT(255))");
+            setup.ExecuteNonQuery("BEGIN TRANSACTION");
+            for (int i = 1; i <= 701; i++) setup.ExecuteNonQuery(Insert(i));   // past page 512, where the free map starts again
+            setup.ExecuteNonQuery("COMMIT");
+            setup.ExecuteNonQuery("DELETE FROM R WHERE Id = 1");   // a page below that start: the map turns reference form
+        }
+
+        using JetDatabase firstDb = JetDatabase.Open(copy.Path, readOnly: false);
+        using JetDatabase secondDb = JetDatabase.Open(copy.Path, readOnly: false);
+        var first = new QueryEngine(firstDb);
+        var second = new QueryEngine(secondDb);
+        int[] Scanned() => [.. first.ExecuteQuery("SELECT Id FROM R WHERE F1 LIKE 'f%'").Rows.Select(r => Convert.ToInt32(r[0])).Order()];
+        int[] Owned(JetDatabase database) => database.ReadConsistent(() => database.OpenTable("R").UsageMap.DataPages().ToArray());
+        Assert.Equal(700, Scanned().Length);
+        int[] before = Owned(firstDb);
+        for (int id = 1000; id < 1010 &&Owned(secondDb).Length == before.Length; id++) second.ExecuteNonQuery(Insert(id));
+        TestDatabases.AwaitDeferredWrite(secondDb);
+        Assert.Equal(before, Owned(firstDb));   // the first has not read the map since
+        Assert.Equal((Formats.UsageMapType.Inline, Formats.UsageMapType.Reference), firstDb.ReadConsistent(() =>
+        {
+            var definition = firstDb.Catalog.FindTable("R")!;
+            Formats.UsageMapType Form(int offset)
+            {
+                (int row, int page) = firstDb.Channel.ReadPageShared(definition.DefinitionPage).ReadRecordPointer(offset);
+                return Storage.UsageMap.RecordType(new Storage.UsageMap(firstDb.Channel, definition).ReadRecordAt(row, page));
+            }
+            return (Form(firstDb.Channel.Format.TdefOwnedPagesOffset), Form(firstDb.Channel.Format.TdefFreePagesOffset));
+        }));
+
+        if (transaction) first.ExecuteNonQuery("BEGIN TRANSACTION");
+        Assert.Equal(1, first.ExecuteNonQuery(Insert(2000)));
+        Assert.Single(first.ExecuteQuery("SELECT Id FROM R WHERE Id = 2000").Rows);   // by its key
+        Assert.Contains(2000, Scanned());
+        if (transaction) first.ExecuteNonQuery("COMMIT");
+        Assert.Contains(2000, Scanned());
+        int added = firstDb.ReadConsistent(() => firstDb.OpenTable("R").Rows().WithIds().Single(r => Convert.ToInt32(r.Values[0]) == 2000).Id.Page);
+        Assert.DoesNotContain(added, before);   // it went on the page the second added
+    }
+
+    // A Memo another connection has put on pages it added to the column since this one read the column's maps, taken away
+    // here — its row found through the cache, and read again under the row's page lock: the pages go from the column's
+    // owned-pages map as they are given back, though the map as cached does not have them.
+    [Theory]
+    [InlineData(1500, "DELETE FROM V WHERE Id = 1")]
+    [InlineData(1500, "UPDATE V SET M = Null WHERE Id = 1")]
+    [InlineData(5000, "DELETE FROM V WHERE Id = 1")]
+    [InlineData(5000, "UPDATE V SET M = Null WHERE Id = 1")]
+    public void A_Memo_another_connection_stored_on_new_pages_is_given_back_whole(int length, string statement)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase firstDb = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var first = new QueryEngine(firstDb);
+            first.ExecuteNonQuery("CREATE TABLE V (Id LONG CONSTRAINT pkV PRIMARY KEY, M MEMO)");
+            for (int i = 1; i <= 3; i++) first.ExecuteNonQuery($"INSERT INTO V (Id, M) VALUES ({i}, '{new string('a', 1500)}')");
+            TestDatabases.AwaitDeferredWrite(firstDb);
+            using (JetDatabase secondDb = JetDatabase.Open(copy.Path, readOnly: false))
+            {
+                var second = new QueryEngine(secondDb);
+                Assert.Equal(1, second.ExecuteNonQuery($"UPDATE V SET M = '{new string('b', length)}' WHERE Id = 1"));
+                TestDatabases.AwaitDeferredWrite(secondDb);
+                Assert.Equal(1, first.ExecuteNonQuery(statement));
+                TestDatabases.AwaitDeferredWrite(firstDb);
+            }
+        }
+        using JetDatabase reopened = JetDatabase.Open(copy.Path, readOnly: false);
+        TestDatabases.AssertPageOwnership(reopened);
+        Assert.Equal(2, new QueryEngine(reopened).ExecuteQuery("SELECT Id FROM V WHERE Len(M) = 1500").Rows.Count());
+    }
+
+    // The same for an index's pages: the leaves another connection's UPDATE has put the rows' new keys on, emptied here by a
+    // DELETE that finds the rows on the data pages. Their keys are neighbours, and the first leaf they empty is one the
+    // other connection added.
+    [Fact]
+    public void Index_pages_another_connection_added_are_given_back_whole()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase firstDb = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var first = new QueryEngine(firstDb);
+            first.ExecuteNonQuery("CREATE TABLE X (Id LONG, G LONG, K TEXT(250))");
+            first.ExecuteNonQuery("CREATE INDEX ixK ON X (K)");
+            for (int i = 1; i <= 80; i++) first.ExecuteNonQuery($"INSERT INTO X (Id, G, K) VALUES ({i}, {i.ToString()[0]}, '{i:000}{new string('a', 240)}')");
+            // Room on every data page: the DELETE below sets no bit of the table's free map, which would read the index's map,
+            // on the same page, again.
+            Assert.Equal(16, first.ExecuteNonQuery("DELETE FROM X WHERE Id Mod 5 = 0"));
+            TestDatabases.AwaitDeferredWrite(firstDb);
+            using (JetDatabase secondDb = JetDatabase.Open(copy.Path, readOnly: false))
+            {
+                int[] Leaves(JetDatabase database) => database.ReadConsistent(() =>
+                {
+                    var index = database.Catalog.FindTable("X")!.RealIndexes.Single();
+                    return new Storage.UsageMap(database.Channel).PagesInMap(index.UsageMap.Row, index.UsageMap.Page).ToArray();
+                });
+                int[] before = Leaves(firstDb);
+                Assert.Equal(64, new QueryEngine(secondDb).ExecuteNonQuery($"UPDATE X SET K = 'z' & Id & '{new string('b', 240)}'"));
+                TestDatabases.AwaitDeferredWrite(secondDb);
+                Assert.NotEmpty(Leaves(secondDb).Except(before));
+                Assert.Equal(before, Leaves(firstDb));   // the first has not read the map since
+                Assert.Equal(9, first.ExecuteNonQuery("DELETE FROM X WHERE G = 1"));
+                TestDatabases.AwaitDeferredWrite(firstDb);
+            }
+        }
+        using JetDatabase reopened = JetDatabase.Open(copy.Path, readOnly: false);
+        TestDatabases.AssertPageOwnership(reopened);
+        Assert.Equal(55, new QueryEngine(reopened).ExecuteQuery("SELECT Id FROM X WHERE K LIKE 'z%'").Rows.Count());
+    }
+
+    // The pages a transaction's own new pages are placed past, reserved by another connection and not written yet, stay that
+    // connection's: what it then writes there the transaction reads once it has polled, as it reads any other commit.
+    [Fact]
+    public void A_transaction_reads_what_another_connection_writes_on_the_reserved_pages_it_stepped_over()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-stmtlock-");
+        using (JetDatabase earlier = JetDatabase.Open(copy.Path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE M1 (Id LONG CONSTRAINT pkM1 PRIMARY KEY, M MEMO)");
+            setup.ExecuteNonQuery("CREATE TABLE M2 (Id LONG CONSTRAINT pkM2 PRIMARY KEY, M MEMO)");
+            setup.ExecuteNonQuery("INSERT INTO M1 (Id) VALUES (1)");
+            setup.ExecuteNonQuery("INSERT INTO M2 (Id) VALUES (1)");
+        }
+        using JetDatabase firstDb = JetDatabase.Open(copy.Path, readOnly: false);
+        using JetDatabase secondDb = JetDatabase.Open(copy.Path, readOnly: false);
+        var first = new QueryEngine(firstDb);
+        var second = new QueryEngine(secondDb);
+        static string Insert(string table, int id, char of) => $"INSERT INTO {table} (Id, M) VALUES ({id}, '{new string(of, 5000)}')";
+
+        // Each takes pages until the second's run ends past the file, and the first then goes past it.
+        int reserved = 0, pages = 0;
+        for (int id = 2; id < 40 && reserved == 0; id++)
+        {
+            second.ExecuteNonQuery(Insert("M2", id, 'a'));
+            TestDatabases.AwaitDeferredWrite(secondDb);
+            TestDatabases.Poll(firstDb);
+            pages = FileBytes(copy.Path).Length / PageSize(copy.Path);
+            first.ExecuteNonQuery("BEGIN TRANSACTION");
+            first.ExecuteNonQuery(Insert("M1", id, 'b'));
+            reserved = firstDb.Channel.PageCount - pages - 3;   // past the chain's own pages
+            if (reserved <= 0)
+            {
+                reserved = 0;
+                first.ExecuteNonQuery("ROLLBACK");
+            }
+        }
+        Assert.True(reserved > 0, "The first connection stepped over no page.");
+
+        Thread.Sleep(1000);   // the first lets the maps go about 500 ms after its INSERT
+        second.ExecuteNonQuery(Insert("M2", 100, 'c'));
+        TestDatabases.Poll(secondDb);
+        Assert.Single(second.ExecuteQuery("SELECT Id FROM M2 WHERE Id = 1").Rows);   // written: the file has the INSERT
+        Assert.True(firstDb.InTransaction);
+        TestDatabases.Poll(firstDb);
+        Assert.Equal(new string('c', 5000), first.ExecuteQuery("SELECT M FROM M2 WHERE Id = 100").Rows.Single()[0]);
+
+        first.ExecuteNonQuery("COMMIT");
+        Assert.Equal(new string('c', 5000), first.ExecuteQuery("SELECT M FROM M2 WHERE Id = 100").Rows.Single()[0]);
+        TestDatabases.AssertPageOwnership(firstDb);
+    }
+
+    // L: ten rows with a Memo each, the Memos on one long-value page, rows 1 to 8 on the first data page and 9 and 10 on
+    // the second. Returns a connection that has read it all before the other made its changes — row 2's Memo replaced
+    // unless they say otherwise — and has then updated row 1.
+    private static JetDatabase OpenMemosChangedSince(string path, out JetDatabase second, string? other = null,
+        string last = "UPDATE L SET M = String(140, 'w') WHERE Id = 2")
+    {
+        using (JetDatabase earlier = JetDatabase.Open(path, readOnly: false))
+        {
+            var setup = new QueryEngine(earlier);
+            setup.ExecuteNonQuery("CREATE TABLE L (Id LONG CONSTRAINT pkL PRIMARY KEY, K TEXT(20), F TEXT(255), M MEMO)");
+            for (int i = 1; i <= 10; i++)
+                setup.ExecuteNonQuery($"INSERT INTO L (Id, K, F, M) VALUES ({i}, 'k{i}', String(220, 'f'), String({50 + i}, 'm'))");
+        }
+        JetDatabase database = JetDatabase.Open(path, readOnly: false);
+        second = JetDatabase.Open(path, readOnly: false);
+        var first = new QueryEngine(database);
+        Assert.Equal(10, first.ExecuteQuery("SELECT Id, K, M FROM L ORDER BY Id").Rows.Count());
+        Assert.Equal(PageOfRow(database, "L", 1), PageOfRow(database, "L", 2));
+        Assert.NotEqual(PageOfRow(database, "L", 1), PageOfRow(database, "L", 9));
+        var engine = new QueryEngine(second);
+        if (other is not null) Assert.Equal(1, engine.ExecuteNonQuery(other));
+        Assert.Equal(1, engine.ExecuteNonQuery(last));
+        TestDatabases.AwaitDeferredWrite(second);
+        Assert.Equal(1, first.ExecuteNonQuery("UPDATE L SET K = 'mine' WHERE Id = 1"));
+        return database;
+    }
+
     // G: eight rows fill its first data page, the first of them deleted, and rows 9 and 10 are alone on its second, which
     // a DELETE of the two gives back.
     private static void CreateGivenBack(QueryEngine engine)

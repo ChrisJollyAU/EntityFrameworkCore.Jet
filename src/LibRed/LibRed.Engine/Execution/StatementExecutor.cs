@@ -689,7 +689,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
 
         foreach (var (id, values) in roots)
         {
-            if (deleted.Contains((rootTable.Name, id))) throw new InvalidOperationException("Record is deleted.");
+            if (deleted.Contains((rootTable.Name, id))) throw new InvalidOperationException(JetUserRegistration.RecordDeletedMessage);
             Begin(rootTable, id, values, cascaded: false);
             while (stack.Count > 0)
             {

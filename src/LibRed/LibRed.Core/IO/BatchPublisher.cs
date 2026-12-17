@@ -367,9 +367,8 @@ internal sealed class BatchPublisher
                     slotWritten = true;
                 }
                 byte[] image = batch.Images[page];
-                // A page past the end holding zeros is one the allocator stepped over to reach a page it took — another
-                // user's, reserved and perhaps written since — and is never written: the one-byte write above has grown the
-                // file over it, as ACE's does (locking.md §8.1).
+                // A page past the end holding zeros is one taken and not written, and is not written here either: the one-byte
+                // write above has grown the file over it, as ACE's does over every page it steps over (locking.md §8.1).
                 if (batch.Baselines[page] is null && _channel.IsZeroPage(image)) continue;
                 _channel.WritePageToFile(page, image);
                 // The image is now the committed one, so a parse of it stays true.

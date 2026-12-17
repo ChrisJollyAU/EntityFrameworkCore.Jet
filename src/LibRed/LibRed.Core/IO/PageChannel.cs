@@ -551,12 +551,12 @@ public sealed class PageChannel : IDisposable
     /// <summary>Hands what the file has been written to the disk: ACE's FlushFileBuffers (locking.md §8.8).</summary>
     internal void FlushToDisk() => RandomAccess.FlushToDisk(Handle);
 
-    // The page as the file has it — through the cache — or null outside the first <within> pages: by default the file's, as
-    // this process knows its length. A page read from the file goes into the cache, under a shared page lock so that a
-    // concurrent cross-handle write of it cannot tear the read, the cache asked again under it.
-    internal byte[]? ReadFilePageOrNull(int pageNumber, int? within = null)
+    // The page as the file has it — through the cache — or null past the file's end, as this process knows its length. A
+    // page read from the file goes into the cache, under a shared page lock so that a concurrent cross-handle write of it
+    // cannot tear the read, the cache asked again under it.
+    internal byte[]? ReadFilePageOrNull(int pageNumber)
     {
-        if (pageNumber < 0 || pageNumber >= (within ?? FilePageCount)) return null;
+        if (pageNumber < 0 || pageNumber >= FilePageCount) return null;
 
         // The cache's own array serves: it is never written into (a store replaces it), and a baseline is only compared and,
         // on a failed publish, written back.
@@ -623,6 +623,16 @@ public sealed class PageChannel : IDisposable
     /// transaction must be able to read.</remarks>
     public int PageCount => _tx.Active is not null ? Math.Max(_tx.PageCount, CommittedPageCount) : CommittedPageCount;
 
+    /// <summary>Has the open transaction count <paramref name="pages"/> pages, if it counts fewer: it is about to write past
+    /// pages the file does not have, handed out to nobody here. They are no pages of the transaction's: one another user
+    /// writes meanwhile is read as any page of the file is.</summary>
+    internal void CountPagesTo(int pages) => _tx.PageCount = Math.Max(_tx.PageCount, pages);
+
+    /// <summary>Whether there is a page to read at <paramref name="pageNumber"/>: the file's, one that waits to be written,
+    /// or one the open transaction has written — not one a transaction only counted (<see cref="CountPagesTo"/>).</summary>
+    internal bool HasPage(int pageNumber) =>
+        pageNumber < FilePageCount || WaitingWith(pageNumber) is not null || Written(pageNumber) is not null;
+
     // The pages committed as this channel sees them: the file's, and those its waiting batch appends.
     private int CommittedPageCount => Math.Max(FilePageCount, _publisher.Waiting?.PageCount ?? 0);
 
@@ -659,8 +669,7 @@ public sealed class PageChannel : IDisposable
     private byte[] PageImage(int pageNumber)
     {
         if (Written(pageNumber) is { } record) return record.Image!;
-        int pageCount = PageCount;
-        return Committed(pageNumber, within: pageCount) ?? throw OutsideDatabase(pageNumber, pageCount);
+        return Committed(pageNumber) ?? throw OutsideDatabase(pageNumber, PageCount);
     }
 
     // The open transaction's record of the page, when it has an image of it: the page as this connection has it.
@@ -673,9 +682,9 @@ public sealed class PageChannel : IDisposable
         _publisher.Waiting is { } waiting && waiting.Images.ContainsKey(pageNumber) ? waiting : null;
 
     // The page as this channel has it committed — what it committed and waits to be written, else the file's — or null
-    // outside the first <within> pages (by default the file's).
-    private byte[]? Committed(int pageNumber, int? within = null) =>
-        WaitingWith(pageNumber) is { } waiting ? waiting.Images[pageNumber] : ReadFilePageOrNull(pageNumber, within);
+    // past the file's end.
+    private byte[]? Committed(int pageNumber) =>
+        WaitingWith(pageNumber) is { } waiting ? waiting.Images[pageNumber] : ReadFilePageOrNull(pageNumber);
 
     /// <summary>Retrieves a higher-layer parse of a page previously stored via <see cref="SetParsedPage"/>, or false if none
     /// is cached. The parse is dropped automatically when the page is written (any channel) or evicted, so a hit is always
@@ -890,7 +899,8 @@ public sealed class PageChannel : IDisposable
     /// file under it (<see cref="ReadUnderLock"/>). A lock joined reads nothing. A write lock refused — the answer null, or
     /// the refusal thrown — reads nothing either, and the image the cache held of the page is let go, so this connection's
     /// next read of it is the file's: ACE reads a page another user held against its <c>UPDATE</c> as the file has it from
-    /// then on, before its poll (measured, locking.md §9.3).</summary>
+    /// then on, before its poll (measured, locking.md §9.3) — and so it reads, without the byte it was refused, the page a
+    /// long value is looked for on again (<see cref="JetLockPurpose.LongValueAgain"/>).</summary>
     /// <returns>The hold; null when refused with nothing held. A read that fails lets the lock go.</returns>
     internal Hold? LockThenRead(LockOwner owner, int page, bool exclusive, JetLockPurpose purpose)
     {
@@ -899,7 +909,7 @@ public sealed class PageChannel : IDisposable
         try { hold = _ledger.Take(owner, JetLockRegion.WriteRead, page, exclusive, purpose, out newlyTaken); }
         finally
         {
-            if (hold is null && exclusive) _cache.Remove(page);
+            if (hold is null && (exclusive || purpose == JetLockPurpose.LongValueAgain)) _cache.Remove(page);
         }
         if (!newlyTaken) return hold;
         try
@@ -1131,20 +1141,14 @@ public sealed class PageChannel : IDisposable
     }
 
     // Takes the locks left to the commit (LockAtCommit), in the order their pages were first left so: a design change's
-    // definition pages as any written page is locked; a system table's, counted on, once — held by another user, its counting
-    // is dropped and the page left out of the batch.
+    // definition pages as any written page is locked; a system table's, counted on, once (LockToCount).
     private void LockLeftToCommit()
     {
         foreach (int page in _tx.AtCommitOrder)
         {
             if (_tx.Find(page) is not { Image: not null, Joined: false } record) continue;
             if (record.AtCommit != CommitLock.Counts) LockForUpdate(page);
-            else if (!LockForUpdate(page, JetLockPurpose.DefinitionCounts))
-            {
-                record.Image = null;
-                record.Parsed = null;
-                record.PublishedEarly = null;
-            }
+            else LockToCount(record);
         }
         foreach (int page in _tx.AtCommitOrder)
             if (_tx.Find(page) is { } record)
@@ -1153,6 +1157,16 @@ public sealed class PageChannel : IDisposable
                 _tx.DropIfEmpty(record);
             }
         _tx.AtCommitOrder.Clear();
+    }
+
+    // Locks, at the commit, a definition page the transaction has only counted on: tried once, and held by another user, the
+    // counting is dropped and the page left out of the batch, as ACE's COMMIT goes on without it (measured, locking.md §8.4).
+    private void LockToCount(PageRecord record)
+    {
+        if (LockForUpdate(record.Page, JetLockPurpose.DefinitionCounts)) return;
+        record.Image = null;
+        record.Parsed = null;
+        record.PublishedEarly = null;
     }
 
     // ----- Writing a page.
@@ -1313,6 +1327,9 @@ public sealed class PageChannel : IDisposable
     /// <summary>A Jet user's read of the commit slots (<see cref="BatchPublisher.Poll"/>), made on its tick — and by a caller
     /// that wants it now (measured, locking.md §9.1). Nothing for a channel that is no Jet user.</summary>
     internal void Poll() => _publisher.Poll();
+
+    /// <inheritdoc cref="PageCache.Drop"/>
+    internal void DropCache() => _cache.Drop(Handle);
 
     /// <inheritdoc cref="PageCache.Drops"/>
     internal long CacheDrops => _cache.Drops;
@@ -1572,13 +1589,12 @@ public sealed class PageChannel : IDisposable
         bool wrote = false;
         // The catalog's definition page, where a statement asked for it at its batch (CatalogRewrite.Publishing).
         CatalogRewrite.Publishing();
-        int[] pages = _tx.ImagedPagesSorted();
         _cache.PublishLocked(() =>
         {
             // A definition page it let go of after publishing its AutoNumbers is locked again, briefly, and its counting goes
             // onto the page as the file has it now, as ACE's COMMIT does (locking.md §8.4).
-            foreach (int page in _tx.Records.Where(r => r.PublishedEarly is not null).Select(r => r.Page).ToArray())
-                LockForUpdate(page);
+            foreach (PageRecord record in _tx.Records.Where(r => r.PublishedEarly is not null).ToArray()) LockToCount(record);
+            int[] pages = _tx.ImagedPagesSorted();
             // Another user may have grown the file past a page this transaction appended since this user last measured it.
             if (_user is not null) _cache.SetFileLength(FileLengthOnDisk());
             foreach (int page in pages)

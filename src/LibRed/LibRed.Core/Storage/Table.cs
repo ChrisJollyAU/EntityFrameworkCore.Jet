@@ -188,8 +188,32 @@ public sealed class Table
     /// (<see cref="ConnectionLocks.ReadLongValue{T}"/>); null with none.</summary>
     internal OpenResult? ReadingUnder => _cover is { Held: true } cover ? cover : null;
 
-    private object?[]? GetRow(RowId id, RowCodec decoder, bool toWrite = false) =>
+    private object?[]? GetRow(RowId id, RowCodec decoder, bool toWrite = false)
+    {
+        try { return DecodeRow(id, decoder, toWrite); }
+        catch (InvalidDataException) when (CanReadAgain) { return ReadAgain(id, decoder, toWrite); }
+    }
+
+    private object?[]? DecodeRow(RowId id, RowCodec decoder, bool toWrite) =>
         FindRow(id, toWrite, out ReadOnlySpan<byte> bytes, out _) ? decoder.Decode(bytes) : null;
+
+    /// <summary>Whether a row that cannot be read may be one whose pages this connection has of two times: a Jet user's
+    /// pages are as old as its last poll but for those it has read since (locking.md §9). On any other channel the row is
+    /// damaged.</summary>
+    internal bool CanReadAgain => Channel.UserNumber is not null;
+
+    /// <summary>Reads the row at <paramref name="id"/> again, whole, from the file: what it names — a long value, the page
+    /// it was moved to — is not where the pages this connection had say, another user having changed the row since the
+    /// connection read one of them. The cache is dropped for it, as ACE drops its own there, inside the statement (measured,
+    /// locking.md §9.3). ACE reads such a long value again beside the columns it had read of the old row; here the row comes
+    /// back as it is, by the owner's choice.</summary>
+    /// <exception cref="InvalidOperationException">The row is gone: ACE's 3167 (measured).</exception>
+    /// <exception cref="InvalidDataException">The row as the file has it cannot be read: it is damaged.</exception>
+    internal object?[] ReadAgain(RowId id, RowCodec decoder, bool toWrite = false)
+    {
+        Channel.DropCache();
+        return DecodeRow(id, decoder, toWrite) ?? throw new InvalidOperationException(JetUserRegistration.RecordDeletedMessage);
+    }
 
     // The bytes of the row at id — of a relocated row, on the page it was moved to, rowPage — or false when the slot is
     // empty or deleted. With toWrite — a write of the row, its own page locked — the page a relocated row was moved to is

@@ -446,10 +446,13 @@ internal sealed class ConnectionLocks(PageChannel channel, LockLedger ledger, bo
     /// <summary>Runs <paramref name="read"/>, the read of a chained long value whose first page is
     /// <paramref name="firstPage"/>, under this user's shared byte on that page, as ACE reads one (locking.md §6.5): a writer
     /// holding the page refuses it, retried one round as ACE retries it. Only the first page of a chain is locked
-    /// (measured).</summary>
-    /// <param name="firstPage">The chain's first page.</param>
+    /// (measured). A value on a single page is read so only when the page as cached does not have it
+    /// (<paramref name="again"/>): the page is read from the file as the byte is taken (measured, locking.md §9.3).</summary>
+    /// <param name="firstPage">The chain's first page, or the single page.</param>
     /// <param name="cover">The result whose row the value is read for, outside every statement; null with none.</param>
     /// <param name="read">The read.</param>
+    /// <param name="again">The value is on a single page whose cached image does not have it: refused the byte for a row of
+    /// a statement's result, the page is read without it (<see cref="JetLockPurpose.LongValueAgain"/>).</param>
     /// <exception cref="InvalidOperationException">The byte was refused: ACE's 3624 — after one round of retries for a value
     /// a statement reads, and for one read through the Core API; for a row of a statement's result read after the statement
     /// returned, after three rounds for its first row and two for a later one (measured, locking.md §6.5).</exception>
@@ -457,10 +460,11 @@ internal sealed class ConnectionLocks(PageChannel channel, LockLedger ledger, bo
     /// outside one. A read outside every scope holds it while its <paramref name="cover"/> stays on the row
     /// (<see cref="KeepForRow"/>), and with nothing covering it for the read alone. Only a registered user, read-only
     /// included.</remarks>
-    internal T ReadLongValue<T>(int firstPage, OpenResult? cover, Func<T> read)
+    internal T ReadLongValue<T>(int firstPage, OpenResult? cover, Func<T> read, bool again = false)
     {
         JetLockPurpose purpose = _readingForKey ? JetLockPurpose.LongValueKey
             : channel.Statement is not null || cover is not { OfStatement: true } ? JetLockPurpose.LongValueRead
+            : again ? JetLockPurpose.LongValueAgain
             : cover.OnFirstRow ? JetLockPurpose.LongValueFirstRow : JetLockPurpose.LongValueLaterRow;
         LockPage(firstPage, purpose, out bool alone);
         if (!alone || cover is not null && KeepForRow(cover, firstPage)) return read();

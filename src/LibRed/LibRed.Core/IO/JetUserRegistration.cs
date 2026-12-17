@@ -71,6 +71,11 @@ internal sealed class JetUserRegistration : IDisposable
     /// chain's first page (<see cref="JetLockPurpose.LongValueKey"/>).</summary>
     public const string SearchKeyNotFoundMessage = "The search key was not found in any record.";
 
+    /// <summary>ACE's error 3167, for a row a statement reaches that has been deleted: by another user since this
+    /// connection read what leads to it (<see cref="Storage.Table.ReadAgain"/>), or by the statement's own cascade
+    /// (measured).</summary>
+    public const string RecordDeletedMessage = "Record is deleted.";
+
     /// <summary>ACE's error 3202, for an <c>UPDATE</c> replacing a chained long value refused the exclusive lock on the
     /// old chain's first page once the retries are spent, and its 3046 — the same text — for a page the database file
     /// itself refuses to have written (<see cref="LockViolation"/>; measured, locking.md §4.2, §8.6).</summary>

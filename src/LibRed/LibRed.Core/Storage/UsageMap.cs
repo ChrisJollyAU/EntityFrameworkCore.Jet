@@ -40,6 +40,9 @@ internal sealed class UsageMap(PageChannel channel, TableDefinition? table = nul
     private int DefinitionPage => _table?.DefinitionPage
         ?? throw new InvalidOperationException("A table definition is required to enumerate its data pages.");
 
+    /// <summary>The (row, page) of the table's map whose TDEF pointer is at <paramref name="pointerOffset"/>.</summary>
+    internal (int Row, int Page) Pointer(int pointerOffset) => _channel.ReadPageShared(DefinitionPage).ReadRecordPointer(pointerOffset);
+
     /// <summary>Yields the page numbers of every data page owned by the table, in ascending order.</summary>
     public IEnumerable<int> DataPages(Dictionary<int, ReadOnlyMemory<byte>>? images = null) =>
         PagesAt(_channel.Format.TdefOwnedPagesOffset, images);
@@ -66,8 +69,7 @@ internal sealed class UsageMap(PageChannel channel, TableDefinition? table = nul
     private int EdgeDataPage(int pointerOffset, bool fromEnd)
     {
         JetFormatBase format = _channel.Format;
-        PageBuffer tdef = _channel.ReadPage(DefinitionPage);
-        (int row, int page) = tdef.ReadRecordPointer(pointerOffset);
+        (int row, int page) = Pointer(pointerOffset);
         ReadOnlySpan<byte> record = ReadRecordAt(row, page);
 
         if (RecordType(record) == UsageMapType.Inline)
@@ -138,6 +140,35 @@ internal sealed class UsageMap(PageChannel channel, TableDefinition? table = nul
                 e * format.UsageMapPagesPerBitmapPage, rejectBeyond, what);
         }
         return pages;
+    }
+
+    /// <summary><paramref name="page"/>'s bit in a map <paramref name="record"/>, in either form: null where the map has
+    /// no bit for it.</summary>
+    internal static bool? Bit(PageChannel channel, ReadOnlySpan<byte> record, int page)
+    {
+        JetFormatBase format = channel.Format;
+        if (RecordType(record) == UsageMapType.Inline)
+        {
+            int bit = page - StartPage(record, format);
+            ReadOnlySpan<byte> bits = record[format.UsageMapInlineHeaderSize..];
+            return bit >= 0 && bit < bits.Length * 8 ? BitmapBits.Get(bits, bit) : null;
+        }
+        int slot = page / format.UsageMapPagesPerBitmapPage;
+        if (slot >= format.UsageMapReferenceSlots) return null;
+        int bitmap = ReferencePointer(record, slot, format);
+        return bitmap != 0
+            ? BitmapBits.Get(BitmapPageBits(ReadBitmapPage(channel, bitmap).Span, format), page % format.UsageMapPagesPerBitmapPage)
+            : null;
+    }
+
+    /// <summary>Drops the cache when the owned-pages map at <paramref name="owned"/>, as a Jet user has it cached, does not
+    /// have <paramref name="page"/>, a page of the owner's: another user has added it since this connection read the map.
+    /// Asked before the page is given back — the map, behind, would seem to have let it go already and keep it
+    /// (<see cref="SetBit"/>), the page in use and free at once — and as a row goes on one.</summary>
+    internal void CatchUpWith((int Row, int Page) owned, int page)
+    {
+        if (_channel.UserNumber is not null && Bit(_channel, ReadRecordAt(owned.Row, owned.Page), page) != true)
+            _channel.DropCache();
     }
 
     /// <summary>The usage-map record a (row, page) pointer out of a TDEF names: <see cref="ReadRecord"/>, and on top

@@ -10,6 +10,16 @@ as an assertion once known. Page-0 pokes go through
 
 Items marked ✔ were re-checked by reading the cited code/test; the rest are as the sweep reported them.
 
+## Settled 2026-12-17
+
+| item | result | where it is pinned |
+|---|---|---|
+| A row whose Memo, or the page it was moved to, is not where the cached pages say | The Memo's page read again under the shared byte; then the whole cache dropped inside the statement and the row's page read again; then 3167. LibRed takes the same steps, and returns the whole row as read again where ACE returns the new Memo beside the old columns: its owner's choice. | [locking.md §9.3](format/locking.md#93-writing-on-a-cache-that-is-behind); `Table.ReadAgain` |
+| A connection's own row on a page another user added | Left out of ACE's scans until its poll, the free-pages map in reference form and the owned one inline. In LibRed's at once: its owner's choice. | [locking.md §9.3](format/locking.md#93-writing-on-a-cache-that-is-behind); `RowInserter.FindPageWithRoom` |
+| A refused long value granted in the provider's second round | ACE's OLE DB reader returns another row's value, with no error; the file is sound. | [locking.md §6.5](format/locking.md#65-long-values) |
+| An `UPDATE` of a relocated row that fits its own page again | Put back in its own slot, by an `ALTER COLUMN` too, though it would fit where it lies. LibRed the same. | [page-01](format/page-01-data-and-rows.md#relocated-rows); `RelocatedRowGrowthAccessTests` |
+| A `COMMIT` refused the definition page it wrote early | The page tried once, the `COMMIT` going on without the counts. LibRed the same. | [locking.md §8.4](format/locking.md#84-commit-and-rollback); `PageChannel.LockToCount` |
+
 ## Settled 2026-12-09
 
 | item | result | where it is pinned |

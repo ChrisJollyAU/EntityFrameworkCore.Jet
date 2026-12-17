@@ -806,6 +806,12 @@ later fetch of it failing at once; `ExecuteReader`'s fetch of a first row whose 
 2.2 s, and succeeds. So `ExecuteScalar` of the value fails after three rounds back to back, 63 attempts, about
 6.5 s.
 
+**Refused in the first round and granted in the second, the provider returns the wrong value, with no error**
+(measured, ACE 16 alone): the row's own length, filled with the long value the reader read last. With the lock let go
+after 2.6 s, a reader over three rows of 3,000 characters each gave row 2 the text of row 1, and the text of row 3 when
+reading in descending order. Let go within the first round, the value is the right one; held through both, the column
+is unavailable. The file is not affected, and the same query again gives the right value.
+
 **Writes.** An `UPDATE` naming a column that holds a chained value — set to text in the row, to another chain or to
 Null, `SET Notes = Notes` included — and a `DELETE` of a row holding one, lock the chain's first page exclusively as
 an **upgrade** (§3): the user's **shared byte first, then the bytes of the other users on top of it**, whether or
@@ -815,7 +821,8 @@ not the statement read the value first.
   TDEF page and page 1.
 - **Release.** The upgrade and then the byte, about 500 ms after the statement: with the pages it wrote after a
   statement on its own; inside an explicit transaction too, where the data and usage-map pages it wrote are held to
-  `COMMIT`.
+  `COMMIT`. While the transaction's next statement is being refused a lock they stay, and go as it fails: 2.2 s after
+  the `UPDATE` (measured).
 - The new chain's first page, appended, is not locked. An `UPDATE` naming no long-value column takes no lock on the
   row's chains, reads none, and goes ahead beside either lock on a chain — with an index on the column, with the
   column `NOT NULL`, with a calculated column reading it and with a `CHECK` that does not name it too. It reads the
@@ -1349,7 +1356,10 @@ index and usage-map pages, and the slot. It writes **every page the transaction 
 put back as it was included: `BEGIN`, an `UPDATE` of a row, an `UPDATE` setting it back, `COMMIT` writes the row's
 data page and the slot. It locks each definition page it counts on and writes it as the file has it then: an
 AutoNumber another user drew meanwhile stays, and the transaction's row count change is **added** to the count the
-file then has, another user's `DELETE` beside the open transaction included.
+file then has, another user's `DELETE` beside the open transaction included. Another user holding the definition page of
+an AutoNumber table the transaction inserted into, its early write (§8.3) made, does not stop the `COMMIT`: the page is
+tried once, and the `COMMIT` goes on at once without it and succeeds — the rows there, the row and index counts left as
+the file has them (measured).
 
 **`ROLLBACK`** writes nothing and locks nothing: what is left of the run stays taken in page 1 until close, the pages
 the undone writes took are in no map until the session's next look gives them to the free map (§5.6) — the next
@@ -1579,6 +1589,30 @@ long-value page does the same. An `INSERT` whose row does not fit an earlier pag
 reading the map under its lock, and goes on from the map as read: the released page is not in it and is not locked.
 A row a cached index leads to on such a page is a deleted row, as in the tables above and below, and a scan whose
 cached map still names the page finds no row there.
+
+**A row whose pages are of two times.** A row can name a Memo, or the page it was moved to, that is not where the cached
+pages say. ACE then goes through these steps (measured, for a `SELECT`, an `UPDATE` and a `DELETE`, in a transaction and
+out of one):
+
+1. *A Memo missing from its cached single long-value page:* the shared byte on that page, the page read from the file
+   under it, and the Memo looked for again. That page alone is refreshed. Another user holding the page exclusively is
+   waited for one round; a row being fetched is then read from the file with no lock, and a Memo a `WHERE` or a `SET`
+   reads fails with **3624**.
+2. *Still missing, or a moved row missing from the page it was moved to:* the row itself is old. The whole cache is
+   dropped there and then, inside the statement, the commit slots not read; the row's page is read from the file with no
+   lock and the statement goes on from it. The next statement reads the catalog again. A moved row comes back whole; of
+   a row with a Memo only the Memo is replaced, beside the columns already read of the old row.
+3. *The row gone from its page:* the page is read ten times within a tenth of a millisecond, and the statement fails with
+   **3167**.
+
+A chained Memo reached from an old row whose chain another user has since replaced comes back as it was, whole: nothing
+frees its pages for use while a second user is connected (§5.6), and the slot of a deleted Memo is not used again.
+
+**A connection's own row can be missing from its scans.** An `INSERT` can put its row on a page another user has added to
+the table since the poll: where the table's free-pages map is in reference form its bitmap page is read again under its
+lock and leads to the page, while the owned-pages map, inline on a page of its own, stays the cached one. A scan and a
+`COUNT(*)` that reads the data pages then leave the row out until the poll, though an index finds it (measured, an
+`INSERT` on its own).
 
 **A parent's look for its children reads the cache.** A `DELETE` of a parent row, and an `UPDATE` of its referenced
 key, open the child table for writing and read its definition page, and look for the children with no page lock
@@ -1931,7 +1965,12 @@ a new column counted by an `INSERT` with no column list (3346), a dropped table 
 name, a table another user indexed refused 3159 until the poll or the connection's own design change of it
 (`JetCatalog.Opening`); a unique key is looked for in the index as read under the write's locks
 (`IndexTree.KeyExists`) and a design change is made to the table as its definition page has it under the design lock.
-An exclusive channel, and one that is no Jet user, does not poll.
+An exclusive channel, and one that is no Jet user, does not poll. A row whose pages are of two times is read again by
+§9.3's steps — the Memo's page in `LongValueStore.ResolveWithPages`, the dropped cache and the row in `Table.ReadAgain`,
+a scan going on from the page as read again — and a row that still cannot be read is reported as damage. The cache is
+dropped the same way when a row is put on a page the cached owned-pages map does not have, and before a data, index or
+long-value page the cached map does not have is given back (`UsageMap.CatchUpWith`): looked at as cached, the map would
+seem to have let the page go, and the page would be in the owner's map and free at once.
 
 ### 11.3 Where LibRed differs from ACE
 
@@ -1982,6 +2021,9 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | A statement inside a transaction after the timer's failed attempt | fails 3046 untried, when first | reports nothing |
 | A failed statement's second and later tries of a refused page | twice | once |
 | A cache whose index is behind its rows | follows the index's entries: 3167, 3197, or the index's count | passes over an entry whose row is gone and reads data pages wherever its plan scans: the rows the file has |
+| A row whose Memo another user replaced (§9.3) | the new Memo beside the old row's other columns | the row as the file has it, whole, by its owner's choice |
+| A connection's own row on a page another user added (§9.3) | left out of its scans until the poll | in its scans at once, by its owner's choice |
+| A refused long value granted in the second round of an OLE DB fetch (§6.5) | another row's value | the row's own |
 | `UserCommitSync`, `ExclusiveAsyncDelay`, settings as per-connection properties | present | not there |
 | Closing user's read of page 0 before its tries of `00 00` slots | read after a poll had seen a slot change; not in a session shorter than 5 s | always read |
 

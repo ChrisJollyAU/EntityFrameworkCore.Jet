@@ -326,6 +326,37 @@ public class AllocationLockStatementTests
         Assert.Equal(21, Ids(engine)[^1]);
     }
 
+    // The definition page held by another user as the transaction commits, its AutoNumber written early (ACE 16, measured on
+    // a table with an AutoNumber and 204 rows): the COMMIT tries the page once, goes on at once without it and succeeds —
+    // the row there, the AutoNumber drawn kept, the row count left as the file has it.
+    [Fact]
+    public void A_COMMIT_refused_the_definition_page_after_the_early_write_goes_on_without_the_counts()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), WindowsOnly);
+        using var copy = TemporaryDatabase.CopyOf(Northwind, "libred-alloclock-");
+        using JetDatabase database = JetDatabase.Open(copy.Path, readOnly: false);
+        var engine = new QueryEngine(database);
+        (int tdef, _) = CreateTwoRows(engine, database);
+        using JetLockFile other = OtherUserOf(copy.Path);
+
+        engine.ExecuteNonQuery("BEGIN TRANSACTION");
+        engine.ExecuteNonQuery("INSERT INTO T (A) VALUES ('three')");
+        TestDatabases.AwaitPageFree(copy.Path, tdef);   // the early write, about 500 ms after the INSERT
+        HoldExclusive(other, tdef);
+        var quick = Stopwatch.StartNew();
+        engine.ExecuteNonQuery("COMMIT");
+        Assert.InRange(quick.ElapsedMilliseconds, 0, 1500);
+        Assert.Equal(3, LastAutoNumber(copy.Path, tdef));
+        Assert.Equal(2, RowCount(copy.Path, tdef));
+        ReleaseExclusive(other, tdef);
+
+        Assert.Equal([1, 2, 3], Ids(engine));
+        Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO T (A) VALUES ('four')"));
+        Assert.Equal([1, 2, 3, 4], Ids(engine));
+        TestDatabases.AwaitDeferredWrite(database);
+        AssertNothingLocked(other, copy.Path);
+    }
+
     // A design change to the table after the transaction's own INSERT is refused at once, as ACE refuses it on this
     // table (measured: 3211 with no wait, the transaction having the table in use), and changes nothing: the COMMIT
     // still counts the transaction's row onto the other user's count and keeps their AutoNumber.
