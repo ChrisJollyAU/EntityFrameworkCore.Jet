@@ -30,6 +30,12 @@ public class CalculatedExpressionQueryAccessTests(ITestOutputHelper output) : Ac
         "[A] & [A]", "IsNull([A] & [A])", "IsNull([Qty])", "[Qty]/0", "[A] * [Qty]", "'abc' * [Qty]", "-[A]", "[A] > 1",
         "[A] <> False", "[A] = [Qty]+0", "[A] > - 1", "[A] > -1", "[A] In ([Qty]+0)", "String(3,65)", "Choose(1.6,'a','b')",
         "Choose([Qty],'a','b')", "String(3,[Qty])", "[Qty] = True",
+        // Choose reads its index as CSng does before truncating it: what a Single rounds to a whole number is that
+        // number, by the Single's own precision, and past its range is an overflow.
+        "Choose(0.99999999,'a','b')", "Choose(1.99999999,'a','b','c')", "Choose(1.9999999,'a','b','c')",
+        "Choose(2.9999999,'a','b','c')", "Choose(3.99999999,'a','b','c')", "Choose(1.99999,'a','b')",
+        "Choose(1.99995,'a','b')", "Choose('2.9999999','a','b','c')", "Choose([Qty]-0.00000001,'a','b','c')",
+        "Choose(3.402823E38,'a','b')", "Choose(3.4028236E38,'a','b')",
         // A sign and ^: a minus written against a digit is the number's, ^ is left-associative.
         "-2^2", "-[Qty]^2", "Str(-[Qty]^2)", "2^3^2", "2^-2^2", "- 2^2", "-.5^2", "2^+3", "2^+3^2", "2^-[Qty]^2",
         // Whole-number arithmetic, and a Long past its range becoming a Double.

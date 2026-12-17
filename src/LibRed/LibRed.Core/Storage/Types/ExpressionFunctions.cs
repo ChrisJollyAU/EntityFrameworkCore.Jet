@@ -272,14 +272,15 @@ internal abstract partial class ExpressionFunctions<TExpression>
     }
 
     /// <summary>Access <c>Choose(index, choice-1, choice-2, …)</c> (verified vs ACE): the choice at the index, read as
-    /// a number and truncated (1.5 and 1.9 are 1, True is -1), or Null when there is no such choice. Every choice is
-    /// evaluated, so an error in any of them is raised. A Null index is a type mismatch.</summary>
+    /// CSng reads it and truncated (1.5 and 1.9 are 1, True is -1; 1.99999999 and 0.99999999 are the whole number a
+    /// Single makes of them, where 1.99999 stays 1; past a Single's range is an overflow), or Null when there is no
+    /// such choice. Every choice is evaluated, so an error in any of them is raised. A Null index is a type mismatch.</summary>
     private object? Choose(Call f)
     {
         object? indexValue = Evaluate(f.Arguments[0]);
         if (indexValue is null)
             throw new InvalidOperationException("Data type mismatch in criteria expression: Choose() index is null.");
-        double index = Math.Truncate(Dbl(ConversionNumber(indexValue)));
+        double index = Math.Truncate(Finite(Sng(ConversionNumber(indexValue))));
         object?[] choices = f.Arguments.Skip(1).Select(Evaluate).ToArray();
         return index < 1 || index > choices.Length ? null : choices[(int)index - 1];
     }

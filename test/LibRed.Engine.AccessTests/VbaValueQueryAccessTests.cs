@@ -52,6 +52,8 @@ public class VbaValueQueryAccessTests(ITestOutputHelper output) : AceQueryParity
         "CDate(CByte([Id]))", "CBool(CByte([Id]))", "CInt(CByte([Id]))", "CLng(CByte([Id]))", "CSng(CByte([Id]))", "Chr(CByte([Id]) + 64)",
         "Space(CByte([Id]))", "String(CByte([Id]), 'x')", "Mid('abcdef', CByte([Id]))", "DateAdd('d', CByte([Id]), #2020-01-01#)",
         "Switch(True, CByte([Id]))", "Choose(1, CByte([Id]))", "IIf(True, CByte([Id]), 0) + 0", "TypeName(CByte([Id]) + 0)",
+        // Choose's index read as CSng reads it, from a date and a Double.
+        "Choose(CDate(1.99999999), 'a', 'b', 'c')", "Choose(CDbl(2.99999999), 'a', 'b', 'c')", "Choose(CDbl(1E40), 'a')",
         // Digits other than ASCII's — Arabic-Indic three (U+0663), full-width five (U+FF15) — as a number and a date.
         "Val(ChrW(1635))", "Val('1' & ChrW(1635))", "Val(ChrW(65301))", "Val('2' & ChrW(65301) & '7')", "CDbl(ChrW(1635))",
         "IsNumeric(ChrW(65301))", "IsDate(ChrW(65297) & '/' & ChrW(65298) & '/2024')", "CDate(ChrW(65297) & '/2/2024')",
