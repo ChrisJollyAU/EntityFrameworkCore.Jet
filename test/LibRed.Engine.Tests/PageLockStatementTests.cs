@@ -2409,10 +2409,13 @@ public class PageLockStatementTests
         Assert.NotEqual(pointer, moved);
         int marked = sameRow ? id : database.ReadConsistent(() => Convert.ToInt32(   // another row of the page it was moved to
             database.OpenTable("BT").Rows().WithIds().First(r => r.Id.Page == moved && Convert.ToInt32(r.Values[0]) != id).Values[0]));
-        Assert.Equal(1, engine.ExecuteNonQuery($"UPDATE BT SET Wide = 'MARKERAAAAAA' WHERE Id = {marked}"));
+        // The moved row keeps a length its own page has no room for: ACE puts the row back in its own slot at 'MARKERAAAAAA'
+        // alone, and leaves it where it was moved to with 200 characters more (measured, this table and row).
+        string rest = sameRow ? new('y', 200) : "";
+        Assert.Equal(1, engine.ExecuteNonQuery($"UPDATE BT SET Wide = 'MARKERAAAAAA{rest}' WHERE Id = {marked}"));
         TestDatabases.AwaitDeferredWrite(database);
         Assert.Equal((pointer, moved), TestDatabases.Relocation(database, "BT", id));   // still moved to that page
-        Assert.Equal("MARKERAAAAAA", engine.ExecuteQuery($"SELECT Wide FROM BT WHERE Id = {marked}").Rows.Single()[0]);   // cached
+        Assert.Equal("MARKERAAAAAA" + rest, engine.ExecuteQuery($"SELECT Wide FROM BT WHERE Id = {marked}").Rows.Single()[0]);   // cached
 
         using JetLockFile other = OtherUserOf(copy.Path);
         HoldExclusive(other, moved);
@@ -2436,7 +2439,7 @@ public class PageLockStatementTests
         }
         else
         {
-            Assert.Equal("MARKERBBBBBB", engine.ExecuteQuery($"SELECT Wide FROM BT WHERE Id = {marked}").Rows.Single()[0]);
+            Assert.Equal("MARKERBBBBBB" + rest, engine.ExecuteQuery($"SELECT Wide FROM BT WHERE Id = {marked}").Rows.Single()[0]);
             Assert.Equal(5, Convert.ToInt32(engine.ExecuteQuery($"SELECT Kv FROM BT WHERE Id = {id}").Rows.Single()[0]));
         }
         AssertNothingLocked(other, copy.Path);

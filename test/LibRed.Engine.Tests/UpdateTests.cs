@@ -73,6 +73,41 @@ public class UpdateTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // A row moved to another page goes back to its own slot at the first UPDATE whose row fits there (measured, page-01).
+    [Fact]
+    public void Update_of_a_moved_row_puts_it_back_in_its_own_slot_once_it_fits()
+    {
+        string path = Fresh();
+        try
+        {
+            using var db = JetDatabase.Open(path, readOnly: false);
+            var e = new QueryEngine(db);
+            e.ExecuteNonQuery("CREATE TABLE W (A long PRIMARY KEY, B text(255), C text(255))");
+            string narrow = new('n', 100), big = new('X', 255);
+            for (int i = 1; i <= 18; i++) e.ExecuteNonQuery($"INSERT INTO W (A, B) VALUES ({i}, '{narrow}')");
+            e.ExecuteNonQuery($"UPDATE W SET B = '{big}' WHERE A = 4");   // moved to a page of its own
+            for (int i = 19; i <= 30; i++) e.ExecuteNonQuery($"INSERT INTO W (A, B, C) VALUES ({i}, '{big}', '{big}')");   // which fills
+            e.ExecuteNonQuery("DELETE FROM W WHERE A BETWEEN 8 AND 18");   // room on the first page
+            bool Moved()
+            {
+                LibRed.Storage.RowId id = db.OpenTable("W").Rows().WithIds().Single(r => Convert.ToInt32(r.Values[0]) == 4).Id;
+                return LibRed.Pages.DataPage.ReadSlot(db.Channel.ReadPageShared(id.Page).Span, db.Channel.Format, id.Row)
+                    .Flags.HasFlag(LibRed.Formats.RowSlotFlags.Overflow);
+            }
+            Assert.True(Moved());
+            e.ExecuteNonQuery($"UPDATE W SET C = '{big}' WHERE A = 4");   // outgrows the page it was moved to
+            Assert.False(Moved());
+            Assert.Equal(big, e.ExecuteQuery("SELECT C FROM W WHERE A = 4").Rows.Single()[0]);
+
+            Assert.Equal(1, e.ExecuteNonQuery("UPDATE W SET B = 'new', C = NULL WHERE A = 4"));
+            object?[] row = e.ExecuteQuery("SELECT B, C FROM W WHERE A = 4").Rows.Single();
+            Assert.Equal("new", row[0]);
+            Assert.Null(row[1]);
+            Assert.Equal(narrow, e.ExecuteQuery("SELECT B FROM W WHERE A = 5").Rows.Single()[0]);
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
     // Updating an indexed column moves its index entry (old key removed, new key added), so a seek by the
     // new key finds the row and a seek by the old key doesn't.
     [Fact]

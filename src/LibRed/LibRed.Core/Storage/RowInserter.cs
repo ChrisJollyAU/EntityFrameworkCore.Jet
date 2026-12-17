@@ -284,26 +284,11 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
 
         if (DataPage.ReadSlot(srcPage.Span, format, id.Row).Flags.HasFlag(RowSlotFlags.Overflow))
         {
-            // This slot is a forward record pointer to the real (relocated) row; rewrite it on its target page
-            // (which keeps its hidden "deleted" flag).
+            // This slot is a forward record pointer to the real (relocated) row.
             DataPage.TryReadRow(srcPage, format, id.Row,
                 out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
-            DataPage.RelocatedRow target = DataPage.ResolveRelocation(
-                _channel, _table.DefinitionPage, sourceSlot, sourceBytes, toWrite: true);
-            if (TryRewriteRowInPlace(target.Buffer.PageNumber, target.RowNumber, record, rewrite: true))
-            {
-                // The page holding the pointer is written with it, as it is: ACE's UPDATE of a relocated row writes
-                // both pages (measured).
-                _channel.WritePage(id.Page, srcPage.Span, parsed: null, rewrite: true);
-                return;
-            }
-
-            // It has outgrown the page it was moved to as well, so it moves again. The old hidden row is
-            // reclaimed first — through the same path a delete uses, and while the source slot still points at
-            // it — and the pointer is then re-aimed, exactly as the first move wrote it. Nothing else changes:
-            // the row keeps its id, so every index entry still names it.
-            ReclaimRelocationTarget(format, target);
-            Relocate(format, id, record);
+            RewriteRelocated(format, id, record, DataPage.ResolveRelocation(
+                _channel, _table.DefinitionPage, sourceSlot, sourceBytes, toWrite: true), rewrite: true);
             return;
         }
 
@@ -381,16 +366,44 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         (int targetPage, int targetRow) = WriteHiddenRow(format, record);
         var pointerBytes = new byte[PageBuffer.RecordPointerSize];
         PageBuffer.WriteRecordPointer(pointerBytes, 0, targetRow, targetPage);
-        TryRewriteRowInPlace(id.Page, id.Row, pointerBytes, addFlags: RowSlotFlags.Overflow);
+        TryRewriteRowInPlace(id.Page, id.Row, pointerBytes, pointer: true);
+    }
+
+    /// <summary>Writes <paramref name="record"/> for the row the pointer at <paramref name="id"/> names,
+    /// <paramref name="target"/>, as ACE does (measured, page-01): back in its own slot when it fits there, though it
+    /// would fit where it lies too; else on the page it was moved to, its slot still hidden; else on a page with room, the
+    /// pointer re-aimed. The row keeps its id, so every index entry still names it.</summary>
+    /// <param name="format">The file's format.</param>
+    /// <param name="id">The slot with the pointer.</param>
+    /// <param name="record">The row's new bytes.</param>
+    /// <param name="target">The row as it lies.</param>
+    /// <param name="rewrite">The write is an UPDATE's (<see cref="TryRewriteRowInPlace"/>), which writes the pointer's page
+    /// too where the row stays on the page it was moved to (measured).</param>
+    private void RewriteRelocated(JetFormatBase format, RowId id, byte[] record, DataPage.RelocatedRow target, bool rewrite)
+    {
+        int targetPage = target.Buffer.PageNumber;
+        if (TryRewriteRowInPlace(id.Page, id.Row, record, pointer: false, rewrite))
+            ReclaimRelocationTarget(format, target);
+        else if (TryRewriteRowInPlace(targetPage, target.RowNumber, record, rewrite: rewrite))
+        {
+            // A pointer can name a row of its own page, which is then written already.
+            if (rewrite && targetPage != id.Page)
+                _channel.WritePage(id.Page, _channel.ReadPageShared(id.Page).Span, parsed: null, rewrite: true);
+        }
+        else
+        {
+            ReclaimRelocationTarget(format, target);
+            Relocate(format, id, record);
+        }
     }
 
     /// <summary>Rewrites the row at (page, slot) in place, repacking the page from the end in slot order so
-    /// every row id is preserved and each slot keeps its flags (plus <paramref name="addFlags"/> on the
-    /// target). Returns false without writing if the row no longer fits the page. <paramref name="rewrite"/>: the
+    /// every row id is preserved and each slot keeps its flags — but that <paramref name="pointer"/> says whether the slot
+    /// now holds a forward pointer, or the row itself again; null leaves it what it is. Returns false without writing if the
+    /// row no longer fits the page. <paramref name="rewrite"/>: the
     /// page is written though the row comes out as it was (<see cref="PageChannel.WritePage(int, ReadOnlySpan{byte}, object?, bool)"/>)
     /// — an UPDATE's row, whose page ACE writes, its slot one higher, when no byte differs (measured, locking.md §7.2).</summary>
-    private bool TryRewriteRowInPlace(int pageNumber, int slot, byte[] record, RowSlotFlags addFlags = RowSlotFlags.None,
-        bool rewrite = false)
+    private bool TryRewriteRowInPlace(int pageNumber, int slot, byte[] record, bool? pointer = null, bool rewrite = false)
     {
         JetFormatBase format = _channel.Format;
         // Pool the transient working page: read into a rented buffer, repack in place, write back, return it —
@@ -416,7 +429,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
                 prevEnd = offset;
             }
             rows[slot] = record;
-            flags[slot] |= addFlags;
+            if (pointer is { } points)
+                flags[slot] = points ? flags[slot] | RowSlotFlags.Overflow : flags[slot] & ~RowSlotFlags.Overflow;
 
             if (!DataPage.LayRows(page.AsSpan(0, format.PageSize), format, rows, flags)) return false;
             _channel.WritePage(pageNumber, page.AsSpan(0, format.PageSize), parsed: null, rewrite);
@@ -492,6 +506,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
                     out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
                 ReclaimRelocationTarget(format, DataPage.ResolveRelocation(
                     _channel, _table.DefinitionPage, sourceSlot, sourceBytes, toWrite: true));
+                _channel.ReadPage(id.Page, page);   // the row it forwarded to can have been on this page
             }
 
             DataPage.ReclaimRow(page.AsSpan(0, format.PageSize), format, id.Row);
@@ -740,7 +755,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         byte[] page = ArrayPool<byte>.Shared.Rent(format.PageSize);
         try
         {
-            target.Buffer.Span.CopyTo(page);
+            // As it is now: the row's own slot, just written, can be on the same page.
+            _channel.ReadPage(target.Buffer.PageNumber, page);
             DataPage.ReclaimRow(page.AsSpan(0, format.PageSize), format, target.RowNumber);
             // Written back, never released, even when that was the page's last row — ACE keeps a page emptied
             // this way as an ordinary data page (measured: deleting a relocated row leaves the page it had
@@ -844,14 +860,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
             // own pages ahead of the re-lay, in ACE's order (SchemaEditor.AlterColumnTypeInPlace), and that page is not
             // among them; what keeps other users out of it is the table's design lock, where one is held
             // (SchemaEditor.DesignTable; none through the Core API outside a transaction, locking.md §11.2).
-            DataPage.RelocatedRow target = DataPage.ResolveRelocation(
-                _channel, _table.DefinitionPage, sourceSlot, sourceBytes);
-            if (TryRewriteRowInPlace(target.Buffer.PageNumber, target.RowNumber, record)) return;
-
-            // Outgrown its new page as well, so it moves again — the old hidden row reclaimed while the
-            // pointer still names it, then the pointer re-aimed. See Update, which does the same.
-            ReclaimRelocationTarget(format, target);
-            Relocate(format, id, record);
+            RewriteRelocated(format, id, record, DataPage.ResolveRelocation(
+                _channel, _table.DefinitionPage, sourceSlot, sourceBytes), rewrite: false);
             return;
         }
         if (TryRewriteRowInPlace(id.Page, id.Row, record)) return;
