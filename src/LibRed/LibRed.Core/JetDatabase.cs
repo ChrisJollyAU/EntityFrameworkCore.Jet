@@ -189,6 +189,7 @@ public sealed class JetDatabase : IDisposable
     /// <paramref name="password"/>; writable opens encrypt modified pages again before publishing them.</summary>
     /// <remarks><c>exclusive</c> takes the file for this database alone, as ACE's <c>Mode=Share Exclusive</c>
     /// does: the open fails while anything else holds it, and nothing else can open it until this one closes.
+    /// With <paramref name="readOnly"/> it keeps out writers alone, as ACE's <c>Mode=Share Deny Write</c> does.
     /// Changing the password or the page encoding needs such a database, because it rewrites the whole
     /// file — see <see cref="Crypto.DatabaseEncryption"/>.</remarks>
     public static JetDatabase Open(string path, bool readOnly = true, string? password = null, bool exclusive = false)
