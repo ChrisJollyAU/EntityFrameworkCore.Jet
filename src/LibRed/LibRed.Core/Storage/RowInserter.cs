@@ -76,7 +76,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
             if (column.Type != JetDataType.DateTimeExtended || column.IsCalculated || values[i] is not { } value) continue;
             byte[] field = JetTypeCodec.EncodeExtendedDateTime(value);
             storage[i] = field;
-            if (validate is not null || reference is not null)
+            if (validate is not null || reference is not null || calculated)
                 values[i] = JetTypeCodec.ProjectExtendedDateTime(field);
         }
 
@@ -200,7 +200,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
 
                 keys ??= (object?[])values.Clone();
                 keys[i] = storage[i] = field;
-                if (validate is not null && field is not null)
+                if ((validate is not null || HasCalculatedColumns) && field is not null)
                     values[i] = JetTypeCodec.ProjectExtendedDateTime(field);
                 continue;
             }

@@ -77,8 +77,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         IReadOnlyList<(string Name, string Expression, IReadOnlyList<(string Table, IReadOnlyList<string> Columns)> Reads, int DeclaredAfter)>? checkConstraints = null,
         string? primaryKeyName = null,
         int primaryKeyDeclaredAfter = 0,
-        TableType tableType = TableType.User,
-        bool flatTable = false)
+        TableType tableType = TableType.User)
     {
         relationships ??= [];
         uniqueConstraints ??= [];
@@ -145,7 +144,30 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
 
         // A rejected descriptor must not upgrade page zero or reserve table pages on a direct Core create.
         foreach (ColumnSpec column in columns) TableDefinition.ValidateDimensions(column);
+        var columnNames = new HashSet<string>(_catalog.Names);
+        foreach (ColumnSpec column in columns)
+            if (!columnNames.Add(column.Name))
+                throw new NotSupportedException($"Column name '{column.Name}' is used more than once.");
         RaiseFormatFor(columns);
+        WriteTable(name, columns, primaryKey, relationships, uniqueConstraints, defaults, checkConstraints,
+            primaryKeyName, primaryKeyDeclaredAfter, tableType, flatTable: false);
+    }
+
+    /// <summary>Writes a table's pages and catalog rows: one <see cref="Create"/> has checked, or a complex column's flat
+    /// table (<paramref name="flatTable"/>), whose names the engine makes.</summary>
+    private void WriteTable(
+        string name,
+        IReadOnlyList<ColumnSpec> columns,
+        IReadOnlyList<string>? primaryKey,
+        IReadOnlyList<RelationshipSpec> relationships,
+        IReadOnlyList<UniqueIndexSpec> uniqueConstraints,
+        Dictionary<string, PropertyBlob.Property> defaults,
+        IReadOnlyList<(string Name, string Expression, IReadOnlyList<(string Table, IReadOnlyList<string> Columns)> Reads, int DeclaredAfter)> checkConstraints,
+        string? primaryKeyName,
+        int primaryKeyDeclaredAfter,
+        TableType tableType,
+        bool flatTable)
+    {
         JetFormatBase format = _channel.Format;
 
         // Allocate the pages the table needs through the global free-pages map (so Access accounts
@@ -2180,7 +2202,8 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         static string NewGuidName() => Guid.NewGuid().ToString("N").ToUpperInvariant();
 
         // Value columns take ids in name order, then the value id, then the owner link; neither of those two
-        // carries a LANGID.
+        // carries a LANGID. The link is stored first where the collation keys the two names equal (verified vs ACE), so it
+        // is listed first, and the indexes go by id.
         string link = Cut($"_{column.Name}");
         string valueId = $"{ownerName}_{column.Name}".Length <= JetName.MaxLength
             ? $"{ownerName}_{column.Name}" : Cut($"{ownerName[0]}_{column.Name}");
@@ -2188,18 +2211,25 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         ColumnSpec[] flatColumns =
         [
             .. valueColumns,
-            new(valueId, JetDataType.Int32, sizeof(int), IsFixedLength: false, IsAutoNumber: true,
-                ColumnId: valueColumns.Length, Ordinal: 0,
-                ExtendedFlags: (byte)ColumnExtendedFlags.ComplexValueId) { Collation = default(Collation) },
             new(link, JetDataType.Int32, sizeof(int), IsFixedLength: false,
                 ColumnId: valueColumns.Length + 1, Ordinal: 0,
                 ExtendedFlags: (byte)ColumnExtendedFlags.ComplexOwnerLink) { Collation = default(Collation) },
+            new(valueId, JetDataType.Int32, sizeof(int), IsFixedLength: false, IsAutoNumber: true,
+                ColumnId: valueColumns.Length, Ordinal: 0,
+                ExtendedFlags: (byte)ColumnExtendedFlags.ComplexValueId) { Collation = default(Collation) },
         ];
         string flatName = Cut($"f_{NewGuidName()}_{column.Name}");
-        Create(flatName, [.. flatColumns.OrderBy(c => c.Name, byName)], flatTable: true);
-        AddIndex(flatName, FlatPrimaryIndex, [(valueId, false)], isUnique: true, isPrimary: true, disallowNull: true, ignoreNulls: false);
-        AddIndex(flatName, link, [(link, false)], isUnique: false, isPrimary: false, disallowNull: true, ignoreNulls: false);
-        AddIndex(flatName, FlatScalarIndex, [(link, false), (key, false)], isUnique: true, isPrimary: false, disallowNull: true, ignoreNulls: false);
+        WriteTable(flatName, [.. flatColumns.OrderBy(c => c.Name, byName)], primaryKey: null, relationships: [],
+            uniqueConstraints: [], defaults: [], checkConstraints: [], primaryKeyName: null, primaryKeyDeclaredAfter: 0,
+            TableType.User, flatTable: true);
+        foreach ((string index, bool unique, List<(int Id, bool Ascending)> slots) in
+            ((string, bool, List<(int, bool)>)[])[
+                (FlatPrimaryIndex, true, [(valueColumns.Length, true)]),
+                (link, false, [(valueColumns.Length + 1, true)]),
+                (FlatScalarIndex, true, [(valueColumns.Length + 1, true), (Array.FindIndex(valueColumns, v => v.Name == key), true)]),
+            ])
+            InsertIndex(DesignTable(flatName), index, slots, unique, required: true, ignoreNulls: false, complexColumn: false,
+                (num, ord) => TableDefinition.LogicalIndexSpec.Plain(num, ord, index == FlatPrimaryIndex, index));
         int flatPage = _catalog.RequireTable(flatName).DefinitionPage;
 
         TableDefinition registry = _catalog.RequireTable("MSysComplexColumns");

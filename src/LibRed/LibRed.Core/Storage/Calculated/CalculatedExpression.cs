@@ -16,7 +16,12 @@ internal sealed record CalcUnary(string Operator, CalcNode Operand) : CalcNode;
 
 internal sealed record CalcBinary(string Operator, CalcNode Left, CalcNode Right) : CalcNode;
 
-internal sealed record CalcCall(string Name, IReadOnlyList<CalcNode> Arguments) : CalcNode;
+internal sealed record CalcCall(string Name, IReadOnlyList<CalcNode> Arguments) : CalcNode
+{
+    /// <summary>The name without a <c>$</c>, upper-cased by ACE's own table, as a query's is: Abſ is no Abs (verified vs
+    /// ACE).</summary>
+    public string Function { get; } = Types.TextFold.Fold(Name.TrimEnd('$'), Types.TextFold.Letters.None, out _);
+}
 
 /// <summary><c>x Is Null</c> / <c>x Is Not Null</c>.</summary>
 internal sealed record CalcIsNull(CalcNode Operand, bool Negated) : CalcNode;
@@ -76,16 +81,26 @@ internal static class CalculatedExpression
     private static readonly HashSet<string> AcceptedDollar = ["LCASE", "LEFT", "MID", "RIGHT", "SPACE", "STR", "STRING", "TRIM", "UCASE"];
 
     /// <summary>Parses <paramref name="expression"/> and checks it is one ACE would accept for a column named
-    /// <paramref name="self"/> over <paramref name="columns"/>.
+    /// <paramref name="self"/>, of type <paramref name="result"/>, over <paramref name="columns"/>, each with the type of its
+    /// values (a calculated one's result type).
     /// <para>Validation is <b>mandatory</b> before writing, not a courtesy: an expression ACE rejects does not
     /// produce a merely odd file, it produces a column ACE refuses to read at all — every SELECT of it raises
     /// "This calculated column contains an invalid expression", and every INSERT leaves the value empty.
     /// Proved by patching the stored property text behind DAO's back (§3.4a).</para></summary>
-    public static CalcNode ParseValidated(string expression, IReadOnlyCollection<string> columns, string self)
+    public static CalcNode ParseValidated(string expression,
+        IReadOnlyCollection<(string Name, Catalog.JetDataType Type)> columns, string self, Catalog.JetDataType result)
     {
         CalcNode root = Parse(expression);
         Check(root);
+        if (result == Catalog.JetDataType.DateTimeExtended
+            && (IsWrittenNull(root) || GivesExtendedDateTime(root, TypeOf, isResult: true) is null))
+            throw new CalculatedExpressionException(
+                "The expression could not be saved because its result type, such as binary or NULL, is not supported by "
+                + "the server.");
         return root;
+
+        Catalog.JetDataType? TypeOf(string name) => columns.Where(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase))
+            .Select(c => (Catalog.JetDataType?)c.Type).FirstOrDefault();
 
         void Check(CalcNode node)
         {
@@ -94,30 +109,59 @@ internal static class CalculatedExpression
                 case CalcColumn c when string.Equals(c.Name, self, StringComparison.OrdinalIgnoreCase):
                     throw new CalculatedExpressionException(
                         "The expression cannot be saved because it refers to itself.");
-                case CalcColumn c when !columns.Any(n => string.Equals(n, c.Name, StringComparison.OrdinalIgnoreCase)):
+                case CalcColumn c when TypeOf(c.Name) is null:
                     throw new CalculatedExpressionException(
                         $"The expression cannot be saved because it refers to another table: '{c.Name}' is not "
                         + "a column of this one.");
-                // The name upper-cased by ACE's own table, as a query's is: Abſ is no Abs (verified vs ACE).
-                case CalcCall f when Types.TextFold.Fold(f.Name.TrimEnd('$'), Types.TextFold.Letters.None, out _) is var name
-                    && (!Accepted.Contains(name) || f.Name.EndsWith('$') && !AcceptedDollar.Contains(name)):
+                // Wherever the expression reads it (verified vs ACE, for IsNull([X])).
+                case CalcColumn c when TypeOf(c.Name) is Catalog.JetDataType.Binary or Catalog.JetDataType.BigBinary
+                    or Catalog.JetDataType.Ole or Catalog.JetDataType.Complex:
+                    throw new CalculatedExpressionException(
+                        $"The type of field '{c.Name}' cannot be used as part of a calculated column. Examples of "
+                        + "unsupported types include multi-value and binary fields.");
+                case CalcCall f when !Accepted.Contains(f.Function) || f.Name.EndsWith('$') && !AcceptedDollar.Contains(f.Function):
                     throw new CalculatedExpressionException(
                         $"The expression {f.Name} cannot be used in a calculated column.");
             }
 
             foreach (CalcNode child in Children(node)) Check(child);
         }
-
-        static IEnumerable<CalcNode> Children(CalcNode node) => node switch
-        {
-            CalcUnary u => [u.Operand],
-            CalcBinary b => [b.Left, b.Right],
-            CalcIsNull i => [i.Operand],
-            CalcIn i => [i.Operand, .. i.Values],
-            CalcCall f => f.Arguments,
-            _ => [],
-        };
     }
+
+    public static IEnumerable<CalcNode> Children(CalcNode node) => node switch
+    {
+        CalcUnary u => [u.Operand],
+        CalcBinary b => [b.Left, b.Right],
+        CalcIsNull i => [i.Operand],
+        CalcIn i => [i.Operand, .. i.Values],
+        CalcCall f => f.Arguments,
+        _ => [],
+    };
+
+    /// <summary>Whether <paramref name="node"/>, in a calculated DATETIME2's expression, gives a DATETIME2 itself; null where
+    /// ACE refuses the column, or takes it and then caches an error in every row holding such a value (verified): one
+    /// compared with a written Null but by <c>&lt;&gt;</c>, a result's <c>IIf</c> between one and anything but another or a
+    /// written Null, and one anywhere but as the result, an <c>IIf</c>'s arm, a comparison's side, an <c>Is Null</c>'s or a
+    /// date part's argument. An <c>In</c>, for which ACE has an answer of its own (a Null is <c>In</c> a date), is refused
+    /// with them.</summary>
+    public static bool? GivesExtendedDateTime(CalcNode node, Func<string, Catalog.JetDataType?> typeOf, bool isResult = false)
+    {
+        if (node is CalcColumn column) return typeOf(column.Name) == Catalog.JetDataType.DateTimeExtended;
+        string? function = (node as CalcCall)?.Function;
+        CalcNode[] children = [.. Children(node)];
+        bool writtenNull = children.Any(IsWrittenNull);
+        bool?[] given = [.. children.Select((child, i) => GivesExtendedDateTime(child, typeOf, isResult && function == "IIF" && i > 0))];
+        if (given.Contains(null)) return null;
+        if (!given.Contains(true)) return false;
+        if (function == "IIF" && given[0] == false) return isResult && given.Skip(1).Contains(false) && !writtenNull ? null : true;
+        return node is CalcIsNull or CalcBinary { Operator: "<>", Right: CalcLiteral { Value: null } }
+            || node is CalcBinary { Operator: "=" or "<>" or "<" or ">" or "<=" or ">=" } && !writtenNull
+            || function is "YEAR" or "MONTH" or "DAY" or "HOUR" or "MINUTE" or "SECOND" or "WEEKDAY" ? false : null;
+    }
+
+    /// <summary>A written Null, or an <c>IIf</c> between two.</summary>
+    private static bool IsWrittenNull(CalcNode node) => node is CalcLiteral { Value: null }
+        || node is CalcCall { Function: "IIF" } f && f.Arguments.Skip(1).All(IsWrittenNull);
 
     /// <summary>Rewrites <c>`backtick`</c>-quoted identifiers into the <c>[bracket]</c> form Access's
     /// expression service understands, leaving the rest of the text alone.

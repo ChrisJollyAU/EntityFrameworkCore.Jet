@@ -1170,7 +1170,8 @@ writes the same structure for every element type:
    - the template's value columns, as the template declares them but with ids `0`… in **name** order;
    - `<table>_<column>`, the next id: a variable Int32 AutoNumber, extended flag `0x04`; if that name passes 64
      characters it is `<first character of the table>_<column>`, cut to 64;
-   - `_<column>`, the id after: a variable Int32, extended flag `0x08`, cut to 64.
+   - `_<column>`, the id after: a variable Int32, extended flag `0x08`, cut to 64. It is stored before
+     `<table>_<column>` where the two names key equal, as under a table name the collation gives no weight (verified).
 
    Neither bookkeeping column carries a LANGID, and every column has `0x09` zero. Its three indexes, in
    data-block order: `MSysComplexPKIndex` over the value id (primary, `0x0089`), `_<column>` (`0x0088`), and

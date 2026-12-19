@@ -64,17 +64,23 @@ internal static class CalculatedValue
         // (page-02e-calculated-columns).
         try
         {
-            object? result = Calculated.CalculatedEvaluator.Evaluate(
-                Calculated.CalculatedExpression.ParseCached(text),
-                name =>
-                {
-                    int index = Lookup(column, columns, name).Index;
-                    return index < values.Length ? values[index] : null;
-                },
-                databaseCollation,
-                name => Lookup(column, columns, name));
+            Calculated.CalcNode expression = Calculated.CalculatedExpression.ParseCached(text);
+            JetDataType type = StoredType(column, 0);
+            object? Value(string name)
+            {
+                int index = Lookup(column, columns, name).Index;
+                return index < values.Length ? values[index] : null;
+            }
+            ColumnDef Definition(string name) => Lookup(column, columns, name);
 
-            return Calculated.CalculatedEvaluator.Coerce(result, StoredType(column, 0));
+            if (type == JetDataType.DateTimeExtended
+                && Calculated.CalculatedEvaluator.IsExtendedDateTimeError(expression, Value, databaseCollation, Definition))
+                throw new Calculated.CalculatedExpressionException(
+                    $"Error evaluating calculated column '{column.Name}': a DATETIME2 is compared with a Null or with what is "
+                    + "no date, or DateSerial or TimeSerial is given a Null.");
+
+            return Calculated.CalculatedEvaluator.Coerce(
+                Calculated.CalculatedEvaluator.Evaluate(expression, Value, databaseCollation, Definition), type);
         }
         catch (Exception e) when (Types.ExpressionFunctions<Calculated.CalcNode>.IsExpressionError(e)
             && e is not Calculated.CalculatedExpressionException)

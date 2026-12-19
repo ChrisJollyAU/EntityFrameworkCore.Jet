@@ -190,7 +190,7 @@ internal abstract partial class ExpressionFunctions<TExpression>
             // gives Chr(192) = 'À', and Asc of a Cyrillic or Greek letter is 63. Asc and AscW are Integers (verified vs ACE).
             "ASC" => Convert1(f, v => (short)Ansi.GetBytes(FirstCharacter(v))[0]),
             "CHR" => Convert1(f, v => AnsiCharacter(InRange(AsLong(v), 0, 255)).ToString()),
-            "SPACE" => Convert1(f, v => new string(' ', Count(v))),
+            "SPACE" => Convert1(f, v => new string(' ', InRange(AsLong(v), 0, MostCharacters))),
             "STRING" => StringOf(f),                         // String(count, char) → char repeated count times
             "STRREVERSE" => Convert1(f, v => new string(StringArgument(v).Reverse().ToArray())),
             "STRCOMP" => StrComp(f),                         // -1/0/1 (case-insensitive, Access "Compare Database")
@@ -437,6 +437,10 @@ internal abstract partial class ExpressionFunctions<TExpression>
     private static int InRange(int n, int least, int most = int.MaxValue) =>
         n >= least && n <= most ? n : throw new ArgumentException($"Invalid procedure call: {n} is out of range.");
 
+    /// <summary>The longest count Left, Right, Mid, Space and String take; Mid's start may be one more (verified vs
+    /// ACE).</summary>
+    private const int MostCharacters = 1073741823;
+
     /// <summary>A count, length or position read as CLng reads it; below <paramref name="least"/> is an invalid
     /// procedure call.</summary>
     private static int Count(object v, int least = 0) => InRange(AsLong(v), least);
@@ -496,12 +500,13 @@ internal abstract partial class ExpressionFunctions<TExpression>
     /// <summary>
     /// Access <c>String(count, character)</c>: the character repeated. A text gives its first character (an empty
     /// one is an invalid procedure call); a number is a character code in the ANSI code page, taken modulo 256 (verified
-    /// vs ACE: String(3, 321) is 'AAA', String(3, True) 'ÿÿÿ').
+    /// vs ACE: String(3, 321) is 'AAA', String(3, True) 'ÿÿÿ'). A Null character is Null whatever the count (verified).
     /// </summary>
     private string? StringOf(Call f)
     {
-        if (CountArgument(f, 0) is not { } count || Evaluate(f.Arguments[1]) is not { } charValue)
+        if (Evaluate(f.Arguments[0]) is not { } countValue || Evaluate(f.Arguments[1]) is not { } charValue)
             return null;
+        int count = InRange(AsLong(countValue), 0, MostCharacters);
         char ch = charValue is string or Guid or byte[]? FirstCharacter(charValue)[0]
             : AnsiCharacter(AsLong(charValue) & 0xFF);
         return new string(ch, count);
@@ -1258,6 +1263,23 @@ internal abstract partial class ExpressionFunctions<TExpression>
         _ => OaDate(Dbl(ConversionNumber(v))),
     };
 
+    /// <summary>A value as a DATETIME2 (verified vs ACE, as a calculated column's result): a date, or a stored field, as it
+    /// is; text as the date it reads as in the regional settings, a year under 100 being that year and the digits after a
+    /// time's point its fraction. Anything else is a type mismatch, text with a point anywhere else included, which ACE
+    /// reads in its own way (3.4.2021 as 03:04:00.2021).</summary>
+    internal static object ToExtendedDateTime(object v)
+    {
+        if (v is DateTime or byte[]) return v;
+        var culture = (CultureInfo)CultureInfo.CurrentCulture.Clone();
+        culture.Calendar.TwoDigitYearMax = 99;
+        if (v is string text && text.Split('.') is { Length: <= 2 } parts
+            && (parts.Length == 1 || parts[0].Contains(':') && parts[1].Length > 0 && parts[1].All(char.IsAsciiDigit))
+            && VbaDateText.TryParse(parts[0], culture, out DateTime date))
+            return parts.Length == 1 ? date
+                : JetTypeCodec.EncodeExtendedDateTime($"{date.ToString("s", CultureInfo.InvariantCulture)}.{parts[1]}");
+        throw new InvalidCastException($"Type mismatch: '{ConcatText(v)}' is not a date.");
+    }
+
     /// <summary>A conversion function's argument as a number: text read as one (<see cref="VbaText.TextAsNumber"/>), a date
     /// as its serial and a Boolean as -1 or 0; a GUID or binary value is a type mismatch.</summary>
     internal static object ConversionNumber(object v) => Numeric(Serial(NumericOperand(v)!));
@@ -1296,7 +1318,7 @@ internal abstract partial class ExpressionFunctions<TExpression>
         TryDateText(v, out DateTime value) ? value : throw new InvalidCastException($"Type mismatch: '{ConcatText(v)}' is not a date.");
 
     /// <summary>Left and Right: the text's first or last characters. A Null length raises "Data type mismatch" as
-    /// ACE does, and a negative one is an invalid procedure call.</summary>
+    /// ACE does, and one outside 0 to <see cref="MostCharacters"/> is an invalid procedure call.</summary>
     private string? StringInt(Call f, Func<string, int, string> op)
     {
         object? s = Evaluate(f.Arguments[0]);
@@ -1304,16 +1326,16 @@ internal abstract partial class ExpressionFunctions<TExpression>
         object? nv = Evaluate(f.Arguments[1]);
         if (nv is null)
             throw new InvalidOperationException("Data type mismatch in criteria expression: length argument is null.");
-        return op(ConcatText(s), Count(nv));
+        return op(ConcatText(s), InRange(AsLong(nv), 0, MostCharacters));
     }
 
     /// <summary>Access MID(string, start[, length]) — a 1-based substring; length omitted means to the end. A start
-    /// below 1 or a negative length is an invalid procedure call.</summary>
+    /// outside 1 to <see cref="MostCharacters"/> + 1, or a length outside 0 to it, is an invalid procedure call.</summary>
     private string? Mid(Call f)
     {
         object? sv = Evaluate(f.Arguments[0]);
-        if (sv is null || CountArgument(f, 1, least: 1) is not { } start
-            || CountArgument(f, 2, absent: int.MaxValue) is not { } length)
+        if (sv is null || Optional(f, 1, 1, v => InRange(AsLong(v), 1, MostCharacters + 1)) is not { } start
+            || Optional(f, 2, MostCharacters, v => InRange(AsLong(v), 0, MostCharacters)) is not { } length)
             return null;
         string s = ConcatText(sv);
         int from = start - 1;

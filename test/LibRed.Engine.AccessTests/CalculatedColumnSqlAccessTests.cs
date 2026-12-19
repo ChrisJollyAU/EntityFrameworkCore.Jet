@@ -49,6 +49,38 @@ public class CalculatedColumnSqlAccessTests(ITestOutputHelper output) : TempData
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    // A calculated DATETIME2 through SQL, computed on insert and on update from its source as the column stores it, and
+    // keeping a Date/Time's milliseconds.
+    [Fact]
+    public void Writes_a_calculated_datetime2()
+    {
+        string path = TemporaryDatabase.CreatePath("calc-sql-dt2-");
+        try
+        {
+            JetDatabase.Create(path);
+            using var database = JetDatabase.Open(path, readOnly: false);
+            var engine = new QueryEngine(database);
+            engine.ExecuteNonQuery("CREATE TABLE T (Id LONG, K DATETIME2, C DATETIME2 AS ([K]))");
+            string[] Read() => [.. engine.ExecuteQuery("SELECT K, C FROM T").Rows.Select(r => $"{r[0]:o} {r[1]:o}")];
+
+            engine.ExecuteNonQuery("INSERT INTO T (Id, K) VALUES (1, '2021-03-04 05:06:07.1234567')");
+            Assert.Equal(["2021-03-04T05:06:07.1234567 2021-03-04T05:06:07.1234567"], Read());
+            engine.ExecuteNonQuery("UPDATE T SET K = '2022-03-04 05:06:07.7654321'");
+            Assert.Equal(["2022-03-04T05:06:07.7654321 2022-03-04T05:06:07.7654321"], Read());
+            engine.ExecuteNonQuery("UPDATE T SET K = NULL");
+            Assert.Equal([" "], Read());
+
+            database.CreateTable("M", [
+                new ColumnSpec("D", JetDataType.DateTime, 8, IsFixedLength: true),
+                ColumnSpec.Calculated("C", JetDataType.DateTimeExtended, "[D]"),
+            ]);
+            var withMilliseconds = new DateTime(2021, 3, 4, 5, 6, 7, 250);
+            database.OpenTable("M").Insert([withMilliseconds, null]);
+            Assert.Equal(withMilliseconds, Assert.Single(database.OpenTable("M").Rows())[1]);
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
     // The exact shape LibRedMigrationsSqlGenerator emits, backticks and all: EF quotes identifiers that way
     // and passes a HasComputedColumnSql string through verbatim, so both quote styles reach the expression.
     // Backticks are translated to brackets on the way in, because ACE's expression service does not know

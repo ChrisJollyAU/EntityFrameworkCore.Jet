@@ -46,7 +46,7 @@ open](#still-open)).
 Three places, and all three must agree (measured, for every result type DAO will create).
 
 **1. The column descriptor** — a *promoted storage type*, the `0xC0` extended flag, always variable-length,
-declared length `39` for a value type and `0` when the result is a Memo.
+declared length `39` for a value type (`509` for `DATETIME2`) and `0` when the result is a Memo.
 
 **2. The value envelope** in the variable slot — `[status:4][reserved:12][length:4][payload:n][padding:3]`.
 
@@ -142,7 +142,7 @@ All measured, each over the same rows as a query (which answers the same, but wh
   alike.
 - **The VBA Boolean** — see below.
 
-Everything else is refused, in one of **four** distinct ways — a validator has to reproduce all four:
+Everything else is refused, in one of **five** distinct ways — a validator has to reproduce all five:
 
 | Message | Cases |
 | --- | --- |
@@ -150,6 +150,31 @@ Everything else is refused, in one of **four** distinct ways — a validator has
 | `Expression not supported for conversion` | `Eqv`, `Imp`, `Between` |
 | `Syntax error in expression.` | a call with the **wrong number of arguments** (below), and `CDec` at any arity — the one exception to that reading |
 | `The expression cannot be saved because it refers to another table.` / `... refers to itself.` | scope violations |
+| `The type of field '<X>' cannot be used as part of a calculated column. …` | reading an attachment, multi-value, OLE or Binary column, or a calculated one with a Binary result, inside `IsNull` too; every other type can be read |
+
+### A `DATETIME2` result
+
+DAO field type 26. The descriptor's length is 509 and its precision and scale 0; the payload is a `DATETIME2` field's 42
+bytes ([data-types.md](data-types.md)), at precision 7 unless it is a copied one. Verified:
+
+- A `DATETIME2` column's value is stored as it is, through an `IIf` too. A date is stored to the second.
+- Text is stored as the date it reads as in the regional settings, the digits after its last period a fraction of a
+  second whatever the rest is (`3.4.2021` is 03:04:00.2021), a year under 100 being that year. Text that is no date, a
+  number and a VBA Boolean are error 13.
+- The descriptor's LANGID bytes are zero too.
+- The column is refused — *"The expression could not be saved because its result type, such as binary or NULL, is not
+  supported by the server."* — for a written `Null`, an `IIf` between two, arithmetic over a `DATETIME2`, and an `IIf` or
+  `Choose` between one and a date. `[K] = Null` is refused as *"Expression not supported for conversion"*; `[K] <> Null`
+  is `Is Not Null`.
+- A `Choose` giving a `DATETIME2`, or one under a minus, `&`, `Abs`, `Left` or the function `IsNull`, is accepted and
+  caches an error in the row.
+- So does a row that comes to compare a `DATETIME2` with a Null (two Nulls are no error) or a number, or to give
+  `DateSerial` or `TimeSerial` a Null; an `IIf`, `And` or `Or` that decides first keeps the error away. One compares with
+  a date and with text, and a Null is `In` a date.
+
+LibRed keeps a date's milliseconds ([functions.md](../functions.md)). It refuses the column for the `Choose` group and
+for an `In` over a `DATETIME2`, and the row where ACE caches an error, for a `DATETIME2` compared with text, and for text
+with a period before any time, or in the ISO form with a `T`.
 
 ### Access's Expression Builder list
 
@@ -261,7 +286,7 @@ write-side guard in `TableDefinition` may demand that a map's owner be Memo/OLE.
 `SchemaEditor.RaiseFormatFor`, raising the file rather than refusing, as for `BIGINT`/`DATETIME2`.
 
 **Validation runs before anything is written** (`CalculatedExpression.ParseValidated`): the whitelist above,
-plus self-reference, an unknown column, and the `$` form of any function but those nine. It is mandatory rather than a courtesy —
+plus self-reference, an unknown column, a column of a type that cannot be read, and the `$` form of any function but those nine. It is mandatory rather than a courtesy —
 an expression ACE rejects does not produce a merely odd file, it produces a column ACE refuses to read at
 all. Measured end to end: ACE accepts, evaluates and *recomputes* a column LibRed authored, for every result
 type including a spilled Memo.
@@ -372,8 +397,8 @@ message. Verified for every value result type; a Memo result is refused at `CREA
 is (*"Invalid field definition 'C' in definition of index or relationship."*). So there is no index-key
 encoding to define: such an index can never be populated.
 
-**Declared length is a constant, and the requested size is discarded.** `39` for every value type, `509` for
-Text whatever size was asked for (10, 60 and 255 all give 509), `0` plus a long-value map for Memo. `39` is
+**Declared length is a constant, and the requested size is discarded.** `39` for every value type but `DATETIME2`, `509` for
+`DATETIME2` and for Text whatever size was asked for (10, 60 and 255 all give 509), `0` plus a long-value map for Memo. `39` is
 not a payload ceiling tied to any type — a calculated GUID lands on Text/39 as well. The requested size is
 not kept, so a `Text(5)` calculated column stores a much longer result — but **a Text result is cut to 243
 characters**, what the 509 bytes hold as UTF-16 past the 23-byte envelope. ACE cuts before it compresses, so a
@@ -434,7 +459,7 @@ is more permissive than ACE**, which refuses such a column outright; whether Lib
 ## Still open
 
 1. ~~**Where `39` and `509` come from**~~ — **as far as measurement can take it.** There are **four**
-   constants: `0` for Memo, `509` for Text at any requested size, **`510` for Binary**, and `39` for
+   constants: `0` for Memo, `509` for Text at any requested size and `DATETIME2`, **`510` for Binary**, and `39` for
    everything else, GUID included. Nothing moves them: not the requested size, not the length of the
    expression. *Why* those particular numbers is not something ACE can be asked; what matters for writing
    them is that they are fixed.
@@ -505,7 +530,10 @@ is more permissive than ACE**, which refuses such a column outright; whether Lib
    pattern in ANSI-89 (`*`, `?`, `#`).
 
    **`ADD COLUMN` computes the rows already there** (measured). LibRed rewrites each existing row with its result
-   in the same transaction as the add, so a row the expression fails on refuses the whole add.
+   in the same transaction as the add, so a row the expression fails on refuses the whole add. So does a row that breaks
+   the table's `ValidationRule` or a CHECK, or on which one is an error (verified: *"Cannot change a rule while the rules
+   for this table are in use."*); a Null passes, and a column's own rule, or a `ValidationRule` naming a column renamed
+   since, is not asked. LibRed holds the SQL `ADD COLUMN` to this, its Core API to no rule, as for an insert.
 5. **Changing an existing column's expression or result type — out of scope by decision, not unfinished.**
    ACE offers no route to it at all, so LibRed would be *defining* the behaviour rather than matching any,
    including having to recompute every existing row at once (nothing re-derives a cached value on read).

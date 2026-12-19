@@ -93,7 +93,17 @@ public partial class ComplexColumnCreationAccessTests(ITestOutputHelper output)
         { "T" + new string('t', 40) + "Z", "Col" + new string('k', 30) + "Z" },
         { "Short", "C" + new string('c', 62) + "Z" },
         { "Spaced Table", "My Col #1" },
+        // A table name the collation gives no weight, so the value id and the owner link key equal. A column of the very
+        // same name is left out: ACE cannot query its [name].Value, in the file DAO makes either (measured).
+        { "ខ្មែរ", "X" },
+        { "ខ្មែរ", "Xខ្មែរ" },
     };
+
+    [Fact]
+    public void An_attachment_on_a_table_whose_name_has_no_weight() =>
+        Compare(false, 0, "ខ្មែរ", [("X", DaoAttachment)],
+            dao: db => CreateTable(db, "ខ្មែរ", ("X", DaoAttachment)),
+            libred: db => db.CreateTable("ខ្មែរ", [Kinds[DaoAttachment]("X")]));
 
     [Theory]
     [MemberData(nameof(Names))]

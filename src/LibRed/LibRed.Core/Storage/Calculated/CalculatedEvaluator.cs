@@ -175,7 +175,7 @@ internal static class CalculatedEvaluator
         Func<string, ColumnDef?> definition) => operand switch
         {
             CalcLiteral => true,
-            CalcCall call when TextFold.Fold(call.Name.TrimEnd('$'), TextFold.Letters.None, out _) is "IIF" => Written(
+            CalcCall { Function: "IIF" } call => Written(
                 new Functions(value, databaseCollation, definition).IifArm(call.Arguments)!,
                 value, databaseCollation, definition),
             _ => false,
@@ -217,7 +217,7 @@ internal static class CalculatedEvaluator
         Func<string, ColumnDef?> definition)
     {
         string name = node.Name;
-        string function = TextFold.Fold(name.TrimEnd('$'), TextFold.Letters.None, out _);
+        string function = node.Function;
         int count = node.Arguments.Count;
 
         // Mid needs all three arguments in a calculated column, optional in VBA or not; InStr needs three
@@ -286,6 +286,30 @@ internal static class CalculatedEvaluator
         return new Functions(value, databaseCollation, definition).Function(function, new(name, node.Arguments));
     }
 
+    /// <summary>Whether ACE caches an error for a calculated DATETIME2 over this row where evaluating it here gives a value or
+    /// a Null (verified): it comes to compare a DATETIME2 with a Null or with what is no date, or to give DateSerial or
+    /// TimeSerial a Null. LibRed refuses the write, as for CDbl over a Null; text, which ACE does compare with one, is
+    /// refused too.</summary>
+    public static bool IsExtendedDateTimeError(CalcNode node, Func<string, object?> value, Collation? databaseCollation,
+        Func<string, ColumnDef?> definition)
+    {
+        object? Of(CalcNode n) => Evaluate(n, value, databaseCollation, definition);
+        bool Extended(CalcNode n) => CalculatedExpression.GivesExtendedDateTime(n, name => definition(name)?.ReportedType) == true;
+        bool Fails(CalcNode n) => n switch
+        {
+            CalcCall { Function: "IIF" } f => Fails(f.Arguments[0])
+                || Fails(new Functions(value, databaseCollation, definition).IifArm(f.Arguments)!),
+            CalcCall { Function: "DATESERIAL" or "TIMESERIAL" } f => f.Arguments.Any(a => Fails(a) || Of(a) is null),
+            CalcBinary { Operator: "And" or "Or" } b => Fails(b.Left)
+                || !(Of(b.Left) is { } left && Operators.IsTruthy(left) == (b.Operator == "Or")) && Fails(b.Right),
+            CalcBinary { Operator: "<>", Right: CalcLiteral { Value: null } } b => Fails(b.Left), // Is Not Null
+            CalcBinary { Operator: "=" or "<>" or "<" or ">" or "<=" or ">=" } b when Extended(b.Left) || Extended(b.Right) =>
+                Fails(b.Left) || Fails(b.Right) || (Of(b.Left), Of(b.Right)) is not ((null, null) or (DateTime, DateTime)),
+            _ => CalculatedExpression.Children(n).Any(Fails),
+        };
+        return Fails(node);
+    }
+
     /// <summary>The functions over a calculated column's expression, its arguments evaluated as the rest of it is.</summary>
     private sealed class Functions(Func<string, object?> value, Collation? databaseCollation,
         Func<string, ColumnDef?> definition) : Types.ExpressionFunctions<CalcNode>
@@ -343,6 +367,7 @@ internal static class CalculatedEvaluator
                 JetDataType.FixedPoint => EntityFrameworkCore.Jet.Data.JetDecimalConverter.ToDecimal(
                     Exact() ?? Operators.ConversionNumber(value), System.Globalization.CultureInfo.InvariantCulture),
                 JetDataType.DateTime => Operators.ToDate(value),
+                JetDataType.DateTimeExtended => Operators.ToExtendedDateTime(value),
                 // As a String argument takes it: a VBA Boolean as "-1" or "0" (verified vs ACE).
                 JetDataType.Text or JetDataType.Memo => Operators.StringArgument(value),
                 _ => throw new CalculatedExpressionException($"Cannot store a calculated {type} value."),

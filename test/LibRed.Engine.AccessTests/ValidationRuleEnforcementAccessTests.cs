@@ -186,6 +186,48 @@ public class ValidationRuleEnforcementAccessTests(ITestOutputHelper output)
         }
     }
 
+    // A calculated column added over rows already there, by DAO and by LibRed to copies of one file: both refuse it or
+    // neither does. The rows go in first, the rule after them.
+    [Theory]
+    [InlineData("T: [V] > 0", "5", "-1")]
+    [InlineData("T: [V] > 0", "5", "NULL")]
+    [InlineData("T: 1/[V] > 0", "5", "0")]
+    [InlineData("T.V: > 0", "-1")]
+    [InlineData("CHECK", "5", "-1")]
+    [InlineData("CHECK", "5", "NULL")]
+    [InlineData("renamed", "-1")]                         // a table rule naming a column renamed since
+    public void A_calculated_column_is_added_over_rows_as_ace_adds_it(string rule, params string[] values)
+    {
+        string ace = TemporaryDatabase.CreatePath("vrule-calc-ace-"), libred = "";
+        try
+        {
+            JetDatabase.Create(ace);
+            Ace(ace)("CREATE TABLE T (Id LONG, V LONG)");
+            foreach (string value in values) Ace(ace)($"INSERT INTO T (V) VALUES ({value})");
+            if (rule == "CHECK") Ace(ace)("ALTER TABLE T ADD CONSTRAINT ck CHECK (V > 0)");
+            else SetRules(ace, rule == "renamed" ? "T: [V] > 0" : rule);
+            if (rule == "renamed") Libred(ace)("ALTER TABLE T RENAME COLUMN V TO X");
+            OleDbConnection.ReleaseObjectPool();
+            libred = TemporaryDatabase.CopyPath(ace, "vrule-calc-lib-");
+
+            string source = rule == "renamed" ? "[X]*2" : "[V]*2";
+            string aceOutcome = Run([$"T.C LONG AS {source}"], step =>
+            {
+                try { SetRules(ace, step); }
+                catch (TargetInvocationException e) { throw e.InnerException!; }
+            });
+            string libredOutcome = Run([$"ALTER TABLE T ADD COLUMN C LONG AS ({source})"], Libred(libred));
+            output.WriteLine($"ACE    {aceOutcome}\nLibRed {libredOutcome}");
+            Assert.Equal(aceOutcome, libredOutcome);
+            Assert.Equal(Rows(ace), Rows(libred));
+        }
+        finally
+        {
+            TemporaryDatabase.Delete(ace);
+            if (libred != "") TemporaryDatabase.Delete(libred);
+        }
+    }
+
     /// <summary>Sets each rule of <paramref name="rules"/> through DAO, the only way to set one — and adds each
     /// calculated column a line declares, which ACE's SQL cannot add either.</summary>
     private static void SetRules(string path, string rules)

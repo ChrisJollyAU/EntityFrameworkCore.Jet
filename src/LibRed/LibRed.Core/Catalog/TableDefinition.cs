@@ -832,7 +832,7 @@ public sealed class TableDefinition : Page
         indexes ??= [];
         longValueColumns ??= [];
         IEqualityComparer<string> names = JetCatalog.NamesIn(collation);
-        ValidateColumnSpecs(format, specs, names);
+        ValidateColumnSpecs(format, specs);
         // Jet/ACE caps a table at 32 indexes, counting those backing primary keys, unique constraints
         // and relationships (§3.5 index-data blocks, the 0x33 count). Reject rather than write a bad TDEF.
         if (indexes.Count > format.MaxIndexesPerTable)
@@ -945,23 +945,19 @@ public sealed class TableDefinition : Page
                 + "than the column has in total.");
     }
 
-    private static void ValidateColumnSpecs(JetFormatBase format, IReadOnlyList<ColumnSpec> specs,
-        IEqualityComparer<string> columnNames)
+    private static void ValidateColumnSpecs(JetFormatBase format, IReadOnlyList<ColumnSpec> specs)
     {
         if (specs.Count > format.MaxColumnsPerTable)
             throw new NotSupportedException(
                 $"Table has {specs.Count} columns; a table can have at most {format.MaxColumnsPerTable}.");
 
         var ids = new HashSet<int>();
-        var names = new HashSet<string>(columnNames);
         long fixedBytes = 0;
         int variableColumns = 0, highWater = -1;
         for (int i = 0; i < specs.Count; i++)
         {
             ColumnSpec spec = specs[i];
             ValidateNameLength(spec.Name, "Column", format);
-            if (!names.Add(spec.Name))
-                throw new NotSupportedException($"Column name '{spec.Name}' is used more than once.");
             int id = spec.ColumnId ?? i;
             if (id < 0 || id >= format.MaxColumnsPerTable)
                 throw new NotSupportedException(
@@ -999,7 +995,6 @@ public sealed class TableDefinition : Page
             throw new NotSupportedException(
                 $"Table has {logical.Count} logical indexes; a table can have at most {format.MaxIndexesPerTable}.");
 
-        var columnByName = columns.ToDictionary(c => c.Name, names);
         foreach (IndexSpec index in indexes)
         {
             ValidateNameLength(index.Name, "Index", format);
@@ -1010,7 +1005,7 @@ public sealed class TableDefinition : Page
                 throw new NotSupportedException(
                     $"Index '{index.Name}' spans {index.Columns.Count} columns; an index, and a key built on one, can span at most {format.IndexDataMaxColumns}.");
             foreach (string column in index.Columns)
-                if (!columnByName.ContainsKey(column))
+                if (!columns.Any(c => names.Equals(c.Name, column)))
                     throw new NotSupportedException($"Index '{index.Name}' refers to unknown column '{column}'.");
             ValidateUsageMapPointer(index.UsageMapRow, index.UsageMapPage, $"index '{index.Name}'", allowNull: true);
         }
@@ -1085,13 +1080,11 @@ public sealed class TableDefinition : Page
     /// <summary>Writes the index structures and returns the offset just past them (the definition end).</summary>
     private static int WriteIndexes(byte[] page, JetFormatBase format, IEqualityComparer<string> names, List<ColumnDef> columns, IReadOnlyList<IndexSpec> indexes, IReadOnlyList<LogicalIndexSpec> logical, IReadOnlyList<LongValueColumnSpec> longValueColumns, int dataBlockStart)
     {
-        var columnIdByName = columns.ToDictionary(c => c.Name, c => c.ColumnId, names);
-
         // 1. Index-data blocks: columns, root page, unique flag.
         for (int i = 0; i < indexes.Count; i++)
         {
             IndexSpec index = indexes[i];
-            BuildDataBlock(format, [.. index.Columns.Select(c => (columnIdByName[c], Ascending: true))],
+            BuildDataBlock(format, [.. index.Columns.Select(n => (columns.First(c => names.Equals(c.Name, n)).ColumnId, Ascending: true))],
                 index.RootPage, index.UsageMapRow, index.UsageMapPage,
                 index.IsUnique, ignoreNulls: false, required: index.IsPrimaryKey, complexColumn: false)
                 .CopyTo(page, dataBlockStart + i * format.IndexDataBlockSize);

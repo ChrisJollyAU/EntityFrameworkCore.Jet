@@ -364,17 +364,8 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             var (parsed, kind) = ParsedStored(rule.Expression, rule.ImpliedColumn);
             // A rule naming a column the table no longer has — renamed under it, which leaves its text as written — is
             // refused before it is evaluated, whatever the row holds (verified vs ACE, for a field's rule and a table's).
-            if (kind == ExpressionEvaluator.Stored.RowOnly)
-            {
-                string? missing = null;
-                _ = Planning.ColumnPruning.Walk(parsed, node =>
-                {
-                    if (missing is null && node is ColumnReference { Table: null } reference && definition.FindColumn(reference.Column) is null)
-                        missing = reference.Column;
-                    return missing is null;
-                });
-                if (missing is not null) throw new InvalidOperationException($"Could not find field '{missing}'.");
-            }
+            if (kind == ExpressionEvaluator.Stored.RowOnly && MissingColumn(definition, parsed) is { } missing)
+                throw new InvalidOperationException($"Could not find field '{missing}'.");
             object? holds;
             try
             {
@@ -423,6 +414,19 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
                 LibRed.Storage.Types.DateTimeProjection.RowValue)
             : (written.Table.GetRow(id, written.Table.DecodeOnly([column.Index]))
                 ?? throw new InvalidOperationException($"Row {id} of '{written.Table.Name}' vanished while it was being checked."))[column.Index];
+
+    /// <summary>The first column a rule names that the table does not have, or null.</summary>
+    private static string? MissingColumn(TableDefinition definition, Expression rule)
+    {
+        string? missing = null;
+        _ = Planning.ColumnPruning.Walk(rule, node =>
+        {
+            if (missing is null && node is ColumnReference { Table: null } reference && definition.FindColumn(reference.Column) is null)
+                missing = reference.Column;
+            return missing is null;
+        });
+        return missing;
+    }
 
     /// <summary>A CHECK's or a validation rule's text parsed, and which rules ACE compares in it by
     /// (<see cref="ExpressionEvaluator.Stored"/>): one holding a subquery is a query's, one without works out as a
@@ -1128,8 +1132,33 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             CheckDefault(spec.Type, spec.Name, column.Default);
         if (!_database.AddColumn(table, spec, column.Default))
             throw new InvalidOperationException($"ALTER TABLE '{table}' ADD COLUMN '{column.Name}': the column already exists.");
+        if (spec.CalculatedExpression is not null) EnforceRulesOnExistingRows(_database.OpenTable(table));
         AddColumnKeys(table, column.Name, column.PrimaryKey, add.PrimaryKeyName, add.Unique, add.References);
         return 0;
+    }
+
+    /// <summary>Holds the rows a calculated column was just added to and computed for to the table's ValidationRule and
+    /// CHECKs, as ACE does, in its words — but to no column's rule, nor to a ValidationRule naming a column the table no
+    /// longer has (all verified). What it throws fails the statement, which takes the column back out.</summary>
+    private void EnforceRulesOnExistingRows(Table table)
+    {
+        TableDefinition definition = table.Definition;
+        bool ruled = definition.ValidationRule is { } rule
+            && MissingColumn(definition, ParsedStored(rule.TrimEnd('\0'), null).Parsed) is null;
+        if (!ruled && definition.CheckConstraints.Count == 0) return;
+        foreach ((RowId id, object?[] values) in table.Rows().WithIds())
+        {
+            var written = new WrittenRow(table, id, new HashSet<int>());
+            try
+            {
+                if (ruled) EnforceValidationRules(definition, values, [], cascaded: false, written);
+                EnforceCheckConstraints(definition, values, cascaded: false, written);
+            }
+            catch (InvalidOperationException e)
+            {
+                throw new InvalidOperationException("Cannot change a rule while the rules for this table are in use.", e);
+            }
+        }
     }
 
     /// <summary>

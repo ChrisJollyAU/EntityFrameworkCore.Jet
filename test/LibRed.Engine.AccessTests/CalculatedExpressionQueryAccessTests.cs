@@ -66,6 +66,10 @@ public class CalculatedExpressionQueryAccessTests(ITestOutputHelper output) : Ac
         "[YN]", "Str([YN])", "Len([YN])", "UCase([YN])", "Asc([YN])", "[YN] = '-1'", "-[YN]", "IIf([YN],'y','n')",
         // Case by ACE's own table (VbaValueQueryAccessTests asks the letters ACE leaves as they are).
         "UCase([A])", "LCase([A])",
+        // The longest count is 1073741823, and Mid's start may be one more; a Null character is Null whatever the count.
+        "Left([A],1073741823)", "Left([A],1073741824)", "Right([A],1073741823)", "Right([A],1073741824)",
+        "Mid([A],1,1073741823)", "Mid([A],1,1073741824)", "Mid([A],1073741824,1)", "Mid([A],1073741825,1)",
+        "Len(Space(1073741824))", "Len(String(1073741824,'a'))", "String(1073741824,[A])", "String(-1,[A])",
     ];
 
     // Each row on its own, so one row's error hides no other, its value written out as text so a Variant compares by
