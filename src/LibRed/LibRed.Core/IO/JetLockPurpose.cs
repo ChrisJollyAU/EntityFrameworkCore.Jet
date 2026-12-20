@@ -11,11 +11,10 @@ internal sealed class JetLockPurpose
 {
     // ACE's retry of a refused lock: 21 attempts in all, about 108 ms apart (measured, locking.md §4.1) — a long-value
     // read's too, each read of the value making one such round (measured: a DAO field read, a predicate's read).
-    // A table's read byte refused — another user changing its design — is retried two rounds, about 4.4 s, when the
-    // statement opens the table for reading (a SELECT, an UPDATE, a DELETE), and one when it opens it for writing (an
-    // INSERT) (measured: 42 attempts and 21).
+    // A table's read byte refused — another user changing its design — is retried one round: LibRed opens a table once,
+    // by its owner's decision, where ACE opens the table a SELECT, an UPDATE or a DELETE reads twice and so makes two
+    // rounds, about 4.4 s (measured: 42 attempts, and 21 for an INSERT, which opens its table once).
     private const int LockAttempts = JetEngineSettings.LockRetry + 1;
-    private const int TableReadAttempts = 2 * LockAttempts;
 
     /// <summary>A page about to be written: region 2, exclusive; refused with 3218.</summary>
     public static readonly JetLockPurpose PageWrite =
@@ -48,10 +47,15 @@ internal sealed class JetLockPurpose
     /// <remarks>Its read byte is a table opened for writing's (<see cref="Table"/>).</remarks>
     public static readonly JetLockPurpose TableDelete = new(TableUse.Delete);
 
+    /// <summary>The whole table-read range a <c>DELETE</c> with no <c>WHERE</c> takes to empty its table
+    /// (<see cref="TableUse.Empty"/>): refused after one round of retries, nothing is raised and the statement deletes
+    /// row by row instead (measured: beside another user's open reader ACE's waits about 2.2 s, then opens the table as
+    /// any <c>DELETE</c> does and succeeds).</summary>
+    public static readonly JetLockPurpose TableEmpty = new(TableUse.Empty);
+
     /// <summary>The read byte of a table a statement opens for reading — a query's, an <c>UPDATE</c>'s or a
-    /// <c>DELETE</c>'s tables, which ACE opens twice: region 4, shared; refused with 3008 naming the table after two
-    /// rounds of retries. A read outside every statement opens its table once, as a recordset's open does, and takes
-    /// the byte on a recordset's terms (<see cref="Table"/>).</summary>
+    /// <c>DELETE</c>'s tables: region 4, shared; refused with 3008 naming the table after one round of retries (ACE,
+    /// which opens such a table twice, makes two).</summary>
     public static readonly JetLockPurpose TableRead = new(TableUse.Read);
 
     /// <summary>The read byte of a table a child row's check looks its parent up in: region 4, shared; refused with
@@ -137,14 +141,13 @@ internal sealed class JetLockPurpose
     public static readonly JetLockPurpose RowPlacement = new(exclusive: true, 1, refusal: null);
 
     // The terms of a table's locks, by the lock and the statement's use of the table (TableTerms; measured, locking.md
-    // §7). The read byte (region 4) of a table opened for reading: two rounds, 3008. Of one opened for writing, and of
-    // one a child row's parent is looked up in: one round, 3008. Its deny-write lock (region 6) and table-write byte
+    // §7). The read byte (region 4), of a table opened for reading, of one opened for writing and of one a child row's
+    // parent is looked up in: one round, 3008. Its deny-write lock (region 6) and table-write byte
     // (region 5), which ACE reports a refusal of by what opens the table: an UPDATE's 3073 and a DELETE's 3086 — the
     // texts of PageChannel.RefuseIfReadOnly — an INSERT's 3211 for the deny-write lock and 3008 for the table-write
     // byte, and a recordset's and a parent row's child table's 3009 for the deny-write lock and 3008 for the
     // table-write byte, each after one round. A design lock: one round, 3211.
-    private static readonly JetLockPurpose ReadByteOpenedForReading = new(TableReadAttempts, OpenedExclusively);
-    private static readonly JetLockPurpose ReadByteOpenedForWriting = new(LockAttempts, OpenedExclusively);
+    private static readonly JetLockPurpose ReadByte = new(LockAttempts, OpenedExclusively);
     private static readonly JetLockPurpose UpdateTarget =
         new(LockAttempts, static _ => PageChannel.CannotWriteMessage(ReadOnlyWrite.Row));
     private static readonly JetLockPurpose DeleteTarget =
@@ -154,6 +157,7 @@ internal sealed class JetLockPurpose
         new(LockAttempts, static table => JetUserRegistration.TableCannotBeLockedMessage(Named(table)));
     private static readonly JetLockPurpose InUse =
         new(LockAttempts, static table => JetUserRegistration.TableInUseMessage(Named(table)));
+    private static readonly JetLockPurpose EmptiedOrLeft = new(LockAttempts, refusal: null);
 
     // Terms: the attempts, and the message of the refusal (null: no exception). A page lock's purpose is its terms, and
     // says which lock of the page write/read region they are measured for: the exclusive one, or the shared byte. A
@@ -186,6 +190,7 @@ internal sealed class JetLockPurpose
         TableUse.Update => TableUpdate,
         TableUse.Delete => TableDelete,
         TableUse.Children => TableChildren,
+        TableUse.Empty => TableEmpty,
         _ => Table,
     };
 
@@ -215,10 +220,10 @@ internal sealed class JetLockPurpose
     // table-read region exclusively. A table's use takes no other lock, and has terms for none.
     private static JetLockPurpose TableTerms(TableUse use, JetLockRegion region, bool exclusive) => (use, region, exclusive) switch
     {
-        (TableUse.Read, JetLockRegion.TableRead, false) => ReadByteOpenedForReading,
-        (TableUse.Insert or TableUse.Update or TableUse.Delete or TableUse.Write or TableUse.Reference or TableUse.Children,
-            JetLockRegion.TableRead, false) => ReadByteOpenedForWriting,
+        (TableUse.Read or TableUse.Insert or TableUse.Update or TableUse.Delete or TableUse.Write or TableUse.Reference
+            or TableUse.Children, JetLockRegion.TableRead, false) => ReadByte,
         (TableUse.Write, JetLockRegion.TableRead, true) => InUse,
+        (TableUse.Empty, JetLockRegion.TableRead, true) => EmptiedOrLeft,
         (TableUse.Write or TableUse.Children, JetLockRegion.TableDenyWrite, true) => OpenedDenyWrite,
         (TableUse.Write or TableUse.Children, JetLockRegion.TableWrite, false) => WriteByteOpenedExclusively,
         (TableUse.Update, JetLockRegion.TableDenyWrite, true) or (TableUse.Update, JetLockRegion.TableWrite, false) =>

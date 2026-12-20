@@ -69,6 +69,11 @@ internal sealed class LockLedger(JetUserRegistration? user)
     /// <summary>The running statement's own locks: its table bytes and its long-value bytes.</summary>
     public LockOwner Statement { get; } = new();
 
+    /// <summary>The locks a statement on its own has let go though its batch is still to be written, in the order it let
+    /// them go: they wait for the batch, ahead of the bytes the statement holds to its end and of the pages it still
+    /// holds (<see cref="PageChannel.LetGo"/>, locking.md §8.9).</summary>
+    public LockOwner LetGoEarly { get; } = new();
+
     /// <summary>The open transaction's table locks and referenced keys' bytes, to its end.</summary>
     public LockOwner Transaction { get; } = new();
 
@@ -173,6 +178,19 @@ internal sealed class LockLedger(JetUserRegistration? user)
                 DetachOne(hold);
                 Attach(hold, to, before: null);
             }
+    }
+
+    /// <summary>Hands the holds a level took — <paramref name="owner"/>'s from its <paramref name="from"/>th on — over to
+    /// <paramref name="to"/>, as its newest, one at a time from the newest: so that they lie there the other way round
+    /// (measured, locking.md §8.9). No lock call.</summary>
+    public void HandOver(LockOwner owner, int from, LockOwner to)
+    {
+        lock (_gate)
+        {
+            Hold[] level = [.. owner.Holds.Skip(from)];
+            foreach (Hold hold in level) DetachOne(hold);
+            for (int i = level.Length - 1; i >= 0; i--) Attach(level[i], to, before: null);
+        }
     }
 
     /// <summary>Takes every hold of <paramref name="owner"/> that <paramref name="which"/> selects (all, without one) out of

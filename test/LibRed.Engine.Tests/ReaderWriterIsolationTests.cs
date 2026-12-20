@@ -371,11 +371,12 @@ public class ReaderWriterIsolationTests
             {
                 // Two Jet users: the ADD CONSTRAINT holds both tables until it commits, as ACE's does, and the other
                 // connection's UPDATE is refused its read byte on Parents with 3008 — after about 4.4 s in ACE, this
-                // sequence on these tables (measured).
+                // sequence on these tables (measured): the two rounds of the two opens ACE makes of a table it reads.
+                // LibRed opens a table once, by its owner's decision (2026-12-19), and is refused after one round.
                 var wait = System.Diagnostics.Stopwatch.StartNew();
                 var refused = Assert.Throws<InvalidOperationException>(() => parent.ExecuteNonQuery("UPDATE Parents SET Id = 5 WHERE Id = 1"));
                 Assert.Equal(OpenedExclusively("Parents"), refused.Message);
-                Assert.InRange(wait.ElapsedMilliseconds, 3900, 12_000);
+                Assert.InRange(wait.ElapsedMilliseconds, 1900, 3800);
                 child.ExecuteNonQuery("COMMIT");
                 Assert.Single(childDb.Catalog.ForeignKeysOf("Children"));
                 return;

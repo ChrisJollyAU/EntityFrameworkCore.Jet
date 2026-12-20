@@ -63,10 +63,10 @@ internal sealed class ConnectionLocks(PageChannel channel, LockLedger ledger, bo
     /// read only by one that lasts, an enumeration, not by the read of one row (<see cref="Table.LockForRead"/>). A read-only
     /// channel takes its read locks, and those of the target of an <c>INSERT</c>, <c>UPDATE</c> or <c>DELETE</c>, which
     /// its caller then refuses (<see cref="Table.BeginUpdate"/>).</para>
-    /// <para>Refused, each lock is retried as ACE retries and then refused with ACE's error for the lock and what opens the
-    /// table (measured): the read byte with 3008 naming <paramref name="name"/>, after two rounds when a statement opens the
-    /// table for reading and one when the table is opened once — for writing, or by a read outside every statement, as a
-    /// recordset's open; the deny-write lock and the table-write byte after one round, an <c>UPDATE</c>'s with 3073 and a
+    /// <para>Refused, each lock is retried one round and then refused with ACE's error for the lock and what opens the
+    /// table (measured): the read byte with 3008 naming <paramref name="name"/> — ACE makes two rounds of it for a table a
+    /// statement opens for reading, which it opens twice; LibRed opens every table once, by its owner's decision; the
+    /// deny-write lock and the table-write byte after one round, an <c>UPDATE</c>'s with 3073 and a
     /// <c>DELETE</c>'s with 3086 — an <c>INSERT</c>'s with 3211 for the deny-write lock and 3008 for the table-write byte,
     /// a write through the Core API's (a recordset's) with 3009 and 3008, and a parent row's child table's with those two
     /// and an empty name; a design lock with 3211. Under a read byte newly taken the table's definition page is read from
@@ -101,14 +101,23 @@ internal sealed class ConnectionLocks(PageChannel channel, LockLedger ledger, bo
             return true;
         }
 
+        // A subquery's table is read as any other, and remembered for the order the statement's sources are closed in.
+        if (use == TableUse.Subquery)
+        {
+            _openedForSubquery.Add(tdefPage);
+            use = TableUse.Read;
+        }
         // A read-only user opens the target of its INSERT, UPDATE or DELETE as a read-write user does, and the statement
         // fails once it has (measured); nothing else of a read-only channel writes.
         if (readOnly && use is not (TableUse.Read or TableUse.Insert or TableUse.Update or TableUse.Delete)) return false;
         // A table the open transaction holds the design lock of is its own: its later statements take no lock of it, to
         // read it or to write it, as ACE's take none (measured).
         if (use != TableUse.Design && ledger.Holds(ledger.Transaction, new(JetLockRegion.TableRead, tdefPage, true))) return true;
-        bool write = use is not (TableUse.Read or TableUse.Design);
-        if (use == TableUse.Update && channel.InTransaction) _updates = true;
+        // A table the open transaction has open already is not emptied: the statement deletes from it row by row.
+        if (use == TableUse.Empty && ledger.Snapshot(ledger.Transaction).Any(held => held.Page == tdefPage && held.Region != JetLockRegion.WriteRead))
+            return false;
+        bool write = use is not (TableUse.Read or TableUse.Design or TableUse.Empty);
+        bool whole = use is TableUse.Design or TableUse.Empty;   // the table-read region's whole range
         bool inStatement = channel.Statement is not null;
         bool statement = inStatement && (!channel.InTransaction || use == TableUse.Read);
         bool callers = !inStatement && use == TableUse.Read;
@@ -128,27 +137,39 @@ internal sealed class ConnectionLocks(PageChannel channel, LockLedger ledger, bo
 
         var added = new List<Hold>(2);
         bool took = false;
-        // A read outside every statement opens the table once, as a read-only recordset's open does, where a statement opens
-        // a table it reads twice: its read byte is retried the one round of a recordset's (measured). A parent row's child
-        // table is refused with its name empty (measured).
-        JetLockPurpose purpose = JetLockPurpose.ForTable(callers ? TableUse.Write : use);
+        // A parent row's child table is refused with its name empty (measured).
+        JetLockPurpose purpose = JetLockPurpose.ForTable(use);
         string named = use == TableUse.Children ? "" : name;
         if (write && use != TableUse.Children) _openedForChildren.Remove(tdefPage);
         try
         {
-            if (callers || !Holds(JetLockRegion.TableRead, use == TableUse.Design))
+            if (callers || !Holds(JetLockRegion.TableRead, whole))
             {
                 // A table the statement itself opened to read before changing its design is in use too: ACE's design lock is
-                // always its first lock of the table, the single range, never an upgrade of a read byte (measured).
+                // always its first lock of the table, the single range, never an upgrade of a read byte (measured). One to
+                // empty that the connection has in use is left as it is, for the statement to delete row by row; the read
+                // byte the statement itself opened it with is let go first, as ACE lets its own go before it asks for
+                // the range (measured), and taken again by the DELETE's own open should the range be refused.
                 if (use == TableUse.Design
                     && (InUseByThisConnection(tdefPage) || ledger.Holds(ledger.Statement, new(JetLockRegion.TableRead, tdefPage, false))))
                     throw new InvalidOperationException(JetUserRegistration.TableInUseMessage(name));
-                if (ledger.Take(owner, JetLockRegion.TableRead, tdefPage, use == TableUse.Design, purpose, out bool newly, named)
+                if (use == TableUse.Empty)
+                {
+                    if (InUseByThisConnection(tdefPage)) return false;
+                    ledger.Release(ledger.Statement, new(JetLockRegion.TableRead, tdefPage, false));
+                }
+                // A table the statement has open for reading and now opens for writing is one open: its read byte is the
+                // transaction's from here on, and goes with the write byte, before it, as ACE closes a table (measured).
+                if (owner == ledger.Transaction && !whole
+                    && ledger.Find(ledger.Statement, new(JetLockRegion.TableRead, tdefPage, false)) is { } open)
+                    ledger.Move(open, owner);
+                else if (ledger.Take(owner, JetLockRegion.TableRead, tdefPage, whole, purpose, out bool newly, named)
                     is { } read)
                 {
                     added.Add(read);
                     took |= newly;
                 }
+                else if (use == TableUse.Empty) return false;   // refused: the table is deleted from row by row
             }
             if (write && !Holds(JetLockRegion.TableWrite, exclusive: false))
             {
@@ -309,8 +330,20 @@ internal sealed class ConnectionLocks(PageChannel channel, LockLedger ledger, bo
     /// which ACE writes inside the statement, the long-value byte it took let go right after its batch (measured).</summary>
     internal void StatementEnded(bool later)
     {
-        ledger.ReleaseAll(ledger.Statement, newestFirst: true, hold => !later || IsTable(hold));
-        UnlockLater(ledger.Detach(ledger.Statement));
+        LetGoNow(later);
+        ledger.ReleaseAll(ledger.Statement, newestFirst: true);   // its tables
+        _openedForSubquery.Clear();
+    }
+
+    /// <summary>Lets go of what the running statement has let go and then of the long-value bytes it still holds, each
+    /// in the order it came: with the connection's waiting batch (<paramref name="later"/>), or now — a statement on
+    /// its own written inside the statement lets them go so ahead of the pages it wrote, as ACE's design change lets
+    /// page 1 and then its long-value byte go before the pages of its batch (measured, locking.md §8.9).</summary>
+    internal void LetGoNow(bool later)
+    {
+        Hold[] waiting = [.. ledger.Detach(ledger.LetGoEarly), .. ledger.Detach(ledger.Statement, hold => !IsTable(hold))];
+        if (!later) ledger.Release(waiting);
+        else foreach (Hold hold in waiting) channel.UnlockLater(hold);
     }
 
     // A table's lock, rather than a page's byte — a long value's, a referenced key's.
@@ -321,12 +354,11 @@ internal sealed class ConnectionLocks(PageChannel channel, LockLedger ledger, bo
     /// the read byte of, which stays with that result and goes after its read byte as the result lets go: ACE keeps a table a
     /// transaction wrote open for writing until the reader of it is closed, after a <c>COMMIT</c> and after the
     /// <c>ROLLBACK</c> of a transaction begun with the reader open alike (measured).</summary>
-    /// <param name="keysLater">The referenced keys' bytes go with the connection's waiting batch
-    /// (<see cref="PageChannel.UnlockLater"/>) rather than now: those of a statement on its own whose batch waits to be
-    /// written, as ACE lets them go (measured, locking.md §5).</param>
-    internal void TransactionEnded(bool keysLater = false)
+    /// <param name="keysTo">The owner the referenced keys' bytes are handed to rather than let go now: the one whose locks
+    /// go with the connection's waiting batch, for a statement on its own whose batch waits to be written, as ACE lets
+    /// them go (measured, locking.md §5).</param>
+    internal void TransactionEnded(LockOwner? keysTo = null)
     {
-        _updates = false;
         lock (_heldTableLocks)
         {
             foreach (HeldLock written in ledger.Snapshot(ledger.Transaction))
@@ -346,20 +378,52 @@ internal sealed class ConnectionLocks(PageChannel channel, LockLedger ledger, bo
             foreach (OpenResult result in _heldTableLocks)
                 if (result.OpenedAtDepth > 0) result.OpenedAtDepth = 0;
         }
-        // The referenced keys' bytes first, the newest first, then the table locks, the newest first: ACE's COMMIT lets go of
-        // its shared page bytes after the pages it wrote and before any table lock (measured).
-        if (keysLater) UnlockLater(ledger.Detach(ledger.Transaction, hold => !IsTable(hold)));
-        else ledger.ReleaseAll(ledger.Transaction, newestFirst: true, hold => !IsTable(hold));
-        ledger.ReleaseAll(ledger.Transaction, newestFirst: true);
+        // The referenced keys' bytes first, the newest first, then the tables, the newest first, each closed read byte
+        // first and then write byte: ACE's COMMIT lets go of its shared page bytes after the pages it wrote and before any
+        // table lock, and closes a table so (measured, locking.md §8.9).
+        KeysLetGo(keysTo);
+        CloseTables(from: 0);
         _openedForChildren.Clear();
     }
 
-    // Whether the open transaction has opened a table as an UPDATE's target (Updates).
-    private bool _updates;
+    /// <summary>Lets go of the open transaction's referenced keys' bytes, the newest first, or hands them to
+    /// <paramref name="to"/> to wait with its batch (<see cref="TransactionEnded"/>): ahead of its tables, and for a
+    /// statement that failed ahead of the definition page whose counts it keeps (measured, locking.md §8.5).</summary>
+    internal void KeysLetGo(LockOwner? to)
+    {
+        if (to is not null) ledger.MoveAll(ledger.Transaction, to, hold => !IsTable(hold));
+        else ledger.ReleaseAll(ledger.Transaction, newestFirst: true, hold => !IsTable(hold));
+    }
 
-    /// <summary>Whether the open transaction has opened a table as an <c>UPDATE</c>'s target: the statement on its own whose
-    /// transaction it is, is an <c>UPDATE</c>.</summary>
-    internal bool Updates => _updates;
+    /// <summary>How many table and referenced-key locks the open transaction holds (<see cref="CloseTables"/>).</summary>
+    internal int TransactionLocks => ledger.Count(ledger.Transaction);
+
+    /// <summary>Closes the tables the open transaction has opened since it held <paramref name="from"/> locks
+    /// (<see cref="TransactionLocks"/>), but for <paramref name="but"/>: the newest first, each its read byte and then its write
+    /// byte, as ACE closes a table (measured, locking.md §8.9). The referenced keys' bytes among them stay.</summary>
+    /// <remarks>A statement on its own closes so the child tables it looked in, and what it read its rows from, before
+    /// it locks its own table's definition page to count — an <c>UPDATE</c> those of each row as the row ends — where a
+    /// transaction keeps them open to its end (measured, locking.md §6.4).</remarks>
+    internal void CloseTables(int from, int but = -1)
+    {
+        int index = 0;
+        Hold[] opened = ledger.Detach(ledger.Transaction, hold => index++ >= from && IsTable(hold) && hold.Lock.Page != but);
+        foreach (int table in opened.Select(hold => hold.Lock.Page).Reverse().Distinct().ToArray())
+            ledger.Release([.. opened.Where(hold => hold.Lock.Page == table).Reverse()
+                .OrderBy(hold => hold.Lock.Region == JetLockRegion.TableRead ? 0 : 1)]);
+    }
+
+    // The tables the running statement opened for a subquery (TableUse.Subquery).
+    private readonly HashSet<int> _openedForSubquery = [];
+
+    /// <summary>Closes the tables the running statement read its rows from, in the order it opened them, and then those
+    /// its subqueries read, as ACE's <c>INSERT … SELECT</c> closes its sources before it counts the rows it added
+    /// (measured, locking.md §8.9).</summary>
+    internal void CloseSources()
+    {
+        ledger.ReleaseAll(ledger.Statement, newestFirst: false, hold => IsTable(hold) && !_openedForSubquery.Contains(hold.Lock.Page));
+        ledger.ReleaseAll(ledger.Statement, newestFirst: false, IsTable);
+    }
 
     /// <summary>The transaction's frame at <paramref name="depth"/> — 1 the transaction itself — has been rolled back, with
     /// every frame inside it: each result handed back inside it is closed, its locks let go, and its reading fails from then
@@ -495,8 +559,15 @@ internal sealed class ConnectionLocks(PageChannel channel, LockLedger ledger, bo
             ledger.Release(ledger.Momentary, new(JetLockRegion.WriteRead, page, false));
             return;
         }
-        if (ledger.Find(ledger.Momentary, new(JetLockRegion.WriteRead, page, true)) is { } upgrade) channel.UnlockLater(upgrade);
-        if (ledger.Find(ledger.Momentary, new(JetLockRegion.WriteRead, page, false)) is { } shared) channel.UnlockLater(shared);
+        // A statement's writer lets the lock go among those the statement has let go: the exclusive lock and then the
+        // byte under it take their place there now, as ACE lets a chain go once it is given back, after page 1
+        // (measured, locking.md §8.9).
+        // Every holder the owner has of each goes: the value was read under the byte besides, as it was given back.
+        LockOwner owner = channel.Statement is null ? ledger.Momentary : ledger.Statement;
+        foreach (bool exclusively in (ReadOnlySpan<bool>)[true, false])
+            foreach (Hold hold in ledger.Detach(owner, held => held.Lock == new HeldLock(JetLockRegion.WriteRead, page, exclusively)))
+                if (owner == ledger.Momentary) channel.UnlockLater(hold);
+                else ledger.Move(hold, ledger.LetGoEarly);
     }
 
     /// <summary>Takes this user's lock on <paramref name="page"/> in the page write/read region for something other than
@@ -580,6 +651,14 @@ internal enum TableUse
     Delete,
     /// <summary>Changes its design, creates it or drops it.</summary>
     Design,
+    /// <summary>Reads its rows for a subquery of the statement (<see cref="JetDatabase.OpenSubquerySource"/>): locked
+    /// as a table read is, and closed after the tables the statement read its rows from
+    /// (<see cref="ConnectionLocks.CloseSources"/>).</summary>
+    Subquery,
+    /// <summary>Empties it, as a <c>DELETE</c> with no <c>WHERE</c> does (<see cref="Table.BeginEmptying"/>): the whole
+    /// table-read range, as a design change takes it, and no write lock — refused, nothing is raised and nothing taken,
+    /// and the statement deletes row by row (measured).</summary>
+    Empty,
 }
 
 /// <summary>A result whose rows are read after it is handed back: a statement's result, from its hand-back

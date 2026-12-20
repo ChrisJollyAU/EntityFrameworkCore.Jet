@@ -71,9 +71,10 @@ public sealed class QueryEngine
             return ResultSet.Empty;
         }
         var executor = new QueryExecutor(_database, parameters, _session);
-        return bound.Statement is SystemVariableSelectStatement sysSelect
-            ? executor.ExecuteSystemVariableSelect(sysSelect)
-            : executor.ExecuteQuery(PlanWithIndexes(bound));
+        if (bound.Statement is SystemVariableSelectStatement sysSelect) return executor.ExecuteSystemVariableSelect(sysSelect);
+        // From the statement as written: the plan may have made a join of a subquery.
+        executor.OpenSubquerySources(bound.Statement);
+        return executor.ExecuteQuery(PlanWithIndexes(bound));
     }
 
     /// <summary>
@@ -210,8 +211,9 @@ public sealed class QueryEngine
             case SelectStatement { Into: not null }:
                 return ExecuteWritingStatement(statement, parameters);
             case SelectStatement or SetOperationStatement or TransformStatement:
-                return new CommandResult(
-                    new QueryExecutor(_database, parameters, _session).ExecuteQuery(PlanWithIndexes(new BoundStatement(statement))), -1);
+                var executor = new QueryExecutor(_database, parameters, _session);
+                executor.OpenSubquerySources(statement);   // from the statement as written (ExecuteQuery)
+                return new CommandResult(executor.ExecuteQuery(PlanWithIndexes(new BoundStatement(statement))), -1);
             case TransactionControlStatement txnControl:
                 // Transaction control manages the transaction itself — it must NOT go through the implicit
                 // per-statement wrap below (which would open/commit a transaction around it).

@@ -437,6 +437,12 @@ parser: the lexer/parser are pre-generated and committed under `LibRed.Sql/Gramm
 >   `*.AccessTests` projects. ACE's deferred write comes about 510 ms after a statement only when that statement
 >   begins a second or more after ACE's previous deferred write; begun sooner, ACE may hold it, locks and all,
 >   until its next statement — a test that waits on ACE's write keeps ACE's statements 1.5 s apart.
+> - **The order of the calls** is held to ACE's by `LockOrderParityAccessTests` (`LibRed.Engine.AccessTests`): each
+>   scenario runs through ACE and through LibRed with the recorder of `tools/JetLockScenario/AceCallTrace.cs`
+>   hooked in, and their lock, unlock and write calls are compared line by line (`locking.md` §8.9 is the model).
+>   A scenario takes about 25 s and there are over a hundred: run the ones a change touches, with
+>   `--filter "FullyQualifiedName~LockOrderParityAccessTests&DisplayName~<scenario>"`. Two runs of unlocks are
+>   compared as sets, by the owner's decision: the tables a join `UPDATE` closes, and the tables a `COMMIT` closes.
 >
 > See `src/LibRed/README.md` for the full statement of what is and isn't safe before designing anything concurrent
 > on top of it.

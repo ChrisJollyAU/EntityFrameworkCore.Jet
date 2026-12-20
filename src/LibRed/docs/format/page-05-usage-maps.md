@@ -97,7 +97,9 @@ free = row 1); an index's map spills the same way rather than being squeezed in.
 >   its free bit is set when the row's space is reclaimed — otherwise the space is there and nothing looks at
 >   it. Verified vs ACE: deleting a row from the **first** of many data pages (full, so its bit had been
 >   cleared as the fill moved on) writes the map holder as well as the data page, and LibRed writes the same
->   pages with the same bytes.
+>   pages with the same bytes. The bit of a **relocated** row is that of the page the row was moved to, where its
+>   bytes lay; the page of its pointer gets none (verified, ACE 16: a row moved from page 429 to 536, deleted,
+>   leaves 536 marked and 429 not).
 > - **Inline map, grown in place.** LibRed writes the inline map with `startPage = 0` and an initially
 >   64-byte bitmap (pages 0–511). When an insert needs to mark a page **past** that window, LibRed grows
 >   the bitmap **record in place** — still type `0x00`, same `startPage` — extending it in **32-bit (4-byte)

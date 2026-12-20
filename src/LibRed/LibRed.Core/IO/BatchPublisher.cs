@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using LibRed.Formats;
+using LibRed.Pages;
 
 namespace LibRed.IO;
 
@@ -13,8 +15,12 @@ internal sealed class PageBatch
     // Read and written from the connection's thread while another thread may be writing the batch out.
     public readonly System.Collections.Concurrent.ConcurrentDictionary<int, object> Parsed = new();
     public readonly HashSet<int> New = [];
-    // The locks that go once the batch has been written: the write locks of its pages, and locks that only wait to be let
-    // go (BatchPublisher.UnlockLater).
+    // The last thing done to each page's rows (BatchPublisher.RowChange): what places it among the batch's writes.
+    public readonly Dictionary<int, int> RowChanges = [];
+    // The locks that go once the batch has been written: first those that only wait to be let go
+    // (BatchPublisher.UnlockLater), in the order they came to wait; then the write locks of its pages and the keys'
+    // bytes, the newest first (measured, locking.md §8.9).
+    public readonly LockOwner Later = new();
     public readonly LockOwner Holds = new();
     // The logical page count with the batch's pages: one past the highest page it appends.
     public int PageCount;
@@ -36,6 +42,7 @@ internal sealed class PageBatch
                 if (later.New.Contains(page)) New.Add(page);
             }
             else Images[page] = image;
+            if (later.RowChanges[page] != 0 || !RowChanges.ContainsKey(page)) RowChanges[page] = later.RowChanges[page];
             if (later.Parsed.TryGetValue(page, out object? parsed)) Parsed[page] = parsed;
             else Parsed.TryRemove(page, out _);
         }
@@ -220,7 +227,7 @@ internal sealed class BatchPublisher
                 Wait(waiting);
                 _waiting = waiting;
             }
-            _ledger.Move(hold, waiting.Holds);
+            _ledger.Move(hold, waiting.Later);
         }
     }
 
@@ -273,7 +280,11 @@ internal sealed class BatchPublisher
                 _cache.WaitsNoLonger(_channel);
                 lock (_flushGate) _waitingTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             }
-            holds = _ledger.Detach(waiting.Holds);
+            // The locks that only waited, in the order they came; then the batch's own, the newest first, as ACE lets
+            // them go (measured, locking.md §8.9).
+            Hold[] pages = _ledger.Detach(waiting.Holds);
+            Array.Reverse(pages);
+            holds = [.. _ledger.Detach(waiting.Later), .. pages];
         }
         Interlocked.Increment(ref _waitingGeneration);
         _ledger.Release(holds);
@@ -308,6 +319,44 @@ internal sealed class BatchPublisher
         WriteWaitingUntold();
     }
 
+    /// <summary>Where ACE writes an existing page among a batch's (measured, locking.md §8.1), by the last thing done to
+    /// its rows (<see cref="RowChange"/>): a long-value page that gained a value, then a table's data page that gained a
+    /// row, then every page that is none of the others, then a table's data page that lost a row, then an index page,
+    /// and last a long-value page changed in any way but by gaining a value. The pages of one place go in page
+    /// order.</summary>
+    private int WritePlace(PageBatch batch, int page)
+    {
+        ReadOnlySpan<byte> image = batch.Images[page];
+        PageType type = PageHeader.ReadType(image);
+        if (type is PageType.IntermediateIndexPage or PageType.LeafIndexPage) return 4;
+        // A usage-map page is a data page of no table (owner 0): its records are not rows gained or lost.
+        if (type is not (PageType.DataPage or PageType.ReleasedDataPage)
+            || DataPage.ReadOwner(image, _channel.Format) is not (var owner and not 0))
+            return 2;
+        int change = batch.RowChanges[page];
+        if (owner == JetFormatBase.LongValuePageMarker) return change > 0 ? 0 : 5;
+        return change > 0 ? 1 : change < 0 ? 3 : 2;
+    }
+
+    /// <summary>What one write does to the rows of a data or long-value page, <paramref name="before"/> it and
+    /// <paramref name="after"/>: −1 when it loses a row — a slot becomes a deleted one: a row's own, the pointer of a
+    /// row moved out of its page, or the moved row itself, whose slot is a deleted one from the start and loses its
+    /// bytes; or the page is emptied — else 1 when it gains one, else 0. A write that does both loses: ACE writes a
+    /// value written again on its page as a page that lost one (measured).</summary>
+    internal static int RowChange(ReadOnlySpan<byte> before, ReadOnlySpan<byte> after, JetFormatBase format)
+    {
+        PageType type = PageHeader.ReadType(after);
+        if (type == PageType.ReleasedDataPage) return -1;
+        if (type != PageType.DataPage || PageHeader.ReadType(before) != PageType.DataPage) return 0;
+        int rows = DataPage.ReadRowCount(before, format);
+        for (int row = 0; row < rows && row < DataPage.ReadRowCount(after, format); row++)
+        {
+            RowSlotFlags now = DataPage.ReadSlot(after, format, row).Flags;
+            if (now.HasFlag(RowSlotFlags.Deleted) && now != DataPage.ReadSlot(before, format, row).Flags) return -1;
+        }
+        return DataPage.ReadRowCount(after, format) > rows ? 1 : 0;
+    }
+
     /// <summary>
     /// Writes one batch of page writes — a transaction's commit, a write outside one, or what waited to be written — as ACE
     /// does (locking.md §8.1), under the publish gate the caller holds. New pages go first — one byte written at the end of
@@ -330,10 +379,11 @@ internal sealed class BatchPublisher
     private bool PublishBatch(PageBatch batch, bool synchronous = false)
     {
         int pageSize = _channel.PageSize;
-        // New pages first, ascending, as ACE writes them (locking.md §8.1).
+        // New pages first, ascending, then the existing ones by what the batch does to each, as ACE writes them
+        // (locking.md §8.1).
         bool New(int p) => batch.New.Contains(p);
         int[] fresh = [.. batch.Images.Keys.Where(New).Order()];
-        int[] ordered = [.. fresh, .. batch.Images.Keys.Where(p => !New(p)).Order()];
+        int[] ordered = [.. fresh, .. batch.Images.Keys.Where(p => !New(p)).OrderBy(p => WritePlace(batch, p)).ThenBy(p => p)];
         int existing = ordered.Length - fresh.Length;
 
         ushort? counter = _commitSlot is null

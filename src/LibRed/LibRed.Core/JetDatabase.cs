@@ -822,6 +822,12 @@ public sealed class JetDatabase : IDisposable
     /// not come here and take none.</remarks>
     public Table OpenTable(string name) => OpenTableFor(name, TableUse.Read);
 
+    /// <summary>Opens the table <paramref name="name"/> names as one a subquery of the running statement reads, as
+    /// <see cref="OpenTable(string)"/> opens a table: ahead of the tables the statement's own FROM names, where ACE
+    /// opens it, and closed after them where the statement closes what it read its rows from (measured:
+    /// <see cref="IO.ConnectionLocks.CloseSources"/>).</summary>
+    public Table OpenSubquerySource(string name) => OpenTableFor(name, TableUse.Subquery);
+
     /// <summary>Opens the table <paramref name="name"/> names as one end of a relationship: the parent a row being
     /// written to the relationship's other table is checked against (<see cref="Table.Insert"/>'s and
     /// <see cref="Table.Update(RowId, object?[], IReadOnlySet{int}, Func{object?[], LogicalIndexDef, string?}?)"/>'s

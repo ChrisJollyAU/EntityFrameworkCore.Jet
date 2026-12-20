@@ -355,16 +355,69 @@ public class TableLockAccessTests
                 Assert.InRange(wait.ElapsedMilliseconds, 1900, 3800);
 
                 wait.Restart();
+                // One round: LibRed opens a table it reads once, by its owner's decision (2026-12-19), where ACE opens
+                // it twice and waits two.
                 refused = Assert.Throws<InvalidOperationException>(() => engine.ExecuteQuery("SELECT A FROM T").Rows.ToList());
                 wait.Stop();
                 Assert.Equal(OpenedExclusively("T"), refused.Message);
-                Assert.InRange(wait.ElapsedMilliseconds, 3900, 12_000);
+                Assert.InRange(wait.ElapsedMilliseconds, 1900, 3800);
 
                 transaction.Commit();
             }
 
             Assert.Equal(1, engine.ExecuteNonQuery("INSERT INTO T (Id, A) VALUES (3, 'row3')"));
             Assert.Equal(["Id", "A", "C"], engine.ExecuteQuery("SELECT * FROM T").ColumnNames);
+        }
+        finally { TemporaryDatabase.Delete(path); }
+    }
+
+    // A DELETE with no WHERE takes its table whole to empty it (locking.md §7.3). ACE 16, measured from its file
+    // calls beside another user's open reader of the table: it asks for the table-read region's whole range for one
+    // round of retries (about 2.2 s), is refused, and then opens the table as any DELETE does and deletes row by row —
+    // no error. LibRed beside ACE's open reader does the same.
+    [Fact]
+    public void A_DELETE_with_no_WHERE_beside_the_other_engines_open_reader_waits_one_round_and_then_deletes_row_by_row()
+    {
+        string path = TemporaryDatabase.CopyPath(Northwind, "libred-tablelock-ace-");
+        try
+        {
+            using JetDatabase database = JetDatabase.Open(path, readOnly: false);
+            var engine = new QueryEngine(database);
+            CreateRows(engine, 50);
+
+            using OleDbConnection ace = AceTestDatabase.Open(path);
+            Assert.Equal("row1", Value(ace, 1));
+            var wait = new Stopwatch();
+            using (IEnumerator<object?[]> rows = engine.ExecuteQuery("SELECT A FROM T ORDER BY Id").Rows.GetEnumerator())
+            {
+                for (int i = 0; i < 10; i++) Assert.True(rows.MoveNext());
+                wait.Start();
+                Exec(ace, "DELETE FROM T WHERE Id > 25");   // one that names its rows does not wait
+                Assert.InRange(wait.ElapsedMilliseconds, 0, 1000);
+                wait.Restart();
+                Exec(ace, "DELETE FROM T");
+                Assert.InRange(wait.ElapsedMilliseconds, 1900, 3800);
+            }
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => LibRedCount(engine, "T") == 0),
+                "LibRed still reads rows ACE deleted.");
+
+            for (int id = 1; id <= 50; id++) engine.ExecuteNonQuery($"INSERT INTO T (Id, A) VALUES ({id}, 'row{id}')");
+            LibRed.Core.Tests.TestDatabases.AwaitDeferredWrite(engine.Database);
+            Assert.True(TestDatabases.WaitUntil(TestDatabases.AceSees, () => Value(ace, 50) == "row50"),
+                "ACE does not read the rows LibRed added.");
+            using (OleDbCommand command = ace.CreateCommand())
+            {
+                command.CommandText = "SELECT A FROM T";
+                using OleDbDataReader reader = command.ExecuteReader();
+                Assert.True(reader.Read());
+                wait.Restart();
+                Assert.Equal(25, engine.ExecuteNonQuery("DELETE FROM T WHERE Id > 25"));
+                Assert.InRange(wait.ElapsedMilliseconds, 0, 1000);
+                wait.Restart();
+                Assert.Equal(25, engine.ExecuteNonQuery("DELETE FROM T"));
+                Assert.InRange(wait.ElapsedMilliseconds, 1900, 3800);
+            }
+            Assert.Equal(0, LibRedCount(engine, "T"));
         }
         finally { TemporaryDatabase.Delete(path); }
     }

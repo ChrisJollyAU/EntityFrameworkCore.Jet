@@ -18,7 +18,8 @@ namespace JetLockScenario;
 /// </remarks>
 internal static unsafe class AceCallTrace
 {
-    private readonly record struct Row(
+    /// <summary>One recorded call, as a Process Monitor row has it.</summary>
+    internal readonly record struct Row(
         long Time, long Elapsed, int Tid, string Operation, string Path, string Result, string Detail);
 
     private readonly record struct Patched(nint Slot, nint Original);
@@ -33,6 +34,9 @@ internal static unsafe class AceCallTrace
     private static StreamWriter? _writer;
     private static StreamWriter? _hookReport;
     private static Dictionary<string, nint>? _hooks;
+    private static Dictionary<string, nint>? _systemHooks;
+    private static nint _ntReadFile, _ntWriteFile, _ntLockFile, _ntUnlockFile, _ntCreateFile, _ntClose;
+    private static string _traceFile = "";
 
     /// <summary>Whether a trace file is open.</summary>
     public static bool Active => _writer is not null;
@@ -40,6 +44,21 @@ internal static unsafe class AceCallTrace
     /// <summary>Creates the trace file (and <c>&lt;file&gt;.hooks.txt</c>, the list of imports found and hooked).</summary>
     public static void Start(string traceFile)
     {
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        {
+            throw new PlatformNotSupportedException("The trace's filters are x64 code: it runs in an x64 process only.");
+        }
+
+        _writer?.Dispose();
+        _hookReport?.Dispose();
+        _traceFile = Path.GetFullPath(traceFile);
+        if (_watched is null)
+        {
+            _watched = (nint*)Kernel32.VirtualAlloc(null, 8192, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x40 /* PAGE_EXECUTE_READWRITE */);
+            new Span<nint>(_watched, WatchedSlots).Fill(1);
+            _filterCode = (byte*)_watched + 1024;
+        }
+
         _writer = new StreamWriter(
             new FileStream(traceFile, FileMode.Create, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
         _writer.WriteLine("\"Time of Day\",\"Process Name\",\"PID\",\"TID\",\"Operation\",\"Path\",\"Result\",\"Detail\",\"Duration\"");
@@ -50,12 +69,6 @@ internal static unsafe class AceCallTrace
         {
             ["CreateFileW"] = (nint)(delegate* unmanaged[Stdcall]<char*, uint, uint, void*, uint, uint, nint, nint>)&CreateFileWHook,
             ["CreateFileA"] = (nint)(delegate* unmanaged[Stdcall]<byte*, uint, uint, void*, uint, uint, nint, nint>)&CreateFileAHook,
-            ["ReadFile"] = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, uint, uint*, NativeOverlapped*, int>)&ReadFileHook,
-            ["WriteFile"] = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, uint, uint*, NativeOverlapped*, int>)&WriteFileHook,
-            ["LockFile"] = (nint)(delegate* unmanaged[Stdcall]<nint, uint, uint, uint, uint, int>)&LockFileHook,
-            ["LockFileEx"] = (nint)(delegate* unmanaged[Stdcall]<nint, uint, uint, uint, uint, NativeOverlapped*, int>)&LockFileExHook,
-            ["UnlockFile"] = (nint)(delegate* unmanaged[Stdcall]<nint, uint, uint, uint, uint, int>)&UnlockFileHook,
-            ["UnlockFileEx"] = (nint)(delegate* unmanaged[Stdcall]<nint, uint, uint, uint, NativeOverlapped*, int>)&UnlockFileExHook,
             ["SetFilePointer"] = (nint)(delegate* unmanaged[Stdcall]<nint, int, int*, uint, uint>)&SetFilePointerHook,
             ["SetFilePointerEx"] = (nint)(delegate* unmanaged[Stdcall]<nint, long, long*, uint, int>)&SetFilePointerExHook,
             ["SetEndOfFile"] = (nint)(delegate* unmanaged[Stdcall]<nint, int>)&SetEndOfFileHook,
@@ -64,13 +77,34 @@ internal static unsafe class AceCallTrace
             ["GetFileSizeEx"] = (nint)(delegate* unmanaged[Stdcall]<nint, long*, int>)&GetFileSizeExHook,
             ["DeleteFileW"] = (nint)(delegate* unmanaged[Stdcall]<char*, int>)&DeleteFileWHook,
             ["DeleteFileA"] = (nint)(delegate* unmanaged[Stdcall]<byte*, int>)&DeleteFileAHook,
-            ["CloseHandle"] = (nint)(delegate* unmanaged[Stdcall]<nint, int>)&CloseHandleHook,
         };
         if (ComputerName is not null)
         {
             _hooks["GetComputerNameA"] = (nint)(delegate* unmanaged[Stdcall]<byte*, uint*, int>)&GetComputerNameAHook;
         }
+
+        nint read = (nint)(delegate* unmanaged[Stdcall]<nint, nint, nint, nint, IoStatus*, byte*, uint, long*, uint*, int>)&NtReadFileHook;
+        nint write = (nint)(delegate* unmanaged[Stdcall]<nint, nint, nint, nint, IoStatus*, byte*, uint, long*, uint*, int>)&NtWriteFileHook;
+        nint lockRange = (nint)(delegate* unmanaged[Stdcall]<nint, nint, nint, nint, IoStatus*, long*, long*, uint, byte, byte, int>)&NtLockFileHook;
+        nint unlockRange = (nint)(delegate* unmanaged[Stdcall]<nint, IoStatus*, long*, long*, uint, int>)&NtUnlockFileHook;
+        nint create = (nint)(delegate* unmanaged[Stdcall]<nint*, uint, ObjectAttributes*, IoStatus*, long*, uint, uint, uint, uint, void*, uint, int>)&NtCreateFileHook;
+        nint close = (nint)(delegate* unmanaged[Stdcall]<nint, int>)&NtCloseHook;
+        _systemHooks = new Dictionary<string, nint>(StringComparer.Ordinal)
+        {
+            ["NtCreateFile"] = create, ["ZwCreateFile"] = create,
+            ["NtClose"] = close, ["ZwClose"] = close,
+            ["NtReadFile"] = read, ["ZwReadFile"] = read,
+            ["NtWriteFile"] = write, ["ZwWriteFile"] = write,
+            ["NtLockFile"] = lockRange, ["ZwLockFile"] = lockRange,
+            ["NtUnlockFile"] = unlockRange, ["ZwUnlockFile"] = unlockRange,
+        };
     }
+
+    /// <summary>
+    ///     When set, only the opens of files whose path contains this text are recorded by the system-call hooks
+    ///     (<see cref="WatchOpensOfThisThread" />), and with them the calls on those files.
+    /// </summary>
+    public static string? Only { get; set; }
 
     /// <summary>
     ///     The bytes ACE is given as the computer name (<c>GetComputerNameA</c>) in place of the machine's, when set
@@ -133,16 +167,27 @@ internal static unsafe class AceCallTrace
         foreach (ProcessModule module in self.Modules)
         {
             string path = module.FileName;
-            if (!SeenModules.Add(module.BaseAddress)
-                || path.StartsWith(windows, StringComparison.OrdinalIgnoreCase)
-                || path.StartsWith(AppContext.BaseDirectory, StringComparison.OrdinalIgnoreCase)
-                || path.Contains(@"\dotnet\", StringComparison.OrdinalIgnoreCase))
+            if (!SeenModules.Add(module.BaseAddress))
+            {
+                continue;
+            }
+
+            // Reads, writes, byte-range locks and closes are recorded where every caller in the process passes: the
+            // system calls the two Windows modules that implement the file API make. ACE's reach them through its
+            // imports, and .NET's own (LibRed's page I/O, its LockFileEx) through no import table at all.
+            string file = Path.GetFileName(path);
+            bool system = file.Equals("kernel32.dll", StringComparison.OrdinalIgnoreCase)
+                || file.Equals("kernelbase.dll", StringComparison.OrdinalIgnoreCase);
+            if (!system
+                && (path.StartsWith(windows, StringComparison.OrdinalIgnoreCase)
+                    || path.StartsWith(AppContext.BaseDirectory, StringComparison.OrdinalIgnoreCase)
+                    || path.Contains(@"\dotnet\", StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
 
             _hookReport!.WriteLine(path);
-            int count = HookModule((byte*)module.BaseAddress);
+            int count = HookModule((byte*)module.BaseAddress, system ? _systemHooks! : _hooks);
             if (count > 0)
             {
                 hooked.Add($"{Path.GetFileName(path)} ({count})");
@@ -153,7 +198,7 @@ internal static unsafe class AceCallTrace
         return hooked;
     }
 
-    private static int HookModule(byte* image)
+    private static int HookModule(byte* image, Dictionary<string, nint> hooks)
     {
         byte* nt = image + *(int*)(image + 0x3C);
         byte* optional = nt + 24;
@@ -169,7 +214,7 @@ internal static unsafe class AceCallTrace
                 uint names = *(uint*)d;
                 if (names != 0)
                 {
-                    count += HookThunks(image, new string((sbyte*)(image + *(uint*)(d + 12))), names, *(uint*)(d + 16), "");
+                    count += HookThunks(image, hooks, new string((sbyte*)(image + *(uint*)(d + 12))), names, *(uint*)(d + 16), "");
                 }
             }
         }
@@ -184,7 +229,7 @@ internal static unsafe class AceCallTrace
                 if ((*(uint*)d & 1) != 0 && *(uint*)(d + 16) != 0)
                 {
                     count += HookThunks(
-                        image, new string((sbyte*)(image + *(uint*)(d + 4))), *(uint*)(d + 16), *(uint*)(d + 12), " (delay)");
+                        image, hooks, new string((sbyte*)(image + *(uint*)(d + 4))), *(uint*)(d + 16), *(uint*)(d + 12), " (delay)");
                 }
             }
         }
@@ -192,7 +237,7 @@ internal static unsafe class AceCallTrace
         return count;
     }
 
-    private static int HookThunks(byte* image, string dll, uint nameTable, uint addressTable, string note)
+    private static int HookThunks(byte* image, Dictionary<string, nint> hooks, string dll, uint nameTable, uint addressTable, string note)
     {
         int count = 0;
         nint* name = (nint*)(image + nameTable);
@@ -205,11 +250,28 @@ internal static unsafe class AceCallTrace
             }
 
             string function = new((sbyte*)(image + *name + 2));
-            bool hook = _hooks!.TryGetValue(function, out nint target);
+            bool hook = hooks.TryGetValue(function, out nint target);
             _hookReport!.WriteLine($"    {dll}!{function}{note}{(hook ? "  [HOOKED]" : "")}");
-            if (!hook || *slot == target)
+            if (!hook || *slot == target || Filters.ContainsValue(*slot))
             {
                 continue;
+            }
+
+            if (hooks == _systemHooks)
+            {
+                // A system-call hook calls the function its slot named — there is no other way to it — and is
+                // reached through a filter.
+                switch (function[2..])
+                {
+                    case "ReadFile": _ntReadFile = *slot; break;
+                    case "WriteFile": _ntWriteFile = *slot; break;
+                    case "LockFile": _ntLockFile = *slot; break;
+                    case "UnlockFile": _ntUnlockFile = *slot; break;
+                    case "CreateFile": _ntCreateFile = *slot; break;
+                    case "Close": _ntClose = *slot; break;
+                }
+
+                target = Filter(target, *slot, byThread: function.EndsWith("CreateFile", StringComparison.Ordinal));
             }
 
             if (Kernel32.VirtualProtect(slot, (nuint)sizeof(nint), 0x04 /* PAGE_READWRITE */, out uint old))
@@ -237,6 +299,7 @@ internal static unsafe class AceCallTrace
         }
 
         PatchedSlots.Clear();
+        SeenModules.Clear();
     }
 
     /// <summary>Adds a scenario marker row: what a ProcMon capture shows for the marker's probe of a missing file.</summary>
@@ -248,12 +311,12 @@ internal static unsafe class AceCallTrace
         }
     }
 
-    /// <summary>Writes the rows recorded so far to the trace file.</summary>
-    public static void Flush()
+    /// <summary>Writes the rows recorded so far to the trace file, and returns them.</summary>
+    public static IReadOnlyList<Row> Flush()
     {
         if (_writer is null)
         {
-            return;
+            return [];
         }
 
         List<Row> rows;
@@ -277,6 +340,7 @@ internal static unsafe class AceCallTrace
         }
 
         _writer.Flush();
+        return rows;
     }
 
     /// <summary>Merges trace files into one, in time order (the time of day; a run across midnight is not handled).</summary>
@@ -319,34 +383,15 @@ internal static unsafe class AceCallTrace
         }
     }
 
-    /// <summary>The path of a disk-file handle, or null for any other handle.</summary>
+    /// <summary>The path of a handle whose open was recorded and whose close has not been, or null.</summary>
+    /// <remarks>No handle is asked of Windows what it is: a question about a pipe another thread is reading waits
+    /// for that read.</remarks>
     private static string? PathOf(nint handle)
     {
         lock (Gate)
         {
-            if (Handles.TryGetValue(handle, out string? known))
-            {
-                return known;
-            }
+            return Handles.GetValueOrDefault(handle);
         }
-
-        string? path = null;
-        if (Kernel32.GetFileType(handle) == 1 /* FILE_TYPE_DISK */)
-        {
-            char* buffer = stackalloc char[1024];
-            uint length = Kernel32.GetFinalPathNameByHandleW(handle, buffer, 1024, 0);
-            if (length is > 0 and < 1024)
-            {
-                path = Clean(new string(buffer, 0, (int)length));
-            }
-        }
-
-        lock (Gate)
-        {
-            Handles[handle] = path;
-        }
-
-        return path;
     }
 
     private static string Clean(string path)
@@ -399,9 +444,6 @@ internal static unsafe class AceCallTrace
     private static long Position(nint handle)
         => Kernel32.SetFilePointerEx(handle, 0, out long position, 1 /* FILE_CURRENT */) ? position : -1;
 
-    private static long OffsetOf(NativeOverlapped* overlapped)
-        => ((long)(uint)overlapped->OffsetHigh << 32) | (uint)overlapped->OffsetLow;
-
     private static long Wide(uint low, uint high) => ((long)high << 32) | low;
 
     // ---- the hooks: call the real function, record, hand back its result and last-error ---------------------
@@ -414,21 +456,15 @@ internal static unsafe class AceCallTrace
             bool ok = handle != -1;
             if (ok)
             {
-                lock (Gate)
-                {
-                    Handles[handle] = path;
-                }
+                Watch(handle, path);
             }
 
             string dispositionName = disposition switch
             {
                 1 => "Create", 2 => "OverwriteIf", 3 => "Open", 4 => "OpenIf", 5 => "Overwrite", _ => disposition.ToString(CultureInfo.InvariantCulture),
             };
-            string shareName = share == 0
-                ? "None"
-                : string.Join(", ", new[] { (share & 1) != 0 ? "Read" : null, (share & 2) != 0 ? "Write" : null, (share & 4) != 0 ? "Delete" : null }.Where(s => s is not null));
             Add(time, started, "CreateFile", path, Outcome(ok, error),
-                $"Desired Access: 0x{access:X8}, Disposition: {dispositionName}, Flags: 0x{flags:X8}, ShareMode: {shareName}"
+                $"Desired Access: 0x{access:X8}, Disposition: {dispositionName}, Flags: 0x{flags:X8}, ShareMode: {ShareName(share)}"
                 + (ok ? $", Handle: 0x{handle:X}" : ""));
         }
         catch (Exception)
@@ -456,44 +492,321 @@ internal static unsafe class AceCallTrace
         return Created(time, started, Marshal.PtrToStringAnsi((nint)name) ?? "", access, share, disposition, flags, handle, Marshal.GetLastPInvokeError());
     }
 
-    private static int Transferred(long time, long started, string operation, nint handle, string? path, long offset, byte* buffer, uint length, uint* done, NativeOverlapped* overlapped, bool ok, int error)
+    private static string ShareName(uint share)
+        => share == 0
+            ? "None"
+            : string.Join(", ", new[] { (share & 1) != 0 ? "Read" : null, (share & 2) != 0 ? "Write" : null, (share & 4) != 0 ? "Delete" : null }.Where(s => s is not null));
+
+    // ---- the system-call hooks: the reads, writes, byte-range locks and close of the files whose open was
+    // recorded, whoever makes them, and the opens a thread asked to have recorded makes (WatchOpensOfThisThread).
+    // Each sits behind a filter of machine code (Filter), so that no other call in the process reaches managed
+    // code: a thread that is being torn down still closes handles, and can run none. They leave the thread's
+    // last-error as they found it: the caller in Windows sets it from the status once the call is back.
+
+    // What the filters read: the handles whose calls are recorded — 1, which is no handle, where a slot is free —
+    // and after them the thread whose opens are. One page, with the filters' code after it.
+    private const int WatchedSlots = 64;
+    private static nint* _watched;
+    private static byte* _filterCode;
+    private static readonly Dictionary<nint, nint> Filters = [];
+
+    /// <summary>Records the calls on <paramref name="handle" /> from now on, under <paramref name="path" />.</summary>
+    private static void Watch(nint handle, string path)
     {
+        lock (Gate)
+        {
+            Handles[handle] = path;
+            for (int i = 0; i < WatchedSlots; i++)
+            {
+                if (_watched[i] == 1)
+                {
+                    _watched[i] = handle;
+                    return;
+                }
+            }
+        }
+
+        throw new InvalidOperationException($"More than {WatchedSlots} files are open at once.");
+    }
+
+    /// <summary>
+    ///     Records the opens the calling thread makes, from now until it is called with false: the files of a caller
+    ///     that opens them through no import table — .NET code, LibRed. Not to be on while ACE opens a file on the
+    ///     thread: its opens are recorded where it makes them, and would be recorded twice.
+    /// </summary>
+    public static void WatchOpensOfThisThread(bool watch)
+        => *(uint*)(_watched + WatchedSlots) = watch ? Kernel32.GetCurrentThreadId() : 0;
+
+    /// <summary>
+    ///     The address a system call's import slot is given: code that goes on to <paramref name="hook" /> for a
+    ///     call that is recorded — one on a watched handle, or for an open, one by the watched thread — and
+    ///     straight to <paramref name="original" /> for any other.
+    /// </summary>
+    private static nint Filter(nint hook, nint original, bool byThread)
+    {
+        if (Filters.TryGetValue(hook, out nint known))
+        {
+            return known;
+        }
+
+        byte* start = _filterCode;
+        void Emit(params ReadOnlySpan<byte> bytes)
+        {
+            bytes.CopyTo(new Span<byte>(_filterCode, bytes.Length));
+            _filterCode += bytes.Length;
+        }
+
+        void EmitAddress(nint address)
+        {
+            *(nint*)_filterCode = address;
+            _filterCode += sizeof(nint);
+        }
+
+        if (byThread)
+        {
+            Emit(0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00); // mov eax, gs:[0x48]   the thread's id
+            Emit(0x49, 0xBA);                                     // mov r10, the watched thread's address
+            EmitAddress((nint)(_watched + WatchedSlots));
+            Emit(0x41, 0x3B, 0x02);                               // cmp eax, [r10]
+            Emit(0x74, 0x0C);                                     // je  recorded
+        }
+        else
+        {
+            Emit(0x48, 0xB8);                                     // mov rax, the watched handles' address
+            EmitAddress((nint)_watched);
+            Emit(0x41, 0xBA, WatchedSlots, 0x00, 0x00, 0x00);     // mov r10d, the number of slots
+            Emit(0x48, 0x3B, 0x08);                               // next: cmp rcx, [rax]   the handle
+            Emit(0x74, 0x15);                                     // je  recorded
+            Emit(0x48, 0x83, 0xC0, 0x08);                         // add rax, 8
+            Emit(0x41, 0xFF, 0xCA);                               // dec r10d
+            Emit(0x75, 0xF2);                                     // jnz next
+        }
+
+        Emit(0x48, 0xB8);                                         // mov rax, original
+        EmitAddress(original);
+        Emit(0xFF, 0xE0);                                         // jmp rax
+        Emit(0x48, 0xB8);                                         // recorded: mov rax, hook
+        EmitAddress(hook);
+        Emit(0xFF, 0xE0);                                         // jmp rax
+        return Filters[hook] = (nint)start;
+    }
+
+    // IO_STATUS_BLOCK: the status, then how many bytes moved. Windows fills it in.
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct IoStatus
+    {
+        private readonly nint _status;
+        public readonly nuint Information;
+    }
+
+    // UNICODE_STRING and OBJECT_ATTRIBUTES, as far as the name of the file being opened.
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct UnicodeString
+    {
+        public readonly ushort Length;
+        private readonly ushort _maximumLength;
+        public readonly char* Buffer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct ObjectAttributes
+    {
+        private readonly uint _length;
+        public readonly nint RootDirectory;
+        public readonly UnicodeString* ObjectName;
+    }
+
+    private static string StatusText(int status)
+        => (uint)status switch
+        {
+            0 => "SUCCESS",
+            0x103 => "PENDING",
+            0xC0000011 => "END OF FILE",
+            0xC0000022 => "ACCESS DENIED",
+            0xC0000034 => "NAME NOT FOUND",
+            0xC0000035 => "NAME COLLISION",
+            0xC000003A => "PATH NOT FOUND",
+            0xC0000043 => "SHARING VIOLATION",
+            0xC0000054 => "FILE LOCK CONFLICT",
+            0xC0000055 => "NOT GRANTED", // STATUS_LOCK_NOT_GRANTED: ProcMon's wording for a refused byte-range lock
+            0xC000007E => "RANGE NOT LOCKED",
+            _ => $"STATUS 0x{status:X8}",
+        };
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static int NtCreateFileHook(nint* handle, uint access, ObjectAttributes* attributes, IoStatus* io, long* allocation, uint fileAttributes, uint share, uint disposition, uint options, void* ea, uint eaLength)
+    {
+        int lastError = Marshal.GetLastSystemError();
+        long time = Now(), started = Stopwatch.GetTimestamp();
+        int status = ((delegate* unmanaged[Stdcall]<nint*, uint, ObjectAttributes*, IoStatus*, long*, uint, uint, uint, uint, void*, uint, int>)_ntCreateFile)(
+            handle, access, attributes, io, allocation, fileAttributes, share, disposition, options, ea, eaLength);
+        try
+        {
+            // A file named in full on a drive (\??\C:\…) — not a pipe, a device, a directory or a name relative to
+            // another handle — that is not the trace's own and that Only admits.
+            if (attributes is not null && attributes->RootDirectory == 0 && attributes->ObjectName is not null
+                && (options & 1 /* FILE_DIRECTORY_FILE */) == 0)
+            {
+                string name = new(attributes->ObjectName->Buffer, 0, attributes->ObjectName->Length / 2);
+                if (name.Length > 6 && name.StartsWith(@"\??\", StringComparison.Ordinal) && name[5] == ':'
+                    && !name[4..].StartsWith(_traceFile, StringComparison.OrdinalIgnoreCase)
+                    && (Only is null || name.Contains(Only, StringComparison.OrdinalIgnoreCase)))
+                {
+                    string path = name[4..];
+                    if (status == 0)
+                    {
+                        Watch(*handle, path);
+                    }
+
+                    // The system call's own values: its disposition, and its create options where the file API has
+                    // flags.
+                    string dispositionName = disposition switch
+                    {
+                        0 => "Supersede", 1 => "Open", 2 => "Create", 3 => "OpenIf", 4 => "Overwrite", 5 => "OverwriteIf", _ => disposition.ToString(CultureInfo.InvariantCulture),
+                    };
+                    Add(time, started, "CreateFile", path, StatusText(status),
+                        $"Desired Access: 0x{access:X8}, Disposition: {dispositionName}, Options: 0x{options:X8}, ShareMode: {ShareName(share)}"
+                        + (status == 0 ? $", Handle: 0x{*handle:X}" : ""));
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // A hook never lets its own failure reach its caller.
+        }
+
+        Marshal.SetLastSystemError(lastError);
+        return status;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static int NtCloseHook(nint handle)
+    {
+        int lastError = Marshal.GetLastSystemError();
+        string? path;
+        lock (Gate)
+        {
+            Handles.Remove(handle, out path);
+            new Span<nint>(_watched, WatchedSlots).Replace(handle, 1);
+        }
+
+        long time = Now(), started = Stopwatch.GetTimestamp();
+        int status = ((delegate* unmanaged[Stdcall]<nint, int>)_ntClose)(handle);
         try
         {
             if (path is not null)
             {
-                uint moved = !ok ? 0 : done is not null ? *done : overlapped is not null ? (uint)overlapped->InternalHigh : length;
-                Add(time, started, operation, path, Outcome(ok, error),
-                    $"Offset: {N(offset)}, Length: {N(length)}, Bytes: {N(moved)}{Hex(buffer, moved)}"
-                    + (overlapped is not null ? ", Overlapped" : "") + $", Handle: 0x{handle:X}");
+                Add(time, started, "CloseFile", path, StatusText(status), $"Handle: 0x{handle:X}");
+                if (DeleteAfterCloses > 0 && (path.EndsWith(".laccdb", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".ldb", StringComparison.OrdinalIgnoreCase))
+                    && --DeleteAfterCloses == 0)
+                {
+                    // Another user's close deleting the lock file between ACE's two opens of it.
+                    File.Delete(path);
+                    Add(Now(), Stopwatch.GetTimestamp(), "(tool) deleted", path, "SUCCESS", "");
+                }
             }
         }
         catch (Exception)
         {
         }
 
-        Marshal.SetLastSystemError(error);
-        return ok ? 1 : 0;
+        Marshal.SetLastSystemError(lastError);
+        return status;
+    }
+
+    private static void Transferred(long time, long started, string operation, nint handle, string path, long offset, byte* buffer, uint length, IoStatus* io, int status)
+    {
+        try
+        {
+            uint moved = status == 0 && io is not null ? (uint)io->Information : 0;
+            Add(time, started, operation, path, StatusText(status),
+                $"Offset: {N(offset)}, Length: {N(length)}, Bytes: {N(moved)}{Hex(buffer, moved)}, Handle: 0x{handle:X}");
+        }
+        catch (Exception)
+        {
+        }
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static int ReadFileHook(nint handle, byte* buffer, uint length, uint* read, NativeOverlapped* overlapped)
+    private static int NtReadFileHook(nint handle, nint signal, nint apc, nint context, IoStatus* io, byte* buffer, uint length, long* offset, uint* key)
     {
+        int lastError = Marshal.GetLastSystemError();
         string? path = PathOf(handle);
-        long offset = path is null ? 0 : overlapped is not null ? OffsetOf(overlapped) : Position(handle);
+        long at = path is null ? 0 : offset is not null && *offset >= 0 ? *offset : Position(handle);
         long time = Now(), started = Stopwatch.GetTimestamp();
-        bool ok = Kernel32.ReadFile(handle, buffer, length, read, overlapped);
-        return Transferred(time, started, "ReadFile", handle, path, offset, buffer, length, read, overlapped, ok, Marshal.GetLastPInvokeError());
+        int status = ((delegate* unmanaged[Stdcall]<nint, nint, nint, nint, IoStatus*, byte*, uint, long*, uint*, int>)_ntReadFile)(
+            handle, signal, apc, context, io, buffer, length, offset, key);
+        if (path is not null)
+        {
+            Transferred(time, started, "ReadFile", handle, path, at, buffer, length, io, status);
+        }
+
+        Marshal.SetLastSystemError(lastError);
+        return status;
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static int WriteFileHook(nint handle, byte* buffer, uint length, uint* written, NativeOverlapped* overlapped)
+    private static int NtWriteFileHook(nint handle, nint signal, nint apc, nint context, IoStatus* io, byte* buffer, uint length, long* offset, uint* key)
     {
+        int lastError = Marshal.GetLastSystemError();
         string? path = PathOf(handle);
-        long offset = path is null ? 0 : overlapped is not null ? OffsetOf(overlapped) : Position(handle);
+        long at = path is null ? 0 : offset is not null && *offset >= 0 ? *offset : Position(handle);
         long time = Now(), started = Stopwatch.GetTimestamp();
-        bool ok = Kernel32.WriteFile(handle, buffer, length, written, overlapped);
-        return Transferred(time, started, "WriteFile", handle, path, offset, buffer, length, written, overlapped, ok, Marshal.GetLastPInvokeError());
+        int status = ((delegate* unmanaged[Stdcall]<nint, nint, nint, nint, IoStatus*, byte*, uint, long*, uint*, int>)_ntWriteFile)(
+            handle, signal, apc, context, io, buffer, length, offset, key);
+        if (path is not null)
+        {
+            Transferred(time, started, "WriteFile", handle, path, at, buffer, length, io, status);
+        }
+
+        Marshal.SetLastSystemError(lastError);
+        return status;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static int NtLockFileHook(nint handle, nint signal, nint apc, nint context, IoStatus* io, long* offset, long* length, uint key, byte failImmediately, byte exclusive)
+    {
+        int lastError = Marshal.GetLastSystemError();
+        long time = Now(), started = Stopwatch.GetTimestamp();
+        int status = ((delegate* unmanaged[Stdcall]<nint, nint, nint, nint, IoStatus*, long*, long*, uint, byte, byte, int>)_ntLockFile)(
+            handle, signal, apc, context, io, offset, length, key, failImmediately, exclusive);
+        try
+        {
+            if (PathOf(handle) is { } path)
+            {
+                Add(time, started, "LockFile", path, StatusText(status),
+                    $"Exclusive: {exclusive != 0}, Offset: {N(*offset)}, Length: {N(*length)}, Fail Immediately: {failImmediately != 0}, Handle: 0x{handle:X}");
+            }
+        }
+        catch (Exception)
+        {
+        }
+
+        Marshal.SetLastSystemError(lastError);
+        return status;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static int NtUnlockFileHook(nint handle, IoStatus* io, long* offset, long* length, uint key)
+    {
+        int lastError = Marshal.GetLastSystemError();
+        long time = Now(), started = Stopwatch.GetTimestamp();
+        int status = ((delegate* unmanaged[Stdcall]<nint, IoStatus*, long*, long*, uint, int>)_ntUnlockFile)(handle, io, offset, length, key);
+        try
+        {
+            if (PathOf(handle) is { } path)
+            {
+                AfterUnlock?.Invoke(*offset);
+                Add(time, started, "UnlockFileSingle", path, StatusText(status),
+                    $"Offset: {N(*offset)}, Length: {N(*length)}, Handle: 0x{handle:X}");
+            }
+        }
+        catch (Exception)
+        {
+        }
+
+        Marshal.SetLastSystemError(lastError);
+        return status;
     }
 
     private static int Ranged(long time, long started, string operation, nint handle, string detail, bool ok, int error)
@@ -511,51 +824,6 @@ internal static unsafe class AceCallTrace
 
         Marshal.SetLastSystemError(error);
         return ok ? 1 : 0;
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static int LockFileHook(nint handle, uint offsetLow, uint offsetHigh, uint lengthLow, uint lengthHigh)
-    {
-        long time = Now(), started = Stopwatch.GetTimestamp();
-        bool ok = Kernel32.LockFile(handle, offsetLow, offsetHigh, lengthLow, lengthHigh);
-        return Ranged(time, started, "LockFile", handle,
-            $"Exclusive: True, Offset: {N(Wide(offsetLow, offsetHigh))}, Length: {N(Wide(lengthLow, lengthHigh))}, Fail Immediately: True, Api: LockFile",
-            ok, Marshal.GetLastPInvokeError());
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static int LockFileExHook(nint handle, uint flags, uint reserved, uint lengthLow, uint lengthHigh, NativeOverlapped* overlapped)
-    {
-        long offset = overlapped is null ? 0 : OffsetOf(overlapped);
-        long time = Now(), started = Stopwatch.GetTimestamp();
-        bool ok = Kernel32.LockFileEx(handle, flags, reserved, lengthLow, lengthHigh, overlapped);
-        return Ranged(time, started, "LockFile", handle,
-            $"Exclusive: {(flags & 2) != 0}, Offset: {N(offset)}, Length: {N(Wide(lengthLow, lengthHigh))}, Fail Immediately: {(flags & 1) != 0}",
-            ok, Marshal.GetLastPInvokeError());
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static int UnlockFileHook(nint handle, uint offsetLow, uint offsetHigh, uint lengthLow, uint lengthHigh)
-    {
-        long time = Now(), started = Stopwatch.GetTimestamp();
-        bool ok = Kernel32.UnlockFile(handle, offsetLow, offsetHigh, lengthLow, lengthHigh);
-        int error = Marshal.GetLastPInvokeError();
-        AfterUnlock?.Invoke(Wide(offsetLow, offsetHigh));
-        return Ranged(time, started, "UnlockFileSingle", handle,
-            $"Offset: {N(Wide(offsetLow, offsetHigh))}, Length: {N(Wide(lengthLow, lengthHigh))}, Api: UnlockFile",
-            ok, error);
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static int UnlockFileExHook(nint handle, uint reserved, uint lengthLow, uint lengthHigh, NativeOverlapped* overlapped)
-    {
-        long offset = overlapped is null ? 0 : OffsetOf(overlapped);
-        long time = Now(), started = Stopwatch.GetTimestamp();
-        bool ok = Kernel32.UnlockFileEx(handle, reserved, lengthLow, lengthHigh, overlapped);
-        int error = Marshal.GetLastPInvokeError();
-        AfterUnlock?.Invoke(offset);
-        return Ranged(time, started, "UnlockFileSingle", handle,
-            $"Offset: {N(offset)}, Length: {N(Wide(lengthLow, lengthHigh))}", ok, error);
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
@@ -655,40 +923,6 @@ internal static unsafe class AceCallTrace
         return Deleted(time, started, Marshal.PtrToStringAnsi((nint)name) ?? "", ok, Marshal.GetLastPInvokeError());
     }
 
-    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static int CloseHandleHook(nint handle)
-    {
-        string? path;
-        lock (Gate)
-        {
-            Handles.Remove(handle, out path);
-        }
-
-        long time = Now(), started = Stopwatch.GetTimestamp();
-        bool ok = Kernel32.CloseHandle(handle);
-        int error = Marshal.GetLastPInvokeError();
-        try
-        {
-            if (path is not null)
-            {
-                Add(time, started, "CloseFile", path, Outcome(ok, error), $"Handle: 0x{handle:X}");
-                if (DeleteAfterCloses > 0 && (path.EndsWith(".laccdb", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".ldb", StringComparison.OrdinalIgnoreCase))
-                    && --DeleteAfterCloses == 0)
-                {
-                    // Another user's close deleting the lock file between ACE's two opens of it.
-                    File.Delete(path);
-                    Add(Now(), Stopwatch.GetTimestamp(), "(tool) deleted", path, "SUCCESS", "");
-                }
-            }
-        }
-        catch (Exception)
-        {
-        }
-
-        Marshal.SetLastSystemError(error);
-        return ok ? 1 : 0;
-    }
-
     private static class Kernel32
     {
         private const string Dll = "kernel32.dll";
@@ -698,30 +932,6 @@ internal static unsafe class AceCallTrace
 
         [DllImport(Dll, SetLastError = true)]
         public static extern nint CreateFileA(byte* name, uint access, uint share, void* security, uint disposition, uint flags, nint template);
-
-        [DllImport(Dll, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool ReadFile(nint handle, byte* buffer, uint length, uint* read, NativeOverlapped* overlapped);
-
-        [DllImport(Dll, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool WriteFile(nint handle, byte* buffer, uint length, uint* written, NativeOverlapped* overlapped);
-
-        [DllImport(Dll, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool LockFile(nint handle, uint offsetLow, uint offsetHigh, uint lengthLow, uint lengthHigh);
-
-        [DllImport(Dll, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool LockFileEx(nint handle, uint flags, uint reserved, uint lengthLow, uint lengthHigh, NativeOverlapped* overlapped);
-
-        [DllImport(Dll, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool UnlockFile(nint handle, uint offsetLow, uint offsetHigh, uint lengthLow, uint lengthHigh);
-
-        [DllImport(Dll, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool UnlockFileEx(nint handle, uint reserved, uint lengthLow, uint lengthHigh, NativeOverlapped* overlapped);
 
         [DllImport(Dll, SetLastError = true)]
         public static extern uint SetFilePointer(nint handle, int distanceLow, int* distanceHigh, uint method);
@@ -753,15 +963,8 @@ internal static unsafe class AceCallTrace
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool DeleteFileA(byte* name);
 
-        [DllImport(Dll, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool CloseHandle(nint handle);
-
         [DllImport(Dll)]
-        public static extern uint GetFileType(nint handle);
-
-        [DllImport(Dll)]
-        public static extern uint GetFinalPathNameByHandleW(nint handle, char* buffer, uint size, uint flags);
+        public static extern void* VirtualAlloc(void* address, nuint size, uint type, uint protection);
 
         [DllImport(Dll)]
         [return: MarshalAs(UnmanagedType.Bool)]

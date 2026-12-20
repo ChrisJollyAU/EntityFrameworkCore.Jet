@@ -44,6 +44,10 @@ internal sealed class PageRecord(int page)
     /// committed (locking.md §8.4).</summary>
     public bool Changed;
 
+    /// <summary>The last thing the transaction's writes did to the page's rows (<see cref="BatchPublisher.RowChange"/>):
+    /// 1 gained one, −1 lost one, 0 neither yet.</summary>
+    public int RowChange;
+
     /// <summary>How the page's lock is left to the commit.</summary>
     public CommitLock AtCommit;
 
@@ -73,8 +77,9 @@ internal sealed class TransactionState
     /// which a rollback of it keeps; 0 with none.</summary>
     public byte FormatRaisedTo;
 
-    /// <summary>Whether the transaction's commit has looked at the global maps for the pages it staged.</summary>
-    public bool LookedForStaged;
+    /// <summary>How many of <see cref="Releasing"/> the statement had staged when it last looked at the global maps for
+    /// them (<see cref="PageChannel.LookForGivenBack"/>).</summary>
+    public int LookedFor;
 
     /// <summary>The global free map's holder page as the transaction last had it when its change to it was found to be
     /// more than pages taken, with the committed image it was compared with: not to be published ahead of the commit
@@ -176,7 +181,7 @@ internal sealed class TransactionState
         PageCount = 0;
         SchemaDirty = false;
         FormatRaisedTo = 0;
-        LookedForStaged = false;
+        LookedFor = 0;
         MapsHeldBack = null;
         _records.Clear();
         _frames.Clear();

@@ -124,7 +124,7 @@ by an index it read before finds its row deleted; LibRed reads it the same (`Dat
 ## Writing
 
 LibRed does the same on both routes, marking the existing page through `DataPage.MarkReleased`. Every page a row has been reclaimed from goes through
-`RowInserter.WriteReclaimedPage`, which sets the type, clears the page from the owning maps and returns it to
+`RowInserter.ReleaseIfEmptied`, which sets the type, clears the page from the owning maps and returns it to
 the allocator once nothing live is left and the page is not the lowest its free-pages map marks
 (`IsLowestFreePage`); `RowInserter.ReleasePackedValue`
 stamps an LVAL page once nothing live is left on it and releases it against the column's maps — with no

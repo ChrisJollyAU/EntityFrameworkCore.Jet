@@ -2386,6 +2386,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
 
     private int Update(UpdateStatement statement)
     {
+        _scalarRunner.OpenSubquerySources(statement);
         var (tables, kinds, ons, groupBases) = ResolveSource(statement.From);
         var columns = tables.SelectMany(t => t.Columns).ToList();
 
@@ -2418,7 +2419,8 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
 
         // Once the SET targets are resolved and before the joined rows are read: ACE refuses a read-only database
         // after a missing table or column and before the values it would write (verified).
-        foreach (int ti in targets.Select(t => t.TableIndex).Distinct()) TargetTable(tables, ti).BeginUpdate(joins: tables.Count > 1);
+        // In the order the FROM names them, as ACE opens the tables it writes (measured).
+        foreach (int ti in targets.Select(t => t.TableIndex).Distinct().Order()) TargetTable(tables, ti).BeginUpdate(joins: tables.Count > 1);
         List<(RowId Id, object?[] Values)[]> joinRows = JoinRows(
             tables, kinds, ons, groupBases, statement.From, statement.Where, asWritten: statement.From is NamedTable, columns);
         CompleteRows(joinRows, tables, targets.GroupBy(t => t.TableIndex)
@@ -2440,7 +2442,9 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             var eval = new ExpressionEvaluator(new EvalScope(columns, flat, null), _scalarRunner, _parameters, _session);
             object?[] results = targets.Select(t => eval.Evaluate(t.Value)).ToArray();
 
-            for (int i = 0; i < targets.Count; i++)
+            // The joined row's tables last named in the FROM first: the order its rows are then locked and written
+            // in, as ACE locks and writes them (measured, two tables and three).
+            foreach (int i in Enumerable.Range(0, targets.Count).OrderByDescending(i => targets[i].TableIndex))
             {
                 (int ti, ColumnDef col, _) = targets[i];
                 object?[] shared = combo[ti].Values;
@@ -2461,15 +2465,56 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             }
         }
 
-        // Each row's page is locked before the row is written, and read from the file under the lock. A row whose page
-        // so read is not the one this connection read it of is taken as read, as ACE takes it (measured, locking.md
-        // §6): its WHERE and its SET are evaluated again on it; one that no longer matches is passed over, its page
-        // let go and nothing counted; one that is gone is refused.
+        // The rows this statement is still going to write, by table and row id. A cascade that reaches one of
+        // them must fold the new key into the values waiting here rather than write the row itself: the write
+        // waiting here was built from the snapshot taken before the cascade, so it would put the old key back
+        // while the index kept the cascaded one. A table whose parent and child ends are the same table is the
+        // shape that does this. An entry is dropped once its row has been written, after which a cascade
+        // reaching it writes the row as usual.
+        var stillToWrite = new Dictionary<(int Tdef, RowId Id), object?[]>();
+        foreach (var (table, id, _, values) in dirty.Values)
+            stillToWrite[(table.Definition.DefinitionPage, id)] = values;
+        // What the SET alone made of each row a cascade may fold a key into before the row's turn comes: a row taken
+        // as read under its lock keeps the key folded in.
+        var asSet = dirty.Where(d => ForeignKeysOf(d.Value.Table.Name).Any(fk => fk.CascadeUpdate))
+            .ToDictionary(d => d.Key, d => (object?[])d.Value.Values.Clone());
+
+        // Row by row, as ACE goes (measured, locking.md §7.2): each row's page is locked before the row is written,
+        // and read from the file under the lock, and the row is written before the next row's page is locked. A row
+        // whose page so read is not the one this connection read it of is taken as read, as ACE takes it (measured,
+        // locking.md §6): its WHERE and its SET are evaluated again on it; one that no longer matches is passed over,
+        // its page let go and nothing counted; one that is gone is refused. Each row with the columns the SET names
+        // in its table, whether or not the row's values come out changed.
+        var set = targets.ToLookup(t => TargetTable(tables, t.TableIndex).Definition.DefinitionPage, t => t.Column.Index);
         int passedOver = 0;
-        foreach (var key in dirty.Keys.ToList())
+        // A joined row's rows are one row of the statement: each table's row page is locked, the tables last named in
+        // the FROM first, and then each is written, in that order, as ACE locks and writes them (measured, two tables
+        // and three).
+        int[] written = [.. targets.Select(t => t.TableIndex).Distinct().OrderDescending()];
+        var begun = new HashSet<(string, RowId)>();
+        var locked = new List<((string, RowId) Key, bool ReadAnew, object?[]? AsRead)>();
+        foreach (var joined in joinRows)
         {
-            var (table, id, _, _) = dirty[key];
-            if (!table.LockRow(id, out object?[]? asRead)) continue;
+            locked.Clear();
+            foreach (int ti in written)
+            {
+                var key = (tables[ti].CacheKey, joined[ti].Id);
+                if (!dirty.TryGetValue(key, out var waiting) || !begun.Add(key)) continue;
+                bool readAnew = waiting.Table.LockRow(waiting.Id, out object?[]? asRead, joined: locked.Count > 0);
+                locked.Add((key, readAnew, asRead));
+            }
+            foreach (var (key, readAnew, asRead) in locked) Write(key, readAnew, asRead);
+        }
+
+        void Write((string, RowId) key, bool readAnew, object?[]? asRead)
+        {
+            var (table, id, original, values) = dirty[key];
+            int tdef = table.Definition.DefinitionPage;
+            if (!readAnew)
+            {
+                UpdateRow(table, id, original, values, set[tdef], stillToWrite, cascaded: false);
+                return;
+            }
             if (asRead is null)
             {
                 table.PassOver(id);
@@ -2493,28 +2538,22 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
                         revised[column.Index] = LibRed.Storage.Types.JetTypeCodec.CurrencyAsStored(
                             column.Type, eval.Evaluate(targets[i].Value), currency[i]);
             }
-            if (revised is null)
+            // The key a cascade of an earlier row folded into the row while it waited goes with it: onto the row
+            // as revised, or — the row passed over — written as the cascade would have written it.
+            int[] folded = asSet.TryGetValue(key, out object?[]? was)
+                ? [.. Enumerable.Range(0, values.Length).Where(c => !Equals(values[c], was[c]))] : [];
+            object?[] row = revised ?? (object?[])asRead.Clone();
+            foreach (int c in folded) row[c] = values[c];
+            if (revised is not null)
             {
-                dirty.Remove(key);
-                table.PassOver(id);
+                stillToWrite[(tdef, id)] = row;
+                UpdateRow(table, id, asRead, row, set[tdef], stillToWrite, cascaded: false);
+                return;
             }
-            else dirty[key] = (table, id, asRead, revised);
+            stillToWrite.Remove((tdef, id));
+            if (folded.Length == 0) table.PassOver(id);
+            else UpdateRow(table, id, asRead, row, folded, stillToWrite, cascaded: true);
         }
-
-        // The rows this statement is still going to write, by table and row id. A cascade that reaches one of
-        // them must fold the new key into the values waiting here rather than write the row itself: the write
-        // waiting here was built from the snapshot taken before the cascade, so it would put the old key back
-        // while the index kept the cascaded one. A table whose parent and child ends are the same table is the
-        // shape that does this. An entry is dropped once its row has been written, after which a cascade
-        // reaching it writes the row as usual.
-        var stillToWrite = new Dictionary<(int Tdef, RowId Id), object?[]>();
-        foreach (var (table, id, _, values) in dirty.Values)
-            stillToWrite[(table.Definition.DefinitionPage, id)] = values;
-
-        // Each row with the columns the SET names in its table, whether or not the row's values come out changed.
-        var set = targets.ToLookup(t => TargetTable(tables, t.TableIndex).Definition.DefinitionPage, t => t.Column.Index);
-        foreach (var (table, id, original, values) in dirty.Values)
-            UpdateRow(table, id, original, values, set[table.Definition.DefinitionPage], stillToWrite, cascaded: false);
 
         var newRowDefaults = new Dictionary<int, RowDefaults>();
         foreach (var (values, (table, provided)) in newRows)
@@ -2560,15 +2599,12 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
 
     private int Delete(DeleteStatement statement)
     {
+        _scalarRunner.OpenSubquerySources(statement);
         var (tables, kinds, ons, groupBases) = ResolveSource(statement.From);
         var columns = tables.SelectMany(t => t.Columns).ToList();
 
         int ti = DeleteTarget(tables, statement.TargetTable);
         Table target = TargetTable(tables, ti);
-        // Once the target is resolved and before the joined rows are read, as ACE refuses a read-only database after
-        // a missing table (verified).
-        target.BeginDelete();
-
         // With no WHERE over one table, ACE empties the table in one go rather than row by row — unless an enforced
         // relationship from another table names it as the parent, when it deletes row by row as below; its own
         // relationships alone leave it emptied in one go (both measured, whole-file diff: WholeFileParityProbeTest).
@@ -2577,9 +2613,11 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         // and a check that fails only once some rows are gone). A table holding a complex column takes this path
         // too, and its values' flat rows stay where they are, owned by no row (verified through DAO and ACE's OLE DB
         // alike). No row is read but to be counted.
+        // ACE takes the table whole to empty it, and where it is not to be had — another user has it open — deletes
+        // row by row after all (measured, locking.md §7.3).
         bool wholeTable = statement.Where is null && statement.From is NamedTable
             && ChildRelationshipsOf(target.Name).All(r => _database.Catalog.Names.Equals(r.Table, target.Name));
-        if (wholeTable && target.Definition.CheckConstraints.Count == 0)
+        if (wholeTable && target.Definition.CheckConstraints.Count == 0 && target.BeginEmptying())
         {
             int rows = target.Rows(target.DecodeOnly([])).Count();
             target.Truncate();
@@ -2587,6 +2625,9 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             return rows;
         }
 
+        // Once the target is resolved and before the joined rows are read, as ACE refuses a read-only database after
+        // a missing table (verified).
+        target.BeginDelete();
         List<(RowId Id, object?[] Values)[]> joinRows = JoinRows(
             tables, kinds, ons, groupBases, statement.From, statement.Where, asWritten: false, columns);
         CompleteRows(joinRows, tables, new Dictionary<int, HashSet<int>?> { [ti] = null });
@@ -2603,28 +2644,24 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             deleted.TryAdd(combo[ti].Id, combo[ti].Values); // one delete per distinct target row
         }
 
-        // Each row's page is locked before the row is deleted, and read from the file under the lock. A row whose page
-        // so read is not the one this connection read it of is taken as read, as ACE takes it (measured, locking.md
-        // §6): one another user changed is deleted as it now is, whether or not it still matches the WHERE — a DELETE
-        // does not ask again, where an UPDATE does — and one another user deleted is counted, nothing written for it.
-        int gone = 0;
-        foreach (RowId id in deleted.Keys.ToList())
+        // Row by row, as ACE goes (measured, locking.md §7.3): each row's page is locked before the row is deleted, and
+        // read from the file under the lock, and the row is deleted before the next row's page is locked. A row whose
+        // page so read is not the one this connection read it of is taken as read, as ACE takes it (measured,
+        // locking.md §6): one another user changed is deleted as it now is, whether or not it still matches the WHERE
+        // — a DELETE does not ask again, where an UPDATE does — and one another user deleted is counted, nothing
+        // written for it.
+        IEnumerable<(RowId Id, object?[] Values)> Locked()
         {
-            if (!target.LockRow(id, out object?[]? asRead)) continue;
-            if (asRead is not null)
-            {
-                deleted[id] = asRead;
-                continue;
-            }
-            deleted.Remove(id);
-            target.PassOver(id);
-            gone++;
+            foreach ((RowId id, object?[] values) in deleted)
+                if (!target.LockRow(id, out object?[]? asRead)) yield return (id, values);
+                else if (asRead is not null) yield return (id, asRead);
+                else target.PassOver(id);
         }
 
         // Delete the distinct target rows and everything ON DELETE CASCADE reaches, children before parents.
-        CascadeDelete(target, deleted.Select(kv => (kv.Key, kv.Value)));
+        CascadeDelete(target, Locked());
 
-        int affected = deleted.Count + withoutRow + gone;
+        int affected = deleted.Count + withoutRow;
         if (_session is not null) _session.RowCount = affected;
         return affected;
     }

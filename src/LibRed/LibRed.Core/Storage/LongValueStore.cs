@@ -276,7 +276,14 @@ public sealed class LongValueStore(PageChannel channel)
                 $"LVAL page {pageNumber} declares {parsed.FreeSpace} free bytes but its row geometry has {physicalFree}.");
         // Row data + its directory entry; a compressed value needs room for its uncompressed bytes.
         int needed = Math.Max(row.Length, uncompressed?.Length ?? 0) + slotSize;
-        if (physicalFree < needed) return null;
+        if (physicalFree < needed)
+        {
+            // The page was taken to be written and is left as it was: inside a transaction its place among the page
+            // locks is the one it has here, whatever changes it later, as ACE keeps a page it tried a value on and
+            // then freed the row's old value from (measured, locking.md §8.9). Nothing of it is written.
+            if (_channel.InTransaction) _channel.WritePage(pageNumber, page);
+            return null;
+        }
 
         uncompressed?.CopyTo(page.AsSpan(lowest - uncompressed.Length));
         DataPage.TryAppendRow(page, format, row, RowSlotFlags.None, out int newRow); // room proven above

@@ -124,22 +124,35 @@ with `--held` prints the locks still held at each `end` marker. After `kill` the
 ## Tracing without ProcMon
 
 ACE runs inside the process that uses it, so the tool can record ACE's file calls itself. With `--trace <file.csv>`
-it loads the provider before the open, points the import-table entries of every module that is not Windows', .NET's
-or its own (ACECORE.DLL, ACEOLEDB.DLL, the `mso*` DLLs, the Click-to-Run layer, `oledb32.dll`) at hooks, and each
-hook calls the real function, records the call and returns the real result and last-error. Nothing ACE does is
-changed, but for the two options that ask for it (`--computer-name`, `--delete-lock-file-after-close`) and the
-`on-unlock` command. Rows are kept in memory and written after each command, never inside a hook; the hooks are removed before
-the process exits.
+it loads the provider before the open and hooks two layers, each hook calling the real function, recording the call
+and returning the real result:
+
+- **The file API**, for opens, deletes, file-pointer moves, sizes and flushes: the import-table entries of every
+  module that is not Windows', .NET's or its own (ACECORE.DLL, ACEOLEDB.DLL, the `mso*` DLLs, the Click-to-Run
+  layer, `oledb32.dll`).
+- **The system calls** `NtReadFile`, `NtWriteFile`, `NtLockFile`, `NtUnlockFile` and `NtClose`, for reads, writes,
+  byte-range locks and closes: the import-table entries of `kernel32.dll` and `kernelbase.dll`, which every caller
+  in the process passes — ACE through its imports, and .NET code (LibRed) through none. Each sits behind a filter of
+  x64 machine code that sends on to the hook only a call on a handle whose open was recorded: no other call in the
+  process reaches managed code (a thread being torn down still closes handles, and can run none). `NtCreateFile`
+  is hooked the same way behind a filter on the calling thread, for a caller that opens files through no import
+  table (`AceCallTrace.WatchOpensOfThisThread`, which `test/LibRed.Engine.AccessTests`' `LockOrderParityAccessTests`
+  sets around LibRed's open, with `AceCallTrace.Only` naming its database); the tool itself never sets it.
+
+Nothing ACE does is changed, but for the two options that ask for it (`--computer-name`,
+`--delete-lock-file-after-close`) and the `on-unlock` command. Rows are kept in memory and written after each
+command, never inside a hook; the hooks are removed before the process exits. The trace runs in an **x64 process
+only**: the filters are x64 code.
 
 **What it records**, one row per call, in call order per thread:
 
 | Call | Row (`Operation`) | `Detail` |
 |---|---|---|
-| `LockFileEx`, `LockFile` | `LockFile` | `Exclusive`, `Offset`, `Length`, `Fail Immediately` |
-| `UnlockFileEx`, `UnlockFile` | `UnlockFileSingle` | `Offset`, `Length` |
-| `ReadFile`, `WriteFile` | `ReadFile`, `WriteFile` | `Offset` (from the `OVERLAPPED`, else the file pointer), `Length` asked, `Bytes` moved, `Data`: the first 32 bytes as hex |
+| `NtLockFile` (`LockFileEx`, `LockFile`) | `LockFile` | `Exclusive`, `Offset`, `Length`, `Fail Immediately` |
+| `NtUnlockFile` (`UnlockFileEx`, `UnlockFile`) | `UnlockFileSingle` | `Offset`, `Length` |
+| `NtReadFile`, `NtWriteFile` (`ReadFile`, `WriteFile`) | `ReadFile`, `WriteFile` | `Offset` (the call's, else the file pointer), `Length` asked, `Bytes` moved, `Data`: the first 32 bytes as hex |
 | `CreateFileW/A` | `CreateFile` | access, disposition, flags, share mode |
-| `CloseHandle` (of a file) | `CloseFile` | |
+| `NtClose` (`CloseHandle`, of a file) | `CloseFile` | |
 | `DeleteFileW/A` | `SetDispositionInformationFile` | |
 | `SetEndOfFile` | `SetEndOfFileInformationFile` | `EndOfFile` |
 | `SetFilePointer(Ex)` | `SetPositionInformationFile` | method, distance, new position |
@@ -191,17 +204,17 @@ as it reads a capture: the same columns, operation names and `Detail` wording, t
 
 **Less than ProcMon:** only this process (another program on the file — Access itself, a second
 `jetlockscenario` — needs its own trace, merged with `--merge`, or a ProcMon capture); only the calls listed
-above; and only calls made through a module's import table: a function ACE were to find with
-`GetProcAddress`, or a direct `Nt*` call, is not recorded (ACECORE.DLL imports none of `Nt*`, `ReadFileEx`,
-`ReadFileScatter` or the file-mapping functions; check `.hooks.txt` after an ACE update). ACECORE.DLL does not import
-`CreateFile` itself: the opens of the database and the lock file are recorded because the module that makes them for
-it is hooked too. Queries ProcMon shows that
+above; and, of the file-API calls, only those made through a module's import table: an open ACE were to make
+through a function found with `GetProcAddress` is not recorded, nor then any call on that handle (ACECORE.DLL
+imports none of `ReadFileEx`, `ReadFileScatter` or the file-mapping functions; check `.hooks.txt` after an ACE
+update). ACECORE.DLL does not import `CreateFile` itself: the opens of the database and the lock file are recorded
+because the module that makes them for it is hooked too. Queries ProcMon shows that
 are not in the table above (`GetFileAttributes`, `GetFileInformationByHandle`, `FindFirstFile`) are not recorded.
-Calls by Windows' own DLLs and by .NET are not recorded, which is why the markers are written as rows by the tool
-itself. A module first loaded during the open is hooked only after it, and the tool prints a warning naming it;
-`ACEWSTR.DLL`, ACE's message strings, is always named there and imports nothing but `CloseHandle` of the functions
-above. A `kill` writes the rows recorded so far first. Measured with x64 ACE 16 (Microsoft 365); an x86 build is not
-tried.
+The opens Windows' own DLLs and .NET make are not recorded, which is why the markers are written as rows by the tool
+itself. A module first loaded during the open is hooked only after it, and the tool prints a warning naming it. A
+`kill` writes the rows recorded so far first. Measured with x64 ACE 16 (Microsoft 365), whose trace is row for row
+the one the file-API hooks of every call gave before reads, writes, locks and closes were recorded at the system
+calls; the trace does not run in an x86 process.
 
 ## ProcMon
 

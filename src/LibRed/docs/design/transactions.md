@@ -8,7 +8,7 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > (`page → uncommitted bytes`) instead of writing them through to disk and the shared page cache. Reads on the
 > owning channel see the overlay (read-your-writes); every other channel on the file sees only committed
 > state — so a concurrent reader never observes an uncommitted page. **Commit** replays the overlay to
-> disk + shared cache in ascending page order; **rollback** simply discards it (nothing to restore, truncate,
+> disk + shared cache in the order ACE writes a batch's pages (`format/locking.md` §8.1); **rollback** simply discards it (nothing to restore, truncate,
 > or flush); **savepoints** snapshot the prior overlay state per frame (`Transaction`). This gives
 > **read-committed** isolation **without holding exclusive locks for the transaction's lifetime** — so the
 > writer-serialization / reader-blocking of strict 2PL (§4) is not needed for isolation, and EF's parallel
@@ -79,7 +79,7 @@ Status: **draft / accepted direction** · Date: 2026-07-18
 > one process" below). And it does the **commit slots**: `BatchPublisher.PublishBatch`, which every publication goes through —
 > a commit's overlay and a write outside a transaction alike — writes appended pages, then `00 00` before two or
 > more existing pages, the pages, and the counter plus one, to slot *n* as shared user *n* or slot 0 holding the
-> file exclusively; page 0 is written only up to the table. A registered user's channel has a `PageCache` of
+> file exclusively; page 0 is written whole, its table taken from the file as it is written. A registered user's channel has a `PageCache` of
 > its own and reads the table on its tick, every 5 seconds from its open, as ACE's user does, and at no statement,
 > lock or commit (`BatchPublisher`'s tick, `PageCache.Poll`); when a slot other than its own has moved
 > (its own slot does not count, whoever wrote it), it drops every cached page and marks the schema changed. The exclusive holder's use of slot 0 follows the

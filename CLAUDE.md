@@ -441,6 +441,12 @@ parser: the lexer/parser are pre-generated and committed under `LibRed.Sql/Gramm
 >   `*.AccessTests` projects. ACE's deferred write comes about 510 ms after a statement only when that statement
 >   begins a second or more after ACE's previous deferred write; begun sooner, ACE may hold it, locks and all,
 >   until its next statement — a test that waits on ACE's write keeps ACE's statements 1.5 s apart.
+> - **The order of the calls** is held to ACE's by `LockOrderParityAccessTests` (`LibRed.Engine.AccessTests`): each
+>   scenario runs through ACE and through LibRed with the recorder of `tools/JetLockScenario/AceCallTrace.cs`
+>   hooked in, and their lock, unlock and write calls are compared line by line (`locking.md` §8.9 is the model).
+>   A scenario takes about 25 s and there are over a hundred: run the ones a change touches, with
+>   `--filter "FullyQualifiedName~LockOrderParityAccessTests&DisplayName~<scenario>"`. Two runs of unlocks are
+>   compared as sets, by the owner's decision: the tables a join `UPDATE` closes, and the tables a `COMMIT` closes.
 >
 > See `src/LibRed/README.md` for the full statement of what is and isn't safe before designing anything concurrent.
 
@@ -515,7 +521,7 @@ exactly, and say what was measured. A `PostToolUse` hook stops the turn after ev
   `.ps1`/`.g4`, and any `python` invocation) — these bypass file checkpointing, so `/rewind` cannot undo them.
   Use `Edit`/`Write`.
 - **`LibRed.Core.AccessTests` or `LibRed.Engine.AccessTests` in the foreground with no `--filter`** — they are
-  ~12 and ~4.5 minutes, and waiting on them is dead session time. Add a `--filter` naming the tests that cover
+  ~12 minutes and well over 50 (`LockOrderParityAccessTests` alone is ~50 minutes), and waiting on them is dead session time. Add a `--filter` naming the tests that cover
   the change, or pass `run_in_background` and carry on working while they run. The other suites are unaffected.
 
 `dotnet build`/`test`/`restore` and, in Bash, `git status`/`diff`/`log`/`show`/`branch`/`add`/`commit`/`push`

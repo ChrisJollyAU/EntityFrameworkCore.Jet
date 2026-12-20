@@ -485,6 +485,18 @@ public sealed class PageChannel : IDisposable
         _locks?.EnterExclusive(pageNumber);
         try
         {
+            // Page 0 ends in the commit-slot table, and every slot but this user's own belongs to another user, who writes it
+            // with no lock (locking.md §8.1). ACE writes the page whole all the same (measured: a format-version raise),
+            // the table as it has it; here the table is taken from the file as the page is written — this user's slot
+            // as the batch has just written it — so that a slot another user moved since the page was locked stays.
+            if (pageNumber == 0 && _cache.FileLength >= PageSize)
+            {
+                byte[] merged = new byte[PageSize];
+                ReadFromFile(0, merged);
+                source.AsSpan(0, _format.CommitByteTableOffset).CopyTo(merged);
+                source = merged;
+            }
+
             // The cache holds plaintext and the disk ciphertext: a copy is encrypted on the way to disk.
             ReadOnlySpan<byte> toDisk = source.AsSpan(0, PageSize);
             if (_codec is not null)
@@ -493,12 +505,6 @@ public sealed class PageChannel : IDisposable
                 lock (_io) _codec.EncryptPage(pageNumber, encrypted);
                 toDisk = encrypted;
             }
-
-            // Page 0 ends in the commit-slot table, and every slot but this user's own belongs to another user, who writes it
-            // with no lock (locking.md §8.1). So page 0 is written up to the table and no further, and its cached image takes
-            // the table from the file. Our own slot is the batch's to write.
-            int table = pageNumber == 0 ? _format.CommitByteTableOffset : PageSize;
-            if (table < PageSize) toDisk = toDisk[..table];
 
             // A page past the end of the file lies inside it by now: the batch's one-byte write grew the file over its new
             // pages first.
@@ -509,23 +515,11 @@ public sealed class PageChannel : IDisposable
                 {
                     _stream.Seek(offset, SeekOrigin.Begin);
                     _stream.Write(toDisk);
-                    // A partial write is shorter than the stream's buffer: handed to the OS now, as a whole page's goes.
-                    if (table < PageSize) _stream.Flush(flushToDisk: false);
                 }
                 catch (IOException refused) when (FileRefuses(refused)) { throw CouldNotSave(refused); }
             }
             if (offset + PageSize > _cache.FileLength)
                 _cache.SetFileLength(Math.Max(FileLengthOnDisk(), offset + PageSize));
-
-            if (table < PageSize)
-            {
-                // The table is taken back as the file has it. The whole page is read — a read as long as the stream's buffer
-                // goes straight to the file — and only the table is kept from it.
-                byte[] merged = new byte[PageSize];
-                ReadFromFile(0, merged);
-                source.AsSpan(0, table).CopyTo(merged);
-                source = merged;
-            }
 
             // Write through: the pool now holds the just-written plaintext image.
             _cache.Adopt(pageNumber, source);
@@ -1045,7 +1039,18 @@ public sealed class PageChannel : IDisposable
     {
         if (_tx.Active is null || _readOnly) return true;
         PageRecord record = _tx.Get(pageNumber);
-        return record.Joined || Join(record, purpose ?? JetLockPurpose.PageWrite);
+        if (!record.Joined) return Join(record, purpose ?? JetLockPurpose.PageWrite);
+        // A page the allocator handed this statement, written with no lock (TakeForWrite), and let go with the row that
+        // took it (EndLevel): a later row of the statement that comes to the page locks it, where it lies among the
+        // locks let go, as ACE's UPDATE on its own locks it — and not the page it takes and never comes back to, nor
+        // any inside a transaction (measured, locking.md §8.9).
+        if (_user is null || record.Hold is not { Locked: false } unlocked || unlocked.Owner != _ledger.LetGoEarly) return true;
+        if (_ledger.Take(_ledger.LetGoEarly, JetLockRegion.WriteRead, pageNumber, exclusive: true,
+                purpose ?? JetLockPurpose.PageWrite, out _, before: unlocked) is not { } locked)
+            return false;
+        _ledger.Release(unlocked);
+        record.Hold = locked;
+        return true;
     }
 
     /// <summary>Takes this user's write lock on <paramref name="pageNumber"/>, an index page the open transaction goes through
@@ -1062,6 +1067,66 @@ public sealed class PageChannel : IDisposable
         // Its parse stays the committed one's: the image is that one.
         if (TryGetCommittedParsed(pageNumber, out object? parsed) && parsed is not null) record.Parsed = parsed;
         record.Image = committed;
+    }
+
+    /// <summary>Where a level begun now starts among the innermost frame's page locks (<see cref="EndLevel"/>).</summary>
+    internal int LevelMark => _tx.Active is null ? 0 : _ledger.Count(_tx.Frame);
+
+    /// <summary>Ends the level begun at <paramref name="mark"/> (<see cref="LevelMark"/>) — a row a statement writes —
+    /// as ACE ends it (measured, locking.md §8.9): the row hands its page locks over one at a time from the newest, so
+    /// that they lie the other way round. An <c>UPDATE</c>'s row on its own (<paramref name="letGo"/>) hands them to
+    /// the locks the statement has let go (<see cref="LetGo"/>): they wait for its batch, after those let go before
+    /// them. Every other row hands them to the statement.</summary>
+    internal void EndLevel(int mark, bool letGo)
+    {
+        if (_tx.Active is not null && Statement is { } statement)
+            _ledger.HandOver(_tx.Frame, mark, letGo && statement.OnItsOwn ? _ledger.LetGoEarly : _tx.Frame);
+    }
+
+    /// <summary>An <c>UPDATE</c> comes to its next row: the level of the row before it ends (<see cref="EndRow"/>), and
+    /// this row's begins with the lock of its page, to last until the statement's next row or its end — so that the
+    /// rows a cascade of it writes are inside it, as ACE lets a parent row's pages and its children's go as one row's
+    /// (measured, locking.md §8.9). Any other statement's rows are no such level.</summary>
+    internal void BeginRow()
+    {
+        EndRow();
+        if (_tx.Active is null || Statement is not { Updates: true } statement) return;
+        statement.RowLevel = LevelMark;
+        statement.RowTables = Locks.TransactionLocks;
+    }
+
+    // Ends the level of the row the running UPDATE is on, if one is open: at its next row, and as the statement ends. A
+    // statement on its own closes the child tables the row looked in, where ACE's UPDATE opens and closes them for each
+    // row whose key it changes (measured, locking.md §6.4).
+    private void EndRow()
+    {
+        if (Statement is not { RowLevel: { } mark } statement) return;
+        statement.RowLevel = null;
+        EndLevel(mark, letGo: true);
+        if (statement.OnItsOwn) Locks.CloseTables(statement.RowTables);
+    }
+
+    // What a statement on its own relied on is asked while the tables it read are still open, by a registered user: its
+    // locks keep it so from here to its batch, and nothing is opened again once the tables are closed, as ACE opens none
+    // (measured: its DELETE of a parent row closes the child tables before it counts, and opens none after). With no
+    // Jet user the conditions wait for the publication lock (PublishTransaction).
+    private void AskDependenciesNow()
+    {
+        if (_user is null) return;
+        CheckDependencies();
+        _tx.Dependencies.Clear();   // asked: its batch asks none of them again
+    }
+
+    /// <summary>Lets go of the open transaction's write lock on <paramref name="pageNumber"/> as a statement on its own
+    /// is done with it, though its batch is still to be written: it waits for the batch, after the locks the statement
+    /// let go before it and ahead of the pages it still holds, as ACE lets go of page 1 when an allocation ends and of a
+    /// definition page when its AutoNumber is drawn (measured, locking.md §8.9). The page stays the transaction's.
+    /// Inside a caller's transaction nothing is let go.</summary>
+    internal void LetGo(int pageNumber)
+    {
+        if (Statement is { OnItsOwn: true } && !_publisher.Closing
+            && _tx.Find(pageNumber) is { Hold: { } hold } && hold.Owner != _ledger.LetGoEarly)
+            _ledger.Move(hold, _ledger.LetGoEarly);
     }
 
     /// <summary>Locks the page of a row a statement is about to update or delete, as its write locks it
@@ -1211,6 +1276,9 @@ public sealed class PageChannel : IDisposable
         PageRecord record = _tx.Get(pageNumber);
         byte[]? baseline = atCommit ? Committed(pageNumber) : record.Derived;
         byte[]? prior = record.Image;
+        // A page's lock has its place among its level's where the page is first changed, not where it was locked, as ACE
+        // lets them go (measured, locking.md §8.9).
+        if (prior is null && record.Hold is { Owner: { } level } first && level != _ledger.LetGoEarly) _ledger.Move(first, level);
         if (transaction.NeedsBeforeImage(pageNumber)) transaction.RecordBeforeImage(pageNumber, prior);
         if (!record.Changed
             && (rewrite || !((prior ?? baseline) is { } before && source[..PageSize].SequenceEqual(before.AsSpan(0, PageSize)))))
@@ -1218,6 +1286,9 @@ public sealed class PageChannel : IDisposable
             record.Changed = true;
             _tx.Changed.Add(pageNumber);
         }
+        // What this write does to the page's rows is the last thing done to them, which places the page in the batch.
+        if ((prior ?? baseline) is { } was && BatchPublisher.RowChange(was, source, Format) is var change and not 0)
+            record.RowChange = change;
         bool rebased = published is not null && baseline is not null;
         record.Image = rebased
             ? Counters.Rebased(pageNumber, source[..PageSize], published!, baseline!)
@@ -1247,7 +1318,7 @@ public sealed class PageChannel : IDisposable
     // rewrites (CatalogRewrite). The new pages, which a batch writes first, are those past the end of the file as the
     // transaction saw it and those the allocator handed out.
     private PageBatch Gather(int[] pages, Func<int, byte[]> imageOf, Func<int, byte[]?> baselineOf,
-        Func<int, object?> parsedOf, Func<int, bool>? changed = null)
+        Func<int, object?> parsedOf, Func<int, bool>? changed = null, Func<int, int>? rowChangeOf = null)
     {
         var batch = new PageBatch { PageCount = CommittedPageCount };
         foreach (int page in pages)
@@ -1261,6 +1332,9 @@ public sealed class PageChannel : IDisposable
                 continue;
             batch.Images[page] = image;
             batch.Baselines[page] = baseline;
+            // A page written once, outside a transaction, is placed by that one write.
+            batch.RowChanges[page] = rowChangeOf?.Invoke(page)
+                ?? (baseline is null ? 0 : BatchPublisher.RowChange(baseline, image, Format));
             if (baseline is null || _taken.Contains(page)) batch.New.Add(page);
             if (ReferenceEquals(image, written) && parsedOf(page) is { } parsed) batch.Parsed[page] = parsed;
             batch.PageCount = Math.Max(batch.PageCount, page + 1);
@@ -1359,19 +1433,54 @@ public sealed class PageChannel : IDisposable
 
     // Writes the counting left to the statement's end from the <from>th row on, and forgets it: a table's rows of one kind in
     // one write. The tables a cascade reached come first, in the order their first rows went, and the statement's own table —
-    // the first it wrote a row of — last, as ACE's cascading DELETE locks them (measured).
-    private void WriteCounts(int from, bool failed)
+    // the first it wrote a row of — last, as ACE's cascading DELETE locks them inside a transaction (measured); the rows
+    // of a transaction's statements stand so already (ReleaseSavepoint: <arranged>), the oldest statement's first.
+    // <cascaded>: a statement on its own, as it ends and before its commit's own locks — only the tables a cascade
+    // reached, the one reached last first (measured), their locks among the statement's; its own table is left to the
+    // commit.
+    private void WriteCounts(int from, bool failed, bool cascaded = false, bool arranged = false)
     {
         var counts = _tx.Counts.Skip(from).Select((c, i) => (c.Page, c.Row, c.Count, Standing: from + i < _tx.CountsStanding))
             .GroupBy(c => (c.Page, c.Count.Method))
             .Select(g => (g.Key.Page, Rows: (IReadOnlyList<HashSet<int>>)[.. g.Select(c => c.Row)],
                 Standing: g.Count(c => c.Standing), g.First().Count)).ToList();
+        int own = counts.Count == 0 ? -1 : counts[0].Page;
+        if (cascaded)
+        {
+            foreach (var count in counts.Where(c => c.Page != own).Reverse())
+                count.Count(count.Rows, count.Standing, failed, last: false);
+            _tx.Counts.RemoveAll(c => c.Page != own);
+            _tx.CountsStanding = _tx.Counts.Count;
+            // And it closes what it read its rows from and the child tables it looked in before its commit counts on
+            // its own table, which is closed after its batch (measured, locking.md §8.9). Not an UPDATE: the tables it
+            // writes and the one its WHERE asks stay open to its end, and the child tables of a row it re-keys went
+            // with the row (EndRow).
+            if (Statement is { Updates: false })
+            {
+                AskDependenciesNow();
+                Locks.CloseSources();
+                if (own >= 0) Locks.CloseTables(from: 0, but: own);
+            }
+            return;
+        }
         _tx.Counts.RemoveRange(from, _tx.Counts.Count - from);
         _tx.CountsStanding = Math.Min(_tx.CountsStanding, from);
-        if (counts.Count == 0) return;
-        int own = counts[0].Page;
-        foreach (var count in counts.Where(c => c.Page != own).Concat(counts.Where(c => c.Page == own)))
-            count.Count(count.Rows, count.Standing, failed, last: count.Page == own);
+        if (!arranged) counts = [.. counts.Where(c => c.Page != own), .. counts.Where(c => c.Page == own)];
+        for (int i = 0; i < counts.Count; i++)
+        {
+            // A definition page let go after publishing its AutoNumbers is locked again in its table's turn.
+            if (_tx.Find(counts[i].Page) is { PublishedEarly: not null } early) LockToCount(early);
+            counts[i].Count(counts[i].Rows, counts[i].Standing, failed, last: arranged ? i == counts.Count - 1 : counts[i].Page == own);
+        }
+    }
+
+    // Asks each condition the open transaction read and relied on whether it still holds: one that does not refuses the
+    // commit.
+    private void CheckDependencies()
+    {
+        foreach ((Func<bool> stillHolds, string violation, _) in _tx.Dependencies)
+            if (!stillHolds())
+                throw new InvalidOperationException(violation);
     }
 
     // A statement that failed keeps the counting of what it had done, as ACE's does, before its writes are undone (measured):
@@ -1426,7 +1535,12 @@ public sealed class PageChannel : IDisposable
                 if (PageHeader.ReadType(tdef) != PageType.TableDefinition || current == kept) break;
                 if (!locked)
                 {
-                    LockForUpdate(page);
+                    // A statement that failed inside a caller's transaction leaves the page's lock to the COMMIT, as
+                    // its counting did (RowInserter.LockForCounts) — but for the page of an AutoNumber, which the
+                    // statement locked first and which is written ahead of the COMMIT.
+                    if (!(failed && !onCommitted && InUserTransaction && !Counters.Offsets(page).Any(IsAutoNumber)
+                            && LockAtCommit(page, counts: true)))
+                        LockForUpdate(page);
                     continue;
                 }
                 BinaryPrimitives.WriteInt32LittleEndian(tdef.AsSpan(offset), kept);
@@ -1501,13 +1615,19 @@ public sealed class PageChannel : IDisposable
     private void LookAtCommit()
     {
         if (_readOnly) return;
-        if (_tx.Releasing.Exists(r => r.Own))
-        {
-            if (_tx.SchemaDirty) return;
-            _tx.LookedForStaged = Allocator.Look([.. _tx.Releasing.Where(r => r.AtLook && r.Own).Select(r => r.Page)]);
-            if (_tx.LookedForStaged) _tx.Releasing.RemoveAll(r => r.AtLook && r.Own);
-        }
+        if (_tx.Releasing.Exists(r => r.Own)) LookForGivenBack();
         else if (Allocator.IsLookDue && Statement is not { OnItsOwn: true }) Allocator.Look();
+    }
+
+    /// <summary>The look a statement on its own makes for the pages it has given back since it last looked: as it ends
+    /// (<see cref="LookAtCommit"/>), and before that as its <c>UPDATE</c> comes to free the long value a later row
+    /// replaces, as ACE's looks there (measured, locking.md §5.6). With none given back since, it does not look.</summary>
+    internal void LookForGivenBack()
+    {
+        if (_readOnly || _tx.SchemaDirty || !_tx.Releasing.Skip(_tx.LookedFor).Any(r => r.Own)) return;
+        if (!Allocator.Look([.. _tx.Releasing.Where(r => r.AtLook && r.Own).Select(r => r.Page)])) return;
+        _tx.Releasing.RemoveAll(r => r.AtLook && r.Own);
+        _tx.LookedFor = _tx.Releasing.Count;
     }
 
     // ----- The transaction.
@@ -1564,15 +1684,41 @@ public sealed class PageChannel : IDisposable
     public void CommitTransaction(bool flush = true)
     {
         if (_tx.Active is null) return;
-        // The definition pages its design changes wrote, in the order they wrote them, ahead of the counting and of
-        // MSysObjects' definition page.
-        LockLeftToCommit();
-        CatalogRewrite.StatementEnded();
-        WriteCounts(0, failed: false);
-        LookAtCommit();
-        Allocator.ReturnGroups();
-        ReclaimRetiredRecords();
-        PublishTransaction(synchronous: flush, later: !flush && !_publisher.Closing);
+        // An UPDATE on its own asks what it relied on once every row is written, while its last row's child tables are
+        // still open (AskDependenciesNow).
+        if (Statement is { OnItsOwn: true, Updates: true }) AskDependenciesNow();
+        EndRow();
+        bool onItsOwn = Statement is { OnItsOwn: true };
+        if (onItsOwn) WriteCounts(0, failed: false, cascaded: true);
+        // The locks the commit itself takes are a level of their own, above the statements': the newest in a COMMIT, and
+        // let go after a statement on its own's (PublishTransaction).
+        _tx.PushFrame();
+        try
+        {
+            // The definition pages its design changes wrote, in the order they wrote them, ahead of the counting and of
+            // MSysObjects' definition page.
+            LockLeftToCommit();
+            // Page 0 with the version a statement raised is the commit's to write: its place among the locks is here,
+            // after the definition pages, as ACE's is (measured, locking.md §8.9).
+            if (_tx.FormatRaisedTo != 0 && _tx.Find(0) is { Hold: { } raised }) _ledger.Move(raised, _tx.Frame);
+            CatalogRewrite.StatementEnded();
+            // A definition page it let go of after publishing its AutoNumbers is locked again, and its counting goes
+            // onto the page as the file has it now, in its table's turn among the pages the commit counts on, as ACE's
+            // COMMIT locks them (measured, locking.md §8.4); one with no counting left, after them.
+            WriteCounts(0, failed: false, arranged: !onItsOwn);
+            foreach (PageRecord record in _tx.Records.Where(r => r.PublishedEarly is not null).ToArray()) LockToCount(record);
+            LookAtCommit();
+            Allocator.ReturnGroups();
+            ReclaimRetiredRecords();
+            PublishTransaction(synchronous: flush, later: !flush && !_publisher.Closing);
+        }
+        catch when (_tx.Active is not null)
+        {
+            // The transaction stays open, to commit again or roll back: what the commit locked is its own from now on.
+            _ledger.MoveAll(_tx.Frame, _tx.Frames[^2]);
+            _tx.PopFrame();
+            throw;
+        }
         Allocator.TakenEarly(null);   // the pages it took early are the committed file's now
         Counters.Clear();   // the counters it kept are on its TDEF pages
         if (flush)
@@ -1584,16 +1730,14 @@ public sealed class PageChannel : IDisposable
     // caller to roll back. Returns whether the batch wrote anything. synchronous: the user's own COMMIT; a transaction that
     // changed the design is written so whoever commits it. later: an implicit commit, whose batch waits to be written with its
     // page locks held — never a design change's, which ACE writes inside the statement.
-    private bool PublishTransaction(bool synchronous = false, bool later = false)
+    // endsTables: false for a batch a rollback writes, which leaves the rolled-back statement's tables to its end.
+    private bool PublishTransaction(bool synchronous = false, bool later = false, bool endsTables = true)
     {
         bool wrote = false;
         // The catalog's definition page, where a statement asked for it at its batch (CatalogRewrite.Publishing).
         CatalogRewrite.Publishing();
         _cache.PublishLocked(() =>
         {
-            // A definition page it let go of after publishing its AutoNumbers is locked again, briefly, and its counting goes
-            // onto the page as the file has it now, as ACE's COMMIT does (locking.md §8.4).
-            foreach (PageRecord record in _tx.Records.Where(r => r.PublishedEarly is not null).ToArray()) LockToCount(record);
             int[] pages = _tx.ImagedPagesSorted();
             // Another user may have grown the file past a page this transaction appended since this user last measured it.
             if (_user is not null) _cache.SetFileLength(FileLengthOnDisk());
@@ -1613,17 +1757,23 @@ public sealed class PageChannel : IDisposable
             }
 
             // And what the transaction merely read and relied on, evaluated inside the publication lock.
-            foreach ((Func<bool> stillHolds, string violation, _) in _tx.Dependencies)
-                if (!stillHolds())
-                    throw new InvalidOperationException(violation);
+            CheckDependencies();
 
             PageBatch batch = Gather(pages, page => _tx.Find(page)!.Image!, page => _tx.Find(page)!.Derived,
-                page => _tx.Find(page)!.Parsed, page => _tx.Find(page)!.Changed);
+                page => _tx.Find(page)!.Parsed, page => _tx.Find(page)!.Changed, page => _tx.Find(page)!.RowChange);
             bool dirty = _tx.SchemaDirty;
             // Not a design change's, nor what a statement commits after it has written one: ACE writes a design change,
             // whole, inside the statement.
             bool waits = later && !dirty && !_scope.DesignWritten && _publisher.Defers;
-            if (waits) wrote = PublishLater(batch, _tx.Frames);   // its page locks wait with it (locking.md §8.2)
+            // Its page locks wait with it (locking.md §8.2), to be let go the newest first — the statement's, then the
+            // keys' bytes, then those its commit took, as ACE lets a statement on its own's go (locking.md §8.9): so
+            // the commit's wait lowest, the keys' bytes above them, the statement's on top.
+            if (waits)
+            {
+                if (endsTables) Locks.TransactionEnded(keysTo: _tx.Frame);
+                else Locks.KeysLetGo(_tx.Frame);
+                wrote = PublishLater(batch, [_tx.Frame, .. _tx.Frames.SkipLast(1)]);
+            }
             else
             {
                 // The batch ends with its slot write, and its page locks go now, as ACE's do (locking.md §8.1).
@@ -1634,19 +1784,24 @@ public sealed class PageChannel : IDisposable
             EndConsideredRows();
             // The pages it freed are now the session's: to hold until close, or to give back at its next look — which is
             // due, unless the commit has just made it (LookAtCommit).
-            bool looked = _tx.LookedForStaged;
-            foreach ((int page, bool atLook, bool own) in _tx.Releasing.ToArray())
+            (int Page, bool AtLook, bool Own)[] freed = [.. _tx.Releasing];
+            for (int i = 0; i < freed.Length; i++)
             {
-                if (atLook) Allocator.GiveBackAtLook(page);
-                else if (looked && own) _released.Add(page);
-                else GiveBack(page, atLook: false);
+                if (freed[i].AtLook) Allocator.GiveBackAtLook(freed[i].Page);
+                else if (i < _tx.LookedFor && freed[i].Own) _released.Add(freed[i].Page);
+                else GiveBack(freed[i].Page, atLook: false);
             }
+            // The page locks go the newest frame first, and in each the newest first; then its table and referenced-key
+            // locks, as ACE's go at COMMIT (locking.md §8.2).
+            // The close's own batch lets its page locks go in the order it took them (measured, locking.md §5.7).
             Hold[] left = DetachFrames(0);
+            if (!_publisher.Closing) Array.Reverse(left);
             EndTransactionState();
+            // A design change on its own, written inside the statement, lets go first of what it had let go to wait for
+            // its batch, and of its long-value bytes (ConnectionLocks.LetGoNow).
+            if (!waits && _scope.DesignWritten) Locks.LetGoNow(later: false);
             _ledger.Release(left);
-            // And its table and referenced-key locks, as ACE's go at COMMIT (locking.md §8.2) — the keys' with the batch, when
-            // that waits.
-            Locks.TransactionEnded(keysLater: waits);
+            if (!waits && endsTables) Locks.TransactionEnded();
             _statementSerial++;   // a table read under them asks again (StatementSerial)
             if (dirty) _cache.MarkSchemaChanged();
         });
@@ -1659,15 +1814,33 @@ public sealed class PageChannel : IDisposable
     public void RollbackTransaction(bool failed = false)
     {
         if (_tx.Active is not { } transaction) return;
-        if (failed) KeepCountsOfFailure(0);
         int tables = Locks.TablesOpen;
         Locks.RolledBack(depth: 1);   // the results handed back inside it are closed, as ACE's readers are
         PageAllocator.AllocationState? allocation = transaction.MarkAt(new Savepoint(0)).Allocation;
         if (allocation is not null) Allocator.LockGlobalMapsFor(allocation);
-        // Its page locks go last: the kept counters below are written back onto TDEF pages it may hold, and a page still held
-        // is written without waiting for another user.
         EndConsideredRows();
+        // The page locks a statement on its own had let go to wait for its batch (LetGo, EndLevel) are the rollback's
+        // to let go with the rest, as the oldest of them: no batch of the statement's is left for them to wait for.
+        Hold[] taken = _ledger.Detach(_tx.Frames[0]);
+        foreach (PageRecord record in _tx.Records)
+            if (record.Hold is { } hold && hold.Owner == _ledger.LetGoEarly) _ledger.Move(hold, _tx.Frames[0]);
+        foreach (Hold hold in taken) _ledger.Move(hold, _tx.Frames[0]);
         Hold[] locked = DetachFrames(0);
+        Array.Reverse(locked);   // let go the newest first, as ACE's ROLLBACK lets them go (locking.md §8.9)
+        if (failed)
+        {
+            // A statement that failed lets its pages go at once, the newest first — but for those the rollback writes
+            // straight away, the definition pages of the AutoNumbers it drew and the maps' pages, which stay held until
+            // they are written — then, an INSERT's, the bytes of the keys it referenced; and only then locks the
+            // definition pages of the counting it keeps. Its tables are closed after all of them, and an UPDATE's key
+            // bytes wait with what it keeps (measured, locking.md §8.5).
+            HashSet<int> written = [.. Counters.Pages(), .. _tx.Counts.Select(count => count.Page),
+                .. allocation is null ? [] : Allocator.GlobalMapPages(_ => true)];
+            _ledger.Release([.. locked.Where(held => !written.Contains(held.Lock.Page))]);
+            if (Statement is not { Updates: true }) Locks.KeysLetGo(null);
+            KeepCountsOfFailure(0);
+            locked = [.. locked.Where(held => written.Contains(held.Lock.Page)), .. DetachFrames(0)];
+        }
         byte raisedTo = _tx.FormatRaisedTo;
         EndTransactionState();   // the staged releases with it: a rolled-back free frees nothing
         try
@@ -1693,11 +1866,17 @@ public sealed class PageChannel : IDisposable
                         RaiseFormatVersion(raisedTo);
                     }
                     for (int table = 1; failedOnly && failed && table < tables && Allocator.IsLookDue; table++) Allocator.Look();
+                    HashSet<int> drawn = failed && !failedOnly ? [.. Counters.ToRestore(failed, failedOnly).Select(kept => kept.Page)] : [];
                     RestoreKeptCounters(failed, onCommitted: true, failedOnly);
                     if (failedOnly && failed && Allocator.IsLookDue) Allocator.Look();
                     // What a statement's failure keeps waits to be written, as ACE writes it about 500 ms after the statement
                     // (measured, locking.md §8.5); the AutoNumbers, and everything of a ROLLBACK, at once.
-                    PublishTransaction(later: failedOnly && failed && !_publisher.Closing);
+                    // A ROLLBACK's tables go as its first batch ends, ahead of its pages; a failed statement's after them.
+                    PublishTransaction(later: failedOnly && failed && !_publisher.Closing, endsTables: !failed);
+                    // A failed statement lets go of the definition page of the AutoNumbers it drew as they are written,
+                    // and locks it again for the counting it keeps, as ACE's does (measured, locking.md §8.5).
+                    _ledger.Release([.. locked.Where(held => drawn.Contains(held.Lock.Page))]);
+                    locked = [.. locked.Where(held => !drawn.Contains(held.Lock.Page))];
                 }
                 catch
                 {
@@ -1714,7 +1893,13 @@ public sealed class PageChannel : IDisposable
             // The table and referenced-key locks have gone already, as the first batch above ended (PublishTransaction); this
             // lets go of them only where that batch failed. So a failed UPDATE's bytes do not wait as ACE's do (locking.md
             // §11.3).
-            Locks.TransactionEnded(keysLater: failed && Locks.Updates && !_publisher.Closing);
+            LockOwner? keys = failed && Statement is { Updates: true } && !_publisher.Closing ? new LockOwner() : null;
+            Locks.TransactionEnded(keys);
+            if (keys is not null)
+            {
+                PublishLater(new PageBatch(), [keys]);
+                _ledger.ReleaseAll(keys, newestFirst: true);   // those with no lock behind them
+            }
             _statementSerial++;   // a table read under its locks asks again (StatementSerial)
         }
     }
@@ -1755,6 +1940,7 @@ public sealed class PageChannel : IDisposable
         Hold[] gone = RestoreOverlay(transaction.TakeForRollbackTo(savepoint), mark.PageCount, savepoint.Index);
         // Before the allocator's rollback, which may itself hold pages the undone writes took.
         _tx.Releasing.RemoveRange(mark.ReleaseCount, _tx.Releasing.Count - mark.ReleaseCount);
+        _tx.LookedFor = Math.Min(_tx.LookedFor, _tx.Releasing.Count);
         try
         {
             ResyncFormatVersion();   // page 0 may have been one of the restored images
@@ -1787,10 +1973,29 @@ public sealed class PageChannel : IDisposable
     {
         if (_tx.Active is not { } transaction)
             throw new InvalidOperationException("No transaction is in progress.");
-        // Its rows' counting stays with the transaction, whose COMMIT writes it (CountAtStatementEnd).
+        EndRow();
+        // Its rows' counting stays with the transaction, whose COMMIT writes it (CountAtStatementEnd), in the order
+        // ACE's COMMIT locks the definition pages (measured): the tables this statement was the first to open ahead of
+        // those of the statements before it — the ones a cascade reached and then its own — and a table an earlier
+        // statement opened after them all. Every row of it stands.
+        FrameMark ended = transaction.MarkAt(savepoint);
+        if (Statement is not null && _tx.Counts.Count > ended.StatementCountCount)
+        {
+            var rows = _tx.Counts.Skip(ended.StatementCountCount).ToList();
+            int own = rows[0].Page;
+            _tx.Counts.RemoveRange(ended.StatementCountCount, rows.Count);
+            HeldLock[] before = [.. _ledger.Snapshot(_ledger.Transaction).Take(ended.TableLockCount)];
+            bool Earlier(int page) => before.Contains(new HeldLock(JetLockRegion.TableWrite, page, false));
+            _tx.Counts.InsertRange(0, [.. rows.Where(c => c.Page != own && !Earlier(c.Page)), .. rows.Where(c => c.Page == own && !Earlier(c.Page))]);
+            _tx.Counts.AddRange(rows.Where(c => Earlier(c.Page)));
+            _tx.CountsStanding = _tx.Counts.Count;
+        }
         CatalogRewrite.StatementEnded();
         transaction.Release(savepoint);
-        _ledger.MoveAll(_tx.Frame, _tx.Frames[^2]);
+        // The statement is a level of its own inside the transaction, and an UPDATE's rows one within it: each hands
+        // its page locks over one at a time from the newest.
+        if (Statement is { Updates: true }) _ledger.HandOver(_tx.Frame, 0, _tx.Frame);
+        _ledger.HandOver(_tx.Frame, 0, _tx.Frames[^2]);
         _tx.PopFrame();
         Locks.FrameReleased(savepoint.Index + 1);
     }
@@ -1835,6 +2040,7 @@ public sealed class PageChannel : IDisposable
         // the transaction has nothing on it but the AutoNumbers it published (RestoreKeptCounters).
         foreach (PageRecord record in _tx.Records.Where(r => r.Image is null)) record.PublishedEarly = null;
         foreach (PageRecord record in _tx.Records.ToArray()) _tx.DropIfEmpty(record);
+        gone.Reverse();   // let go the newest first, as ACE lets a refused statement's pages go (measured, locking.md §8.9)
         return [.. gone];
     }
 

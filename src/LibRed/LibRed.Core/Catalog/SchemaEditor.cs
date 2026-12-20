@@ -921,9 +921,12 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
             return newNum;
         }
 
-        // Allocate the new index's root (empty leaf) and its usage-map row (appended after existing rows).
-        int rootPage = AllocateIndexRoot(format, table.DefinitionPage);
+        // Allocate the new index's root (empty leaf) and its usage-map row (appended after existing rows). The
+        // table's usage-map page, which the row goes on, is locked before the root's page is taken, as ACE's
+        // CREATE INDEX locks it before page 1 (measured, locking.md §7.4).
         int usageMapPage = header.ReadRecordPointer(format.TdefOwnedPagesOffset).Page;
+        _channel.LockForUpdate(usageMapPage);
+        int rootPage = AllocateIndexRoot(format, table.DefinitionPage);
         // Where the new index's usage map goes: appended after the last row, as ACE does. A dropped index
         // leaves its row behind and ACE never hands it out again, so the row cannot be derived from the
         // table's shape — after a DROP INDEX that names a row already taken, on a table without long-value

@@ -416,8 +416,9 @@ DAO `CompactDatabase` writes a whole new file and its slot 1 starts at **256**, 
 normally from there.
 
 **LibRed** writes its own slot with the same rule — slot *n* as shared user *n*, slot 0 holding the file
-exclusively, none when it is neither — and writes page 0 only up to `0xE00`, so every other user's slot stays
-as it is on the file. A registered LibRed user reads the table every 5 seconds from its open, as ACE's does, and
+exclusively, none when it is neither. A write of page 0 itself is the whole page, as ACE's is (verified, ACE
+16: a format-version raise writes all 4,096 bytes); LibRed takes the table from the file as it writes, so every
+other user's slot stays as the file had it. A registered LibRed user reads the table every 5 seconds from its open, as ACE's does, and
 drops its cached pages when a slot other than its own has moved ([locking.md §9.1](locking.md#91-the-poll)).
 After `FF FF` it goes on from `00 01`, as ACE does.
 

@@ -51,6 +51,9 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         JetFormatBase format = _channel.Format;
         RejectExplicitCalculatedValues(values, null);
         WrapBytes(values);
+        // The row is a level of its own, as ACE's is — a catalog table's row as any other: the page locks it takes are
+        // handed to the statement as it ends (PageChannel.EndLevel).
+        int level = _channel.LevelMark;
 
         // Assign AutoNumber ids for any AutoNumber column the caller left unset (the usual case —
         // Jet SQL omits the AutoNumber column from the insert). An explicitly supplied value is kept
@@ -69,6 +72,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         if (counter) _channel.LockForUpdate(_table.DefinitionPage);
         byte[] tdef = _channel.ReadPageShared(_table.DefinitionPage).Span.ToArray();
         bool[]? generatedAutoNumbers = AssignAutoNumbers(format, values, tdef);
+        if (counter) _channel.LetGo(_table.DefinitionPage);   // drawn: ACE lets the page go here (locking.md §8.9)
 
         // From here the row exists in two forms, and they are two ARRAYS. `values` stays as the caller gave
         // it — the logical row — and `storage` is the copy long values are materialised into, where a memo
@@ -112,10 +116,12 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         // statement adds, after the last row's pages, as ACE locks them (measured: one row, and forty over several
         // pages) — the counting left to the statement's end (CountAdded).
         HashSet<int> newKeys = updateIndexes ? UpdateIndexes(values, new RowId(pageNumber, rowCount), reference) : [];
+        OwnChains();
         if (counter) UpdateTdefCounters(format, tdef, values, generatedAutoNumbers, newKeys);
         // A system table's row is noted at once: the catalog's writers lock MSysObjects' definition page as they go.
         if (_table.IsSystem || !_channel.CountAtStatementEnd(_table.DefinitionPage, newKeys, CountAdded))
             CountAdded([newKeys], standing: 1, failed: false, last: true);
+        _channel.EndLevel(level, letGo: false);
     }
 
     /// <summary>Counts rows <see cref="Insert(object?[], bool, object?[], IReadOnlyList{int}, Action{object?[]}, Func{object?[], LogicalIndexDef, string?})"/>
@@ -131,7 +137,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         // A system table's own counting comes first, as its writers have it: its row is noted after.
         if (!failed && !_table.IsSystem) _channel.CatalogRewrite.RowAddedOrRemoved(systemTable: false, rewrite: last);
         int counted = failed ? standing : rows.Count;
-        if (counted != 0 && !_table.Columns.Any(c => c.IsAutoNumber) && LockForCounts())
+        if (counted != 0 && !_table.Columns.Any(c => c.IsAutoNumber) && LockForCounts(failed))
         {
             JetFormatBase format = _channel.Format;
             byte[] tdef = _channel.ReadPageShared(_table.DefinitionPage).Span.ToArray();
@@ -148,9 +154,11 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// once, false when another user holds it. A system table's is left to the commit — the statement's end, or the
     /// transaction's <c>COMMIT</c> — where ACE's design changes lock the catalog tables' definition pages
     /// (<see cref="PageChannel.LockAtCommit"/>): MSysObjects' is written there with the row counted on it, and takes
-    /// no rewrite beside (<see cref="CatalogRewrite.RowAddedOrRemoved"/>).</summary>
-    private bool LockForCounts() =>
-        _table.IsSystem && _channel.LockAtCommit(_table.DefinitionPage, counts: true)
+    /// no rewrite beside (<see cref="CatalogRewrite.RowAddedOrRemoved"/>). So is the page a statement that
+    /// <paramref name="failed"/> inside a caller's transaction keeps its counts on: ACE locks none as the statement
+    /// fails, and that page first of all at the <c>COMMIT</c> (measured, locking.md §8.5).</summary>
+    private bool LockForCounts(bool failed) =>
+        (_table.IsSystem || failed && _channel.InUserTransaction) && _channel.LockAtCommit(_table.DefinitionPage, counts: true)
         || _channel.LockForUpdate(_table.DefinitionPage, purpose: JetLockPurpose.DefinitionCounts);
 
     /// <summary>
@@ -162,17 +170,17 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// Index-key maintenance for a changed indexed column is the caller's responsibility. <c>buffer</c> is the one
     /// the statement builds its updated rows in (see RowCodec's <c>Encode</c>), or null for a row rewritten on its own.
     /// <c>written</c> are the columns the statement writes besides those it changes; null for none.
+    /// <c>freeLater</c> leaves the long values the row no longer names to <see cref="FreeReplaced"/>, which the caller
+    /// makes once it has moved the row's index entries: ACE gives them back after those (measured, locking.md §7.2).
     /// </summary>
     public void Update(RowId id, object?[] values, IReadOnlySet<int> changedColumns, byte[]? buffer = null,
-        IReadOnlySet<int>? written = null, Action<object?[]>? validate = null)
+        IReadOnlySet<int>? written = null, Action<object?[]>? validate = null, bool freeLater = false)
     {
-        // An update is several writes — the old long values are freed, the new ones materialised onto pages,
-        // then the row itself — and the row is the last of them, so it is the last thing that can fail (a
-        // record that has grown past 4060, a page that will not take it). Under the SQL engine every
-        // statement already runs in one, but a caller using the Core API directly had no such cover: the
-        // failure left the old memo's pages freed and the new value's written, with the row still naming the
-        // old one. The order is deliberate and unchanged — ACE frees an update's pages at once, and the new
-        // value may land on them — so what this adds is only the undo.
+        // An update is several writes — the new long values materialised onto pages, then the row itself, then
+        // the old long values freed — and the row can fail (a record that has grown past 4060, a page that will
+        // not take it). Under the SQL engine every statement already runs in a transaction, but a caller using
+        // the Core API directly had no such cover: the failure left the new value's pages written with the row
+        // still naming the old one. What this adds is only the undo.
         bool ownTransaction = !_channel.InTransaction;
         if (ownTransaction) _channel.BeginTransaction();
         try
@@ -180,7 +188,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
             // A changed column is always written, whatever the caller named.
             UpdateCore(id, values, changedColumns, buffer,
                 written is null || changedColumns.IsSubsetOf(written) ? written ?? changedColumns : new HashSet<int>(written.Concat(changedColumns)),
-                validate);
+                validate, freeLater);
             if (ownTransaction) _channel.CommitTransaction(flush: false);
         }
         catch when (ownTransaction)
@@ -190,8 +198,20 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         }
     }
 
+    // What gives back the long values the row last rewritten no longer names, left to the caller (FreeReplaced).
+    private Action? _freeReplaced;
+
+    /// <summary>Gives back the long values the row <see cref="Update"/> rewrote no longer names, and puts the chains it
+    /// wrote into their column's maps, where the rewrite left them to its caller (<c>freeLater</c>).</summary>
+    internal void FreeReplaced()
+    {
+        Action? free = _freeReplaced;
+        _freeReplaced = null;
+        free?.Invoke();
+    }
+
     private void UpdateCore(RowId id, object?[] values, IReadOnlySet<int> changedColumns, byte[]? buffer,
-        IReadOnlySet<int> written, Action<object?[]>? validate)
+        IReadOnlySet<int> written, Action<object?[]>? validate, bool freeLater)
     {
         JetFormatBase format = _channel.Format;
         // The row's page first, before a long value's or an index's, as ACE locks them (measured, locking.md §7.1).
@@ -206,7 +226,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
 
         // Long-value (memo/OLE) columns: keep the on-disk descriptor of a column the statement does not write verbatim
         // (so it is not needlessly re-materialised onto fresh LVAL pages), and free a written column's old chained
-        // pages — after the new values are written, as ACE does: the UPDATE that frees them never reuses them. A
+        // pages — after the new values and the row are written, as ACE does: the UPDATE that frees them never reuses
+        // them. A
         // column written with the value it already had is re-materialised too (verified vs ACE: SET M = M writes a
         // 3000-character memo's chain again, with a fresh stamp).
         byte[] oldRow = ReadRowBytes(id, toWrite: true);
@@ -222,6 +243,11 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
             if (written.Contains(column.Index)) replaced.Add((column, oldDescriptor));
             else storage[column.Index] = new LongValueStore.DescriptorValue(oldDescriptor);
         }
+        // What holds each replaced value is locked next, right after the row's page and before a page is taken for the
+        // new values, as ACE's UPDATE locks them (measured, locking.md §7.2). Outside a statement the lock is the
+        // free's alone (ConnectionLocks.LockPage), and is taken there.
+        if (_channel.Statement is not null)
+            foreach ((_, byte[] descriptor) in replaced) LockLongValue(descriptor);
 
         // A calculated column is recomputed only when the UPDATE writes a column its expression READS —
         // measured against ACE, which leaves the cached value untouched otherwise and refreshes it even when
@@ -258,11 +284,23 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         // asked as its entry is about to move, under the write's locks (Table.Update).
         validate?.Invoke(values);
         EnforceNonNullKeys(values, changedColumns);
-        // A chain goes back at once; a single-page value's page this empties is held, as a delete holds it (measured).
-        foreach ((ColumnDef column, byte[] descriptor) in replaced)
-            FreeLongValue(column, descriptor, releaseAtClose: true, JetLockPurpose.LongValueReplace);
-        // The page taken unwritten goes with the chain: to the free map at the session's look (measured, page-05 §9.1).
-        foreach (int page in unwritten) _channel.Allocator.Release(page, atLook: true);
+        // The old values go once the row is rewritten — and its index entries moved, where the caller moves them — as
+        // ACE changes the pages (measured, locking.md §8.9).
+        void Free()
+        {
+            OwnChains();
+            // The page taken unwritten goes ahead of the chain: to the free map at the session's look (measured,
+            // page-05 §9.1), which the chain's free then makes (FreeLongValue).
+            foreach (int page in unwritten) _channel.Allocator.Release(page, atLook: true);
+            // A chain goes back at once; a single-page value's page this empties is held, as a delete holds it (measured).
+            foreach ((ColumnDef column, byte[] descriptor) in replaced)
+                FreeLongValue(column, descriptor, releaseAtClose: true, JetLockPurpose.LongValueReplace);
+        }
+        void FreeNowOrLater()
+        {
+            if (freeLater) _freeReplaced = Free;
+            else Free();
+        }
 
         PageBuffer srcPage = _channel.ReadPageShared(id.Page);
         // Written over the old row, as ACE writes it: its fixed bytes, its dropped columns' chunks and their bits
@@ -289,16 +327,28 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
                 out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
             RewriteRelocated(format, id, record, DataPage.ResolveRelocation(
                 _channel, _table.DefinitionPage, sourceSlot, sourceBytes, toWrite: true), rewrite: true);
+            FreeNowOrLater();
             return;
         }
 
-        // Normal row: rewrite in place if it still fits its page (row id preserved).
-        if (TryRewriteRowInPlace(id.Page, id.Row, record, rewrite: true)) return;
+        // Normal row: rewrite in place if it still fits its page (row id preserved). One that no longer fits is
+        // relocated to another page as a hidden ("deleted") record, and this slot turned into a 4-byte forward
+        // pointer (row id preserved, so index entries stay valid) — Access's own overflow mechanism, verified
+        // against ACE.
+        if (!TryRewriteRowInPlace(id.Page, id.Row, record, rewrite: true)) Relocate(format, id, record);
+        FreeNowOrLater();
+    }
 
-        // It no longer fits: relocate the row to another page as a hidden ("deleted") record, and turn this
-        // slot into a 4-byte forward pointer (row id preserved, so index entries stay valid) — Access's own
-        // overflow mechanism, verified against ACE.
-        Relocate(format, id, record);
+    /// <summary>Locks what holds a long value a rewrite of its row replaces, ahead of the rewrite: a chain's first page,
+    /// the byte and then the lock on top of it (<see cref="ConnectionLocks.LockPage"/>), and a packed value's page.
+    /// <see cref="FreeLongValue"/> gives the value back under them.</summary>
+    private void LockLongValue(byte[] descriptor)
+    {
+        (_, LongValueStore.StorageKind storage, _, int valuePage, _) = LongValueStore.Read(descriptor, _channel.Format);
+        if (storage == LongValueStore.StorageKind.Chained)
+            _channel.Locks.LockPage(valuePage, JetLockPurpose.LongValueReplace, out _);
+        else if (storage == LongValueStore.StorageKind.SinglePage && valuePage > 0 && valuePage < _channel.PageCount)
+            _channel.LockForUpdate(valuePage);
     }
 
     /// <summary>The slack a new record keeps (spec §5): ACE writes the statement's values over the all-defaults
@@ -383,14 +433,15 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     {
         int targetPage = target.Buffer.PageNumber;
         if (TryRewriteRowInPlace(id.Page, id.Row, record, pointer: false, rewrite))
-            ReclaimRelocationTarget(format, target);
-        else if (TryRewriteRowInPlace(targetPage, target.RowNumber, record, rewrite: rewrite))
         {
-            // A pointer can name a row of its own page, which is then written already.
-            if (rewrite && targetPage != id.Page)
-                _channel.WritePage(id.Page, _channel.ReadPageShared(id.Page).Span, parsed: null, rewrite: true);
+            ReclaimRelocationTarget(format, target);
+            return;
         }
-        else
+        // The pointer's page is written before the page the row was moved to, as ACE changes them (measured, locking.md
+        // §8.9). A pointer can name a row of its own page, which the row's own write then writes.
+        if (rewrite && targetPage != id.Page)
+            _channel.WritePage(id.Page, _channel.ReadPageShared(id.Page).Span, parsed: null, rewrite: true);
+        if (!TryRewriteRowInPlace(targetPage, target.RowNumber, record, rewrite: rewrite))
         {
             ReclaimRelocationTarget(format, target);
             Relocate(format, id, record);
@@ -464,7 +515,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// relocated row's pointer page, then the page it was moved to — and the table's usage-map page when the page's
     /// free bit changes; each index's path, in index order; the first page of each chained long value, and the
     /// column's usage-map page; one row after another (measured, locking.md §7.3). A relocated row's hidden target is
-    /// reclaimed too. A page whose last live row this was is released outright (<see cref="WriteReclaimedPage"/>).
+    /// reclaimed too. A page whose last live row this was is released outright (<see cref="ReleaseIfEmptied"/>).
     /// </summary>
     /// <param name="id">The row.</param>
     /// <param name="values">The row's values, which its index keys are made of.</param>
@@ -500,25 +551,35 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
             // Deleted must be excluded, not just overflow: ReclaimRow's own tombstone is deleted+overflow
             // (0xC000) and zero-length, so testing the overflow bit alone treats a tombstone as a relocation
             // source and reads four bytes of the NEIGHBOURING row as a page/row pointer.
-            if ((entry & (RowSlotFlags.Deleted | RowSlotFlags.Overflow)) == RowSlotFlags.Overflow)
+            DataPage.RelocatedRow target = default;
+            bool relocated = (entry & (RowSlotFlags.Deleted | RowSlotFlags.Overflow)) == RowSlotFlags.Overflow;
+            if (relocated)
             {
                 DataPage.TryReadRow(new PageBuffer(page.AsMemory(0, format.PageSize), id.Page), format, id.Row,
                     out DataPage.RowSlot sourceSlot, out ReadOnlySpan<byte> sourceBytes);
-                ReclaimRelocationTarget(format, DataPage.ResolveRelocation(
-                    _channel, _table.DefinitionPage, sourceSlot, sourceBytes, toWrite: true));
-                _channel.ReadPage(id.Page, page);   // the row it forwarded to can have been on this page
+                target = DataPage.ResolveRelocation(_channel, _table.DefinitionPage, sourceSlot, sourceBytes, toWrite: true);
             }
 
             DataPage.ReclaimRow(page.AsSpan(0, format.PageSize), format, id.Row);
+            // The row's page is changed first — before the page a relocated row was moved to, and before the map's —
+            // as ACE changes them (measured, locking.md §8.9).
+            _channel.WritePage(id.Page, page.AsSpan(0, format.PageSize));
+            if (relocated)
+            {
+                ReclaimRelocationTarget(format, target);
+                _channel.ReadPage(id.Page, page);   // the row it forwarded to can have been on this page
+            }
             // The page has room again, so its bit goes back into the table's free-pages map — the mirror of the
             // insert path clearing it when the page filled (AllocateDataPage). Without this the space a delete
             // frees in a full page is space no later insert ever looks at, and ACE sets the bit here too
             // (measured: deleting a row from the first of many pages, ACE writes the map holder and LibRed did not).
             // A page the delete empties gets it too, before its release takes it out again: a map that cannot take
             // the bit turns reference form on the way, as ACE's does (measured: deleting every seventh row of a
-            // one-row-a-page table gives its free-pages map a bitmap for each range).
-            UpdateUsageBit(format.TdefFreePagesOffset, id.Page, set: true);
-            WriteReclaimedPage(format, page, id.Page);
+            // one-row-a-page table gives its free-pages map a bitmap for each range). A relocated row's bit is that of
+            // the page it was moved to, where its bytes lay, and its pointer's page gets none (measured: a row moved
+            // from page 429 to 536, deleted, leaves 536 marked and 429 not).
+            UpdateUsageBit(format.TdefFreePagesOffset, relocated ? target.Buffer.PageNumber : id.Page, set: true);
+            ReleaseIfEmptied(format, page, id.Page);
         }
         finally { ArrayPool<byte>.Shared.Return(page); }
 
@@ -546,6 +607,9 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     private void CountRemoved(IReadOnlyList<HashSet<int>> rows, int standing, bool failed, bool last)
     {
         if (rows.Count == 0) return;
+        // A DELETE refused at its first row keeps nothing: ACE takes no lock of the definition page and writes none
+        // (measured: a parent row refused by its child's row).
+        if (failed && standing == 0) return;
         JetFormatBase format = _channel.Format;
 
         // The counts last, locked, then read (see Insert), and MSysObjects' definition page before them: ACE's DELETE
@@ -557,7 +621,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         byte[] tdef = ArrayPool<byte>.Shared.Rent(format.PageSize);
         try
         {
-            if (!LockForCounts()) return;
+            if (!LockForCounts(failed)) return;
             _channel.ReadPage(_table.DefinitionPage, tdef);
             // Never below 0: a count a failed DELETE left too low stops there, as ACE's does (measured: a count of 2
             // over five rows reads 0 after a DELETE of all five, and after a second DELETE refused at its fourth row).
@@ -696,7 +760,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         try
         {
             // Its counters: locked, then read (see Insert).
-            if (!LockForCounts()) return;
+            if (!LockForCounts(failed)) return;
             _channel.ReadPage(_table.DefinitionPage, tdef);
             foreach (HashSet<int> move in moves)
                 foreach (int ordinal in move)
@@ -761,7 +825,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
             // Written back, never released, even when that was the page's last row — ACE keeps a page emptied
             // this way as an ordinary data page (measured: deleting a relocated row leaves the page it had
             // moved to at type 0x01 with a bare 4080 free and its one slot tombstoned, still in the table's
-            // maps). The release belongs to deleting a LIVE row (see WriteReclaimedPage); the row reclaimed
+            // maps). The release belongs to deleting a LIVE row (see ReleaseIfEmptied); the row reclaimed
             // here was already hidden, so emptying its page is a space operation rather than a deletion.
             _channel.WritePage(target.Buffer.PageNumber, page.AsSpan(0, format.PageSize));
         }
@@ -769,8 +833,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     }
 
     /// <summary>
-    /// Writes back the page a DELETE has just reclaimed a row from, and gives the page away when that row was
-    /// the last live one on it. Only the delete path: a page emptied by
+    /// Gives away the page a DELETE has just reclaimed a row from and written back, when that row was the last live
+    /// one on it, once its free-pages bit is set. Only the delete path: a page emptied by
     /// reclaiming a hidden relocation target is kept, as ACE keeps it (see <see cref="ReclaimRelocationTarget"/>).
     /// </summary>
     /// <remarks>
@@ -790,12 +854,12 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// <para>A page no lower page of the free-pages map stands before is the exception and is kept — see
     /// <see cref="IsLowestFreePage"/>.</para>
     /// </remarks>
-    private void WriteReclaimedPage(JetFormatBase format, byte[] page, int pageNumber)
+    private void ReleaseIfEmptied(JetFormatBase format, byte[] page, int pageNumber)
     {
-        bool release = IsEmptied(format, page) && !IsLowestFreePage(pageNumber);
-        if (release) DataPage.MarkReleased(page);
+        if (!IsEmptied(format, page) || IsLowestFreePage(pageNumber)) return;
+        DataPage.MarkReleased(page);
         _channel.WritePage(pageNumber, page.AsSpan(0, format.PageSize));
-        if (release) ReleaseDataPage(format, pageNumber);
+        ReleaseDataPage(format, pageNumber);
     }
 
     /// <summary>Takes a data page out of the table's owned and free maps and releases it — held until this handle
@@ -913,20 +977,28 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
 
         // A single-page value shares its page with other values, so the page goes back only once the last of
         // them is gone — until then just its own row is retired.
+        // An UPDATE on its own that has given pages back since it last looked at the global maps looks before it frees
+        // the next value it replaces — a packed value's here, a chain's once its pages are read and its map's page
+        // locked — as ACE's does (measured, locking.md §5.6). A DELETE looks only as it ends.
+        bool look = purpose == JetLockPurpose.LongValueReplace;
         if (storage == LongValueStore.StorageKind.SinglePage)
         {
+            if (look) _channel.LookForGivenBack();
             ReleasePackedValue(column, valuePage, valueRow, owned, free, releaseAtClose);
             return;
         }
         // The chain's first page is locked exclusively before the chain is read and given back, as ACE's writer locks it
         // (measured): another user reading the value refuses an UPDATE with 3202, and a DELETE goes ahead without it and
         // leaves the chain where it is — still allocated, still the column's — as ACE's does (locking.md §6.5).
-        if (!_channel.Locks.LockPage(valuePage, purpose, out bool alone)) return;
+        if (!_channel.Locks.LockPage(valuePage, purpose, out _)) return;
         try
         {
             var reader = new LongValueStore(_channel);
             _ = reader.ResolveWithPages(descriptor, out IReadOnlyList<int> pages);
             foreach (int page in pages) _usageMaps.CatchUpWith(owned, page);
+            // The map's page is locked before the map is read: its bits are what the free changes.
+            _channel.LockForUpdate(owned.Page);
+            if (look) _channel.LookForGivenBack();
             var maps = new UsageMap(_channel, _table);
             HashSet<int> ownedPages = maps.PagesInMap(owned.Row, owned.Page).ToHashSet();
             if (free.Page != 0) _ = maps.PagesInMap(free.Row, free.Page); // validate both mutation targets before the first free
@@ -946,8 +1018,9 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         }
         finally
         {
-            // Outside a statement the lock was this write's alone, and goes with it (ConnectionLocks.LockPage).
-            if (alone) _channel.Locks.UnlockPage(valuePage, exclusive: true);
+            // The chain is let go here: outside a statement the lock was this write's alone, and inside one it waits
+            // with those the statement has let go (ConnectionLocks.UnlockPage).
+            _channel.Locks.UnlockPage(valuePage, exclusive: true);
         }
     }
 
@@ -1022,7 +1095,11 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         // free-pages map packs nothing, so there it simply stays owned.
         if (!emptied)
         {
-            if (free.Page != 0) _usageMaps.SetBit(free.Row, free.Page, pageNumber, set: true);
+            if (free.Page == 0) return;
+            // The map's page is locked whether or not the bit then changes: ACE's UPDATE and DELETE lock it after the
+            // value's page, and leave it unwritten where the page was in the map already (measured, locking.md §7.2).
+            _channel.LockForUpdate(free.Page);
+            _usageMaps.SetBit(free.Row, free.Page, pageNumber, set: true);
             return;
         }
 
@@ -1255,7 +1332,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         foreach (bool chained in new[] { true, false })
             foreach (ColumnDef column in _table.Columns)
                 if (column.Type is JetDataType.Memo or JetDataType.Ole && Chains(values[column.Index]) == chained)
-                    values[column.Index] = MaterializeLongValue(column, values[column.Index], ref writer);
+                    values[column.Index] = MaterializeLongValue(column, values[column.Index], ref writer, ownLater: true);
         return unwritten;
 
         // The storage form follows the uncompressed length, as MaterializeLongValue decides it.
@@ -1278,7 +1355,9 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     }
 
     // spill: put a value short enough to inline on a page all the same, one the row has no room for (SpillLongValue).
-    private object? MaterializeLongValue(ColumnDef column, object? value, ref LongValueStore? writer, bool spill = false)
+    // ownLater: a chain's pages go into the column's maps once the row is written (OwnChains).
+    private object? MaterializeLongValue(ColumnDef column, object? value, ref LongValueStore? writer, bool spill = false,
+        bool ownLater = false)
     {
         byte[]? payload = value switch
         {
@@ -1303,7 +1382,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         TableDefinition definition = LongValueMaps;
         definition.LongValueOwnedMaps.TryGetValue(column.ColumnId, out (int Row, int Page) owned);
         definition.LongValueFreeMaps.TryGetValue(column.ColumnId, out (int Row, int Page) free);
-        return new LongValueStore.DescriptorValue(StoreLongValue(writer, payload, owned, free, uncompressed));
+        return new LongValueStore.DescriptorValue(StoreLongValue(writer, payload, owned, free, uncompressed, ownLater));
     }
 
     /// <summary>Moves the first memo/OLE value the record still carries inline, in column order, onto a page, for a
@@ -1413,7 +1492,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     /// one LVAL page per stored value.</para>
     /// </summary>
     private byte[] StoreLongValue(LongValueStore writer, byte[] payload, (int Row, int Page) owned, (int Row, int Page) free,
-        byte[]? uncompressed = null)
+        byte[]? uncompressed = null, bool ownLater = false)
     {
         if (owned.Page == 0)
             throw new InvalidDataException("Long-value column has no owned-pages usage-map pointer.");
@@ -1425,9 +1504,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         if (payload.Length > format.LongValueMaxSinglePage)
         {
             (byte[] Descriptor, IReadOnlyList<int> OwnedPages, int FreePage) chained = writer.Write(payload);
-            foreach (int page in chained.OwnedPages) _usageMaps.SetBit(owned.Row, owned.Page, page, set: true);
-            if (chained.FreePage != 0 && free.Page != 0)
-                _usageMaps.SetBit(free.Row, free.Page, chained.FreePage, set: true);
+            _chains.Add((owned, free, chained.OwnedPages, chained.FreePage));
+            if (!ownLater) OwnChains();
             return chained.Descriptor;
         }
 
@@ -1450,6 +1528,23 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         if (free.Page != 0)
             _usageMaps.SetBit(free.Row, free.Page, newPage, set: true);
         return LongValueStore.Descriptor(format, payload.Length, LongValueStore.StorageKind.SinglePage, newPage);
+    }
+
+    // The chains written whose pages are still to go into their column's maps (OwnChains).
+    private readonly List<((int Row, int Page) Owned, (int Row, int Page) Free, IReadOnlyList<int> Pages, int FreePage)> _chains = [];
+
+    /// <summary>Puts the pages of the chains written into their column's owned-pages map, and a chain's last page with
+    /// room left into its free-pages map: once the row naming them is written — an inserted row's index entries too —
+    /// as ACE's <c>INSERT</c> and <c>UPDATE</c> lock and change the column's map page after the row's (measured,
+    /// locking.md §7.1, §7.2). A value on a single page takes its map before the row.</summary>
+    private void OwnChains()
+    {
+        foreach (((int Row, int Page) owned, (int Row, int Page) free, IReadOnlyList<int> pages, int freePage) in _chains)
+        {
+            foreach (int page in pages) _usageMaps.SetBit(owned.Row, owned.Page, page, set: true);
+            if (freePage != 0 && free.Page != 0) _usageMaps.SetBit(free.Row, free.Page, freePage, set: true);
+        }
+        _chains.Clear();
     }
 
     /// <summary>
@@ -1493,12 +1588,20 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
             column.IsFixedLength && column.Type != JetDataType.Boolean && column.Length != sizeof(int)
             && !column.IsRandomAutoNumber;
 
+        int highWater = TableDefinition.ReadLastAutoNumber(tdef, format);
         bool needed = false;
         foreach (ColumnDef column in _table.Columns)
-            if (column.IsAutoNumber && (values[column.Index] is null or DBNull || CannotHoldTheCounter(column))) { needed = true; break; }
+        {
+            if (!column.IsAutoNumber) continue;
+            if (values[column.Index] is null or DBNull || CannotHoldTheCounter(column)) needed = true;
+            // A row that names its AutoNumber's value keeps the counter it leaves through a rollback, as one that draws
+            // its value does: ACE writes the definition page ahead of the row for both — early inside a transaction,
+            // and before a refused statement returns (measured, locking.md §8.3, §8.5).
+            else if (column.Type != JetDataType.Complex)
+                _channel.KeepThroughRollback(_table.DefinitionPage, format.TdefLastAutoNumberOffset,
+                    CounterAfter(column, values[column.Index]!, drawn: false, highWater));
+        }
         if (!needed) return null;
-
-        int highWater = TableDefinition.ReadLastAutoNumber(tdef, format);
 
         // A complex (multi-value / attachment) column is an AutoNumber too, but it draws on its own counter
         // at 0x1C and there is ONE id per row shared by every complex column of the table — the counter is a
@@ -1601,40 +1704,9 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
             // Complex columns are AutoNumbers on their own 0x1C counter, handled above; they must not touch
             // the table's ordinary one or a row would burn an id from both.
             if (column.Type == JetDataType.Complex) continue;
-            int highWater = TableDefinition.ReadLastAutoNumber(tdef, format);
-            bool drawn = generatedAutoNumbers?[column.Index] == true;
-            // The counter is a value's first four bytes. On a Text, OLE or Single column that carries the AutoNumber
-            // flag — a damaged descriptor — ACE takes them from the UTF-16 text, zero-padded, from the binary value,
-            // or from the float (measured: "Street" sets 0x14 to 0x00740053, "A" to 65, bytes 01 02 03 04 05 06 to
-            // 0x04030201, 0.25 to 0x3E800000). A "Random" AutoNumber's drawn id is not the counter: the counter
-            // moves on by the increment, as a sequential one's does, whatever random value the row took (measured:
-            // two INSERTs take 0x14 from 0 to 2, and one in a transaction writes it early as a sequential one's).
-            int assigned = drawn && column.IsRandomAutoNumber ? unchecked(highWater + column.Increment) : value switch
-            {
-                string text => (text.Length > 0 ? text[0] : 0) | (text.Length > 1 ? text[1] << 16 : 0),
-                float single => BitConverter.SingleToInt32Bits(single),
-                byte[] bytes => bytes.Take(4).Select((b, i) => b << (8 * i)).Aggregate(0, (counter, b) => counter | b),
-                _ => Convert.ToInt32(value, CultureInfo.InvariantCulture),
-            };
-            // An id this insert *generated* always becomes the new high-water: it came from 0x14 + increment,
-            // so it is by construction the next value in the sequence. That includes the wrap past
-            // int.MaxValue (or int.MinValue for a descending counter), where the new id compares as going
-            // backwards yet is the correct continuation — ACE wraps and carries on, and the monotone rule
-            // below would instead pin 0x14 forever and reissue the same wrapped id on every later insert
-            // (a wedged table). Verified both sides in AceAutoNumberOverflowProbeTest.
-            //
-            // For a value the *caller* supplied explicitly, advance 0x14 only when it moves further in the
-            // counter's direction — for a positive increment that's the max seen, for a negative (descending)
-            // counter the min. Using max unconditionally would let a descending counter reissue the previous
-            // id (duplicate key). NB deliberate divergence from Access: ACE seeds 0x14 from the *last
-            // inserted* value regardless of direction (KB 884185), so an explicit lower INSERT drops the
-            // counter and the next auto id collides with an existing row ("duplicate values in the
-            // index/primary key"). LibRed's monotone rule is immune — verified both sides in
-            // AutoNumberSeed[Immunity]Tests.
-            bool advances = drawn || (column.Increment >= 0 ? assigned > highWater : assigned < highWater);
-            int newHighWater = advances ? assigned : highWater;
-            if (advances)
-                TableDefinition.WriteLastAutoNumber(tdef, format, assigned);
+            int newHighWater = CounterAfter(column, value, generatedAutoNumbers?[column.Index] == true,
+                TableDefinition.ReadLastAutoNumber(tdef, format));
+            TableDefinition.WriteLastAutoNumber(tdef, format, newHighWater);
             // Keep the cached catalog seed in sync with the on-disk 0x14. The insert path itself reads the
             // high-water from disk (AssignAutoNumbers), so this isn't needed for assigning ids — but anything that
             // reconstructs the counter from the cached ColumnDef.Seed would, left stale, reset it to its
@@ -1644,6 +1716,43 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         }
 
         WriteNewKeyCounts(tdef, newKeys.ToDictionary(root => root, _ => 1));
+    }
+
+    /// <summary>The AutoNumber counter (`0x14`) a row leaves that gives <paramref name="column"/> the value
+    /// <paramref name="value"/> — <paramref name="drawn"/> from the counter, at <paramref name="highWater"/>, or named
+    /// by the caller.</summary>
+    private static int CounterAfter(ColumnDef column, object value, bool drawn, int highWater)
+    {
+        // The counter is a value's first four bytes. On a Text, OLE or Single column that carries the AutoNumber
+        // flag — a damaged descriptor — ACE takes them from the UTF-16 text, zero-padded, from the binary value,
+        // or from the float (measured: "Street" sets 0x14 to 0x00740053, "A" to 65, bytes 01 02 03 04 05 06 to
+        // 0x04030201, 0.25 to 0x3E800000). A "Random" AutoNumber's drawn id is not the counter: the counter
+        // moves on by the increment, as a sequential one's does, whatever random value the row took (measured:
+        // two INSERTs take 0x14 from 0 to 2, and one in a transaction writes it early as a sequential one's).
+        int assigned = drawn && column.IsRandomAutoNumber ? unchecked(highWater + column.Increment) : value switch
+        {
+            string text => (text.Length > 0 ? text[0] : 0) | (text.Length > 1 ? text[1] << 16 : 0),
+            float single => BitConverter.SingleToInt32Bits(single),
+            byte[] bytes => bytes.Take(4).Select((b, i) => b << (8 * i)).Aggregate(0, (counter, b) => counter | b),
+            _ => Convert.ToInt32(value, CultureInfo.InvariantCulture),
+        };
+        // An id this insert *generated* always becomes the new high-water: it came from 0x14 + increment,
+        // so it is by construction the next value in the sequence. That includes the wrap past
+        // int.MaxValue (or int.MinValue for a descending counter), where the new id compares as going
+        // backwards yet is the correct continuation — ACE wraps and carries on, and the monotone rule
+        // below would instead pin 0x14 forever and reissue the same wrapped id on every later insert
+        // (a wedged table). Verified both sides in AceAutoNumberOverflowProbeTest.
+        //
+        // For a value the *caller* supplied explicitly, advance 0x14 only when it moves further in the
+        // counter's direction — for a positive increment that's the max seen, for a negative (descending)
+        // counter the min. Using max unconditionally would let a descending counter reissue the previous
+        // id (duplicate key). NB deliberate divergence from Access: ACE seeds 0x14 from the *last
+        // inserted* value regardless of direction (KB 884185), so an explicit lower INSERT drops the
+        // counter and the next auto id collides with an existing row ("duplicate values in the
+        // index/primary key"). LibRed's monotone rule is immune — verified both sides in
+        // AutoNumberSeed[Immunity]Tests.
+        bool advances = drawn || (column.Increment >= 0 ? assigned > highWater : assigned < highWater);
+        return advances ? assigned : highWater;
     }
 
     /// <summary>Counts the new keys each real index gained — <paramref name="newKeys"/>, by root page — and writes the
@@ -1700,10 +1809,23 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     private void CountKeysGained(HashSet<int> gaining)
     {
         if (gaining.Count == 0) return;
+        // Inside a statement the counting waits for the statement's failure to keep it: ACE locks the definition page
+        // only once the refused statement has let its pages and its referenced keys' bytes go (measured, locking.md
+        // §8.5). Outside one, now.
+        if (!_channel.CountAtStatementEnd(_table.DefinitionPage, gaining, CountKeysRefused))
+            CountKeysRefused([gaining], standing: 0, failed: true, last: true);
+    }
+
+    // The keys the refused rows had gained, counted as the statement's failure keeps its counting (CountKeysGained): a
+    // statement that does not fail has refused no row.
+    private void CountKeysRefused(IReadOnlyList<HashSet<int>> rows, int standing, bool failed, bool last)
+    {
+        if (!failed) return;
         // Its counters: locked, then read (see Insert) — held already in a table with an AutoNumber, and tried once in one
         // with none, as its INSERT tries it.
-        if (!_channel.LockForUpdate(_table.DefinitionPage, purpose: JetLockPurpose.DefinitionCounts)) return;
-        WriteNewKeyCounts(_channel.ReadPageShared(_table.DefinitionPage).Span.ToArray(), gaining.ToDictionary(root => root, _ => 1));
+        if (!LockForCounts(failed)) return;
+        foreach (HashSet<int> gaining in rows)
+            WriteNewKeyCounts(_channel.ReadPageShared(_table.DefinitionPage).Span.ToArray(), gaining.ToDictionary(root => root, _ => 1));
         _channel.AcceptCounters();
     }
 }

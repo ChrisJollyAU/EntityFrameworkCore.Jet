@@ -458,6 +458,11 @@ statement frees reaches the free map ([page-05 §9.1](page-05-usage-maps.md)).
 - **As an `INSERT`, `UPDATE` or `DELETE` on its own that gave pages back ends**: after the table's definition page,
   with page 1 in the statement's batch. An `UPDATE` that reserved a run holds page 1 already, and only probes. A
   design change does not look as it ends: its pages are looked for as the next statement begins.
+- **As an `UPDATE` on its own frees a long value a row replaces**, when the statement has given pages back since
+  it last looked: a packed value's before its page is changed, a chain's once its pages are read and the
+  column's usage-map page is locked. So the look for the page one row's old value emptied comes in the next row
+  that replaces a value, and the page an `UPDATE` took unwritten, given back ahead of the old chain, is looked
+  for as that chain is freed and the chain as the statement ends. A `DELETE` looks only as it ends.
 - **As a statement on its own fails**, for the pages its undone writes took. Granted, page 1 is written with the
   counts the failure keeps (§8.5). Refused, it asks once for each table the statement has open, the last after the
   definition pages of those counts.
@@ -1046,6 +1051,13 @@ data pages are not given back by that statement's batch, which leaves page 1 unw
 **With no `WHERE`**, a `DELETE` that empties the table at once writes the table's usage-map page and its
 definition page. It takes no lock another user's shared byte on a chain refuses (§6.5).
 
+Its table locks are not a `DELETE`'s: having opened the table to read, it lets the read byte go and takes the
+table-read region's whole range (`+257`), as a design change does (§6.1), and no deny-write lock or write byte;
+the range is let go as the statement returns, ahead of its pages. Refused the range — another user has the table
+open — it tries one round (§4.1), raises nothing, opens the table as any `DELETE` does (the read byte, the
+deny-write lock, the write byte) and deletes row by row: the data page, each index and the definition page are
+written, the usage-map page is not, and the statement makes no look.
+
 ### 7.4 Design changes
 
 **Every design change** of a table — `CREATE` and `DROP INDEX`, `ALTER TABLE` in each form, `CREATE` and `DROP
@@ -1100,8 +1112,9 @@ or removes them from. In the table below:
 
 The pages are let go in the reverse of the order they were locked — a catalog table's data page before its index
 pages, page 1 and page 0 first — then MSysComplexColumns' table locks, the region-4 windows last. The appended
-pages are written before the first slot write. What orders the existing pages between the two slot writes is not
-known: the same set goes out in a different order for `ADD` and for `DROP CONSTRAINT` of one relationship.
+pages are written before the first slot write, and the existing pages between the two slot writes in the order of
+§8.1: the same set goes out in a different order for `ADD` and for `DROP CONSTRAINT` of one relationship, whose
+catalog data pages gain rows in the one and lose them in the other.
 
 **The table's first row.** Right after the region-4 window, `ALTER TABLE` in every form, `CREATE INDEX` and `DROP
 INDEX` — one that then fails too — take the user's shared region-2 byte on the first page of each chained long
@@ -1349,7 +1362,33 @@ two shapes, by how many *existing* pages it holds:
 | One | the page, then the slot (counter + 1). `00 00` never appears |
 | Two or more | the slot (`00 00`), the pages, the slot (counter + 1). The slot reads `00 00` for exactly as long as the pages are being written |
 
-The existing pages are not written in ascending order. What orders them is not known.
+**The existing pages** are written by what the batch does to each, in six groups, the pages of a group in page
+order:
+
+| Order | Pages |
+| --- | --- |
+| 1 | long-value pages (owner `LVAL`) that gain a value — one that also loses a value included |
+| 2 | a table's data pages that gain a row — one that also loses a row, or has one updated, included |
+| 3 | every page that is in no other group: page 0, page 1, definition pages, usage-map pages, a data page whose rows are only updated, a data page a row is moved out of |
+| 4 | a table's data pages that lose a row and gain none: emptied ones (type `0x0109`), the page of a deleted row's pointer and the page that row was moved to included |
+| 5 | index pages |
+| 6 | long-value pages that lose a value, are emptied, or have a value written again in place |
+
+The order does not follow the order the pages were locked or changed in, nor the statements' order in a
+transaction: two `INSERT`s into two tables write the same sequence whichever came first. A usage-map page that
+gains or loses a map record is in group 3: `CREATE INDEX` writes page 1, the definition page, the catalog row's
+page and the table's map page in page order, and `DROP TABLE` the dropped table's map page among the definition
+pages, before the catalog's data pages (group 4) and index pages.
+
+| Statement | Existing pages written, in order (D a data page, T a definition page, M a map page, I an index page, L a long-value page) |
+| --- | --- |
+| `INSERT` (AutoNumber) | D, T, I, I |
+| `INSERT` with a value on a shared long-value page | L, D, T, I, I |
+| `DELETE` | T, D, I — with a chained value freed: page 1, T, M, D, I, I; with a value on a shared page: T, D, I, I, L |
+| `UPDATE` of a key | D, I — with a value written again on its shared page: D, I, L; with the value put on another shared page: that L, D, the old L |
+| `ALTER TABLE … ADD COLUMN … BIGINT` raising the version | page 0, the catalog row's D, T, MSysObjects' L |
+| A transaction's `UPDATE` of one table, `DELETE` from a second and `INSERT` into the first | the first's D (the row gained), both T, the second's D (the row lost), both I |
+| A transaction's `DELETE` of a row and `INSERT` of another, their values on one shared long-value page | L, D, T, I, I |
 
 **New pages** — taken from the free map or from a run the user reserved, past the end of the file or inside it —
 are written first, before the leading slot write: **one byte, `00`, at the last byte of the highest new page**,
@@ -1481,6 +1520,8 @@ page is appended.
 - An `INSERT` that fails inside the transaction — a value too long for its column — writes the same about 500 ms
   after it: the TDEF page with the AutoNumber it drew, the page let go. One that names its AutoNumber value and
   fails at the primary key writes that value as the counter.
+- A row that names its AutoNumber's value is written as one that draws it: the definition page early with the
+  counter, let go, and locked again by the `COMMIT`; a `ROLLBACK` leaves the counter written.
 - A transaction that only `UPDATE`s writes nothing early, one moving a key of a counting index too: its statement
   locks the data page and the index path, no definition page, and the `COMMIT` locks the definition page and
   writes it. An `INSERT` into a table with no AutoNumber, and a `DELETE` with no `WHERE`, lock theirs at `COMMIT`
@@ -1654,6 +1695,94 @@ ticks too). A tick that finds pages written since the last flush, the last batch
 `FlushFileBuffers` on the database file; a tick sooner after the last batch leaves it to the next one. A
 statement that only reads between the batch and the tick changes nothing. Nothing else flushes: not a statement,
 not a `COMMIT`, not the close. A session closed before such a tick never flushes.
+
+### 8.9 The order locks are let go in
+
+A lock held past the statement that took it is let go with the batch it waits for (§8.2), or by the `COMMIT` or
+`ROLLBACK` that ends its transaction. The order follows from where each lock stands among its statement's.
+
+**A page lock's place** is where its page is first changed, not where it is locked; a page locked and never
+changed keeps the place of its lock. A long-value page a new value is tried on and has no room for has its
+place there, whatever changes it later: the page of a row's old value, tried for the new one and then freed of
+the old, stands ahead of the pages the row changed in between. A row's pages are changed in this order:
+
+| Statement | Order its pages are changed in |
+| --- | --- |
+| `INSERT` | the column's usage-map page for a long value that takes a new single page, the table's usage-map page for a new data page, the data page, each index, the column's usage-map page for a chained long value |
+| `UPDATE` | the page a new single-page long value goes on, and the column's usage-map page when that page is a new one; the data page — a relocated row's pointer page before the page it was moved to; each index; the column's usage-map page for a chained value written or given back; the page the old single-page value leaves, and then the column's usage-map page, locked though it is left as it was |
+| `DELETE` | the data page — a relocated row's pointer page before the page it was moved to — the table's usage-map page, each index, the column's usage-map page |
+
+**Levels.** A level's locks are let go the newest place first. A level that ends inside another hands its locks to
+it one at a time from the newest, so they lie there the other way round:
+
+| Level | Ends |
+| --- | --- |
+| A row an `INSERT` adds — a catalog table's row as any other | as the row is written |
+| A catalog row a design change rewrites | as the row is written; its pages stay among the statement's |
+| A row an `UPDATE` rewrites, with the rows a cascade of it writes; the rows of a joined row together | as the statement comes to its next row, or ends |
+| The rows of an `UPDATE`, together | as the statement ends |
+| A statement inside a transaction | as the statement ends |
+| What a commit itself locks — the definition pages it counts on, page 1 for its look | with the commit |
+
+A `DELETE`'s rows are no level. So a statement on its own lets its page locks go: an `INSERT`'s rows the newest
+first and each row's pages the oldest first; an `UPDATE`'s rows the oldest first and each row's pages the newest
+first; a `DELETE`'s pages the newest first. A `COMMIT` lets go first of what it locked itself, then of its
+statements' pages, the newest statement first — an `INSERT`'s pages the newest first; an `UPDATE`'s rows the
+newest first and each row's pages the oldest first; a `DELETE`'s pages the oldest first.
+
+**Locks let go early.** A statement on its own is done with some locks before it ends. They wait for its batch
+all the same, and are let go first, in the order the statement was done with them:
+
+| Lock | Done with |
+| --- | --- |
+| The definition page of a table with an AutoNumber | as the AutoNumber is drawn |
+| Page 1, locked to take pages — the free-pages map's page; the released-pages map's, where it is another page, keeps its place | as the pages are taken |
+| The exclusive lock on a chained long value's first page, then the shared byte under it | as the chain is given back |
+
+**A page a statement takes new** is written with no lock (§6.2) and has its place all the same. An `UPDATE` on
+its own lets it go with the row that took it, and locks it when a later row comes to it again — to put a row or
+a long value on it, or to try one — where it then lies among the locks let go. A page no later row comes to is
+never locked; nor is any inside a transaction, or one an `INSERT` takes.
+
+**Definition pages counted on.** A statement on its own locks the definition pages of the tables a cascade
+reached as it ends, the table reached last first, among its own page locks and before it closes its child
+tables; its own table's after they are closed, with the commit. A `COMMIT` locks them one statement at a time,
+the statement that first opened its tables last going first: the tables a cascade of it reached, in the order it
+reached them, and then its own — a table with an AutoNumber in its turn among them, whose definition page was
+written early (§8.3) and is locked again.
+
+An `UPDATE`'s row goes among them as the row ends, so its pages follow the locks its row let go early and precede
+the next row's. After them come the page locks, as above, then the referenced keys' bytes (§6.4), and last what
+the commit locked. A design change, written inside the statement, lets go right after its batch: page 1 first,
+then the shared byte of a long value it read, then its pages. Page 0, locked by a statement that raises the
+format version, has its place with the commit, after the definition pages: it is changed there.
+
+**Tables.** A table is closed its read byte first, then its write byte.
+
+| When | Order |
+| --- | --- |
+| A statement on its own returns | the newest opened first |
+| An `UPDATE` through a join, on its own | in its plan's order: the table it scans first, then each table it looks up through an index, in the order it joins them — whatever order the `FROM` and the `SET` name them in (`P ⋈ C` and `C ⋈ P`, C scanned and P looked up by its primary key: C, P; `(P ⋈ C) ⋈ W`, P scanned: P, C, W) |
+| An `INSERT … SELECT` on its own | the tables it read its rows from, in the order opened, then those its subqueries read — all before it locks its target's definition page to count; the target after its batch is left waiting |
+| A `DELETE` on its own of a row that is a relationship's parent | the child tables, the newest first, before it locks its own definition page to count; a child table a cascade wrote is counted before they close |
+| An `UPDATE` on its own that changes a referenced key | the child tables are opened and closed for each row |
+| `COMMIT` | after its pages and the referenced keys' bytes, those the newest first: from the highest of the session's table handles down. A table takes the lowest free handle as it is opened. A statement that opens its table twice (§6.1) leaves the first handle free once the second is taken. Of the child tables a statement opens for a row's relationships, the last two keep the two lowest free handles, in the order opened, and each one before them moves to the next handle up as the one after next is opened. So a statement that opens its table T twice and then child tables c1 to c6 closes c4, c3, c2, c1, c6, T, c5; with one child table, T and then c1; and a later statement's tables close before an earlier one's |
+| `ROLLBACK` | before its pages |
+
+A statement's subquery tables are opened before the tables its `FROM` names, and stay open to its end.
+
+**A statement that fails on its own** lets its pages go at once, the newest first — but for the definition page
+whose AutoNumber it drew or named, which is written first (§8.5) and let go as that batch ends — then, an
+`INSERT`'s, the referenced keys' bytes; it then locks the definition page of the counts it keeps, that of an
+AutoNumber again, and closes its tables. That definition page is let go with its batch, about 500 ms later, and
+so are an `UPDATE`'s referenced keys' bytes. A `DELETE` refused at its first row locks no definition page.
+
+**A statement that fails inside a transaction** lets its pages go at once, the newest first, and locks no
+definition page: the page of the counts it keeps is locked by the `COMMIT`, ahead of the pages the `COMMIT`
+counts on besides.
+
+**The close** lets the pages of its own batch go in the order it locked them, page 1 first when it locked it
+under its look (§5.7).
 
 ## 9. Seeing other users' commits
 
@@ -1976,7 +2105,8 @@ hold none of it.
   poll.
 
 **Table locks (§6.1).** Every table a statement opens for its rows — not the catalog tables LibRed reads for
-itself — takes its read byte, two rounds of retries when opened for reading and one for an `INSERT`'s target.
+itself — takes its read byte once, with one round of retries: LibRed opens a table once where ACE opens the
+table a `SELECT`, `UPDATE` or `DELETE` reads twice (§11.3).
 Every table it writes (an `UPDATE`'s and a `DELETE`'s target before a row is read) takes the write locks too,
 held as ACE holds them. The table's TDEF page is read from the file under each newly taken table lock, so the
 table a statement opens is the one that page then says it is (`JetDatabase.OpenTable`): a column another user
@@ -2137,12 +2267,28 @@ page: its shared bytes are on a chain's first page and on index pages.
 
 - *A batch* is one publication — a transaction's commit, or a page write outside a transaction — written as §8.1:
   new pages first after the one-byte write (twice for a `COMMIT` and a transaction that changed the design), then
-  `00 00` before two or more existing pages, the existing pages ascending, and the slot. A page past the end of the
+  `00 00` before two or more existing pages, the existing pages in ACE's six groups (`BatchPublisher.WritePlace`,
+  by what the last write of each page did to its rows, `BatchPublisher.RowChange`), and the slot. A page past the end of the
   file that holds nothing — one the allocator stepped over — is never written; the file is grown over another
   user's run by the one-byte write. The counter is the channel's own, read from its slot at its first batch.
-- *Page 0* is written only up to `0xE00`, and its cached image takes the table back from the file, so a page-0
-  write leaves every other user's slot as it is on disk. The commit-time conflict check ignores a difference
-  confined to the table.
+- *Page 0* is written whole, as ACE writes it, with the commit table read from the file as the page is written:
+  a page-0 write leaves every other user's slot as the file had it then. The commit-time conflict check ignores a
+  difference confined to the table.
+- *The order locks are let go in* (§8.9) follows from when the calls are made, with no list of pages kept for it.
+  A page's lock takes its place among its frame's at the page's first write (`PageChannel.WritePage`). A row's
+  level ends in `PageChannel.EndLevel` — an inserted row's in `RowInserter.Insert`, an updated row's as the
+  statement comes to its next row or ends (`PageChannel.BeginRow`, begun by `Table.LockRow`) — and a statement's
+  in `ReleaseSavepoint`; the commit's own locks are a frame of their own. What a statement on its own lets go
+  early goes to `LockLedger.LetGoEarly` at the call that is done with it (`PageChannel.LetGo` from
+  `PageAllocator.Allocate` and the AutoNumber draw, `ConnectionLocks.UnlockPage` for a chain, `EndLevel` for an
+  `UPDATE`'s row) and waits with the batch ahead of its page locks (`BatchPublisher`'s `Later`, let go in the
+  order they came; its other locks the newest first). The close's own batch lets its pages go in the order it
+  locked them. Tables are closed by `ConnectionLocks.CloseTables` and
+  `CloseSources` — an `UPDATE`'s row's child tables as the row ends, a `DELETE`'s and an `INSERT … SELECT`'s
+  sources before the statement counts (`PageChannel.WriteCounts`) — and a failed statement's locks in
+  `RollbackTransaction`. The engine writes an `UPDATE`'s and a `DELETE`'s rows one at a time, opens a subquery's
+  tables before the statement's own (`JetDatabase.OpenSubquerySource`), and asks for the whole table before it
+  empties it (`Table.BeginEmptying`, `TableUse.Empty`).
 - *Nothing changed.* A page nothing changed is not written, a batch left with none writes nothing, and a write
   outside a transaction that changes nothing takes no page lock.
 - *The waiting batch*, its 500 ms, its restarts and what waits with it are ACE's (`JetEngineSettings`). A write
@@ -2218,6 +2364,7 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | Area | ACE | LibRed |
 | --- | --- | --- |
 | Lock file | opened with `FILE_FLAG_OPEN_NO_RECALL` | without it (no other user can observe the flag) |
+| A table a `SELECT`, `UPDATE` or `DELETE` reads | opened twice: the read byte taken, let go and taken again; refused, 3008 after two rounds | opened once: the byte taken once; refused, 3008 after one round — by its owner's choice |
 | A refused lock in page-level mode | tries the two bytes at offset 256 and 256 + n (§4.1) | tries neither |
 | A refused user with pages to give back | tries the holder's group-0 byte during its retries | does not |
 | A look that stays refused | asked again before each table a statement opened is closed, twice after locking page 1 for a run, before and after the definition page — a `SELECT` with page 1 held waits four rounds | asked as a statement begins (twice), as one that gave pages back ends, and once per table a failing statement has open — two rounds for that `SELECT` |
@@ -2231,8 +2378,11 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | A row failing two rules | refused by the first index in index order; a `CHECK` before any index | the same, but for a `CHECK` holding a subquery, which is evaluated after the row is written, its parents' bytes taken first |
 | An `INSERT` whose row does not fit a page of the free-pages map | locks the page before it clears the page's bit | clears the bit with no lock on the page |
 | A relocated row's `UPDATE` | locks a second data page with room and the usage-map page, writing neither | locks neither |
-| A row an `UPDATE` passes over, or a `DELETE` finds gone (§9.3) | works row by row: the page let go at once, unless the statement has written a row of it, and locked again for the next row on it | locks every row's page before it writes any, so a page is let go of a row passed over only once the statement holds it for no other row — a relocated row's page it was moved to on the same terms |
-| A `ROLLBACK` releasing | the table locks first | the referenced keys' bytes and the table locks as the first batch the rollback writes ends, then the pages; a failed `UPDATE`'s bytes go at once with them, not about 500 ms after |
+| An `INSERT` naming a value for an AutoNumber at or below its counter | writes the definition page early as for a value drawn (§8.3, §8.5), the counter set to the value named | writes no definition page for it: its counter does not move (last row) |
+| Tables closed by an `UPDATE` through a join | its plan's order (§8.9) | the newest opened first, by its owner's choice |
+| Tables closed by a `COMMIT` | from its highest table handle down (§8.9) | the newest opened first: LibRed keeps no handles, by its owner's choice |
+| A page-0 write (a format-version raise) | the whole page, the commit table as ACE read it under the page's lock | the whole page, the commit table as the file has it at the write |
+| The close's batch, page 1 locked under its look (§8.9) | lets page 1 go first | lets its pages go in the order it locked them |
 | Design change: order of the catalog tables' definition pages at the end and at `COMMIT` | follows no rule found | the order it first wrote a row of each |
 | Design change: a relationship's parent's design lock | after the catalog rows (at once for `DROP TABLE`) | before them |
 | Design change: a view or relationship | read byte of a view's source; MSysComplexColumns opened | neither |
@@ -2240,7 +2390,6 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | `ALTER COLUMN` | takes the first row's chain bytes | reads every row's long values, taking each chain's byte |
 | `ALTER COLUMN` from `COUNTER` to `LONG`; to `COUNTER` with rows | lays the rows again and rebuilds the index; refuses (3259) | does neither; goes ahead — the promotion by design, as a change ACE cannot make (`SchemaEditor.AlterColumn`) |
 | `DROP INDEX` in a transaction | locks the usage-map page at `COMMIT` | at the statement |
-| Release order of a design change's pages | the reverse of the lock order | the lock order |
 | `ADD`/`DROP CONSTRAINT … CHECK` | — | leaves the check's catalog row's bytes elsewhere in the data page's free space, and locks the property page and the catalog row in the other order |
 | `DROP TABLE` in a transaction | leaves the dropped table's usage-map records (three bytes `40`) | clears them |
 | A failed design change's `COMMIT` | a failed `DROP CONSTRAINT` writes nothing; a failed `ADD CONSTRAINT … FOREIGN KEY` has written its catalog rows (counts on pages 2, 3, 5 stay, both definition pages written); a unique index refused over duplicates and an `ALTER COLUMN` refused at a value write the definition page and page 1; a `CREATE TABLE`/`VIEW` of a name in use takes and lets go of locks | a failed `DROP CONSTRAINT` writes nothing, as ACE's; the others write nothing either, the foreign key refused before its rows are written; the name in use takes nothing |
@@ -2248,7 +2397,6 @@ Each row is listed, with what would settle or match it, in `verification-backlog
 | A design change refused the catalog row's page | goes on without it, or (storing a property) fails after two rounds | 3218 after one round |
 | Cascading `UPDATE` and page 2 | locks it after the first parent row's children | as the statement ends |
 | A `DELETE` giving pages back | locks page 1 once, after the definition page | as each row's chain goes |
-| Order of a batch's existing pages | not ascending; rule not known | ascending |
 | A large statement on its own | written in several batches while it runs | one batch |
 | A wait that does not end | about half of the statements begun less than a second after the last deferred write are left to the next statement, `COMMIT`, `ROLLBACK` or close | every wait ends |
 | A free map's record grown inside a transaction | written early, about 500 ms after the statement | held to `COMMIT` |
@@ -2275,7 +2423,7 @@ A random AutoNumber's counter moves up to a named value and never down, in both 
 Unmeasured, and so not stated as fact above:
 
 - **Slots.** The occasions on which ACE writes `01 00` beyond those in page-00 §2.2.
-- **Batches (§8.1).** What orders the existing pages inside a batch; whether a batch of new pages and exactly one
+- **Batches (§8.1).** Whether a batch of new pages and exactly one
   existing page shows `00 00`; whether the closing user always reads page 0 before its tries of the slots at
   `00 00`; which connection's tick flushes the file when a process has several.
 - **Region 1.** What group 6 is for, and what holds its byte 0 or its per-user bytes: nothing ACE does through OLE
@@ -2301,10 +2449,18 @@ Unmeasured, and so not stated as fact above:
 - **The look (§5.6).** Every point at which a refused look is asked again inside a statement other than those
   listed; whether a look granted at one of them writes page 1 in a batch of its own; what a `DELETE` with no
   `WHERE` and a cascade give back, and when.
+- **The order locks are let go in (§8.9).** Which table ACE's plan for a join scans first; which table handle a
+  table read as a statement's source takes, and a cascade's child table written; where a `COMMIT` counts on a
+  table an earlier statement opened when three or more statements have opened tables; whether a data page a row
+  is tried on and has no room for has its place there, as a long-value page has; what an `UPDATE` does whose
+  look as it frees a long value is refused; where
+  a statement's own long-value bytes are let go by a statement that is not a design change; a `DELETE` with no
+  `WHERE` while the connection itself has a reader of the table open; a statement refused inside a transaction
+  that had drawn an AutoNumber; nested cascades.
 - **Inside an explicit transaction.** Whether `COMMIT` adds the index counts to the page as the file has it as it
   adds the row count (no other user's statement that changed an index count succeeded beside the open
-  transaction); which lock refuses another user's `DELETE` elsewhere in a table with an index; what orders the
-  definition pages and MSysObjects' among the locks a `COMMIT` takes.
+  transaction); which lock refuses another user's `DELETE` elsewhere in a table with an index; where the catalog
+  tables' definition pages stand among those a `COMMIT` counts on (§8.9).
 - **Foreign keys.** What a row with some columns of a several-column foreign key Null looks up; what a `DELETE`
   cascading to rows of several child tables locks and in what order; why, inside a transaction, a `DELETE` after
   one that failed took the roots of the parent's indexes with its shared byte and the leaves exclusively.

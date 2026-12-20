@@ -19,6 +19,20 @@ internal sealed class StatementScope
     /// long-value bytes let go right after (locking.md §8.2).</summary>
     public bool DesignWritten;
 
+    /// <summary>Whether the statement is an <c>UPDATE</c> (<see cref="Storage.Table.BeginUpdate"/>): inside a caller's
+    /// transaction its rows are a level of their own within it, handed over as the statement ends (locking.md
+    /// §8.9).</summary>
+    public bool Updates;
+
+    /// <summary>Where the row an <c>UPDATE</c> is on begins among its frame's page locks, from the row's page being
+    /// locked until the statement's next row or its end: what a cascade of the row writes is inside the row's level
+    /// (<see cref="PageChannel.BeginRow"/>). Null with no row begun.</summary>
+    public int? RowLevel;
+
+    /// <summary>How many table locks the transaction held as that row began: those taken since are the child tables the
+    /// row looked in, which a statement on its own closes as the row ends (<see cref="ConnectionLocks.CloseTables"/>).</summary>
+    public int RowTables;
+
     /// <summary>Whether the statement began with no transaction open: its transaction is its own.</summary>
     public bool OnItsOwn => TransactionDepthAtBegin == 0;
 
@@ -32,6 +46,8 @@ internal sealed class StatementScope
         if (Depth++ != 0) return false;
         _readAnew.Clear();
         DesignWritten = false;
+        Updates = false;
+        RowLevel = null;
         TransactionDepthAtBegin = transactionDepth;
         return true;
     }

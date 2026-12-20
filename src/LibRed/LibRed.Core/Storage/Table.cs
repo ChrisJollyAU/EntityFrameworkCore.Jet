@@ -360,8 +360,11 @@ public sealed class Table
     internal bool[] ReadToWrite(IReadOnlySet<int>? set, IEnumerable<int>? rules = null)
     {
         // A delete removes every index entry, and computes nothing.
+        // A long value the rewrite sets is not read either, unless an index or a calculated column has it (each counts
+        // the column among its own): ACE's UPDATE of a memo takes the chain's byte only with the lock on top of it,
+        // after the row's page (measured, locking.md §7.2).
         int[] unread = LongValues.Length == 0 ? [] : [.. LongValues.Where(c => set is null ? c.Keyed.Count == 0
-            : !set.Contains(c.Column) && !c.Keyed.Overlaps(set) && !c.Computed.Overlaps(set)).Select(c => c.Column)];
+            : !c.Keyed.Overlaps(set) && !c.Computed.Overlaps(set)).Select(c => c.Column)];
         bool[] read = unread.Length == 0 ? StoredColumns
             : unread.Length == LongValues.Length ? _storedButLongValues ??= Without(StoredColumns, unread)
             : Without(StoredColumns, unread);
@@ -435,6 +438,9 @@ public sealed class Table
         Write(() =>
         {
             Channel.CatalogRewrite.RowUpdated();
+            // The row is a level of its own, as ACE's is — unless it is written inside the level of the row an UPDATE
+            // is on (LockRow), as that row itself is, and the rows a cascade of it reaches.
+            int? level = Channel.Statement is { RowLevel: not null } ? null : Channel.LevelMark;
             // The row's page is locked before the row is read: the entries its indexes hold are those of the row as
             // the file has it under the lock.
             Channel.LockForUpdate(id.Page);
@@ -457,7 +463,7 @@ public sealed class Table
             }
 
             var writer = new RowInserter(Channel, Definition, _databaseCollation);
-            writer.Update(id, values, set, _updateBuffer ??= new byte[Channel.Format.PageSize], validate: validate);
+            writer.Update(id, values, set, _updateBuffer ??= new byte[Channel.Format.PageSize], validate: validate, freeLater: true);
             IndexDef[] indexes = [.. Definition.RealIndexes.Where(i => i.Columns.Any(c => set.Contains(c.Column.Index)))];
             var tree = new IndexTree(Channel, Definition);
             foreach (IndexDef index in indexes)
@@ -471,6 +477,10 @@ public sealed class Table
                 writer.EnforceUnique(tree, index, values, id.Packed, gained: null);
                 MoveIndexEntry(index, original, values, id);
             }
+            writer.FreeReplaced();   // the long values the row no longer names, after its index entries
+            // A catalog row a design change rewrites keeps its pages with the statement, as ACE keeps the usage-map page
+            // of a property it stores again among the design change's pages (measured, locking.md §8.9).
+            if (level is { } mark) Channel.EndLevel(mark, letGo: !Definition.IsSystem);
         });
     }
 
@@ -553,9 +563,17 @@ public sealed class Table
     public void BeginUpdate(bool joins)
     {
         LockForWrite(TableUse.Update);
+        if (Channel.Statement is { } statement) statement.Updates = true;
         Channel.RefuseIfReadOnly(ReadOnlyWrite.Row);
         if (joins) Channel.CatalogRewrite.UpdateThroughJoin();
     }
+
+    /// <summary>Asks for the table whole, for a <c>DELETE</c> with no <c>WHERE</c> to empty it (<see cref="Truncate"/>),
+    /// as ACE takes the table-read region's whole range for it and no write lock (measured, locking.md §7.3). False when
+    /// it is not to be had — another user has the table open, past one round of retries, or this connection has it in
+    /// use, or the database is read-only: the statement then deletes row by row (<see cref="BeginDelete"/>), as ACE's
+    /// does, and nothing is raised here (measured).</summary>
+    public bool BeginEmptying() => !_locked || Channel.LockTable(Definition.DefinitionPage, Name, TableUse.Empty, out _);
 
     /// <summary>States that a <c>DELETE</c> is about to remove rows of this table, its target, before it reads a row.
     /// Refused on a read-only database with ACE's message for a <c>DELETE</c>.</summary>
@@ -576,13 +594,16 @@ public sealed class Table
     /// <param name="asRead">The row as read under the lock, every column of it, when a page so read — the row's, or for
     /// a relocated row the page it was moved to — is not the one the statement read; null when the row is gone from
     /// it — another user deleted it.</param>
+    /// <param name="joined">The row is a further table's of the joined row an <c>UPDATE</c> is on: one row of the
+    /// statement with those locked before it (<see cref="PageChannel.BeginRow"/>).</param>
     /// <returns>Whether a page read under the lock is another than the statement read — the row's, or a relocated row's
     /// pointer page and then the page it was moved to, locked and read in that order, as ACE locks them (locking.md
     /// §7.2, §7.3): the caller then goes on from <paramref name="asRead"/>. False — the row is as the statement read it
     /// — in every other case, and outside a transaction, where no lock is held past the write.</returns>
-    public bool LockRow(RowId id, out object?[]? asRead)
+    public bool LockRow(RowId id, out object?[]? asRead, bool joined = false)
     {
         asRead = null;
+        if (!joined) Channel.BeginRow();   // an UPDATE's row is a level, from its page's lock on
         Channel.LockForRow(id.Page);
         bool found = FindRow(id, toWrite: true, out _, out int rowPage);
         // A relocated row's page it was moved to, which FindRow has locked: held for the row too, so that another row of the

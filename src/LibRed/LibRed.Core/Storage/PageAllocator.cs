@@ -188,6 +188,10 @@ internal sealed class PageAllocator
         bool fromReservation = _reservationBits != 0
             && !(data is not null && leaf && owner is { } leafOwner && _groups.ContainsKey(leafOwner));
         (MapRecord free, MapRecord released) = ReadGlobalMaps(claim: !fromReservation);
+        // The free-pages map's page is let go as the allocation that locked it ends, as ACE lets page 1 go (locking.md
+        // §8.9): nothing else is let go before this returns, so its place among the locks let go is taken here. The
+        // released-pages map's, where it is another page, keeps its place (measured).
+        if (!fromReservation) _channel.LetGo(free.PageNumber);
         var releasedPages = new ReleasedPages(this, released);
         (int Page, int Held) dataGroup = data is { } dataOwner
             ? (_owners.TryGetValue(dataOwner, out int dataPage) ? dataPage & ~7 : -1,
@@ -224,6 +228,7 @@ internal sealed class PageAllocator
                 _groups.Remove(index);
                 _otherGroups[index] = current.Start;
                 (free, released) = ReadGlobalMaps();
+                _channel.LetGo(free.PageNumber);
                 releasedPages = new ReleasedPages(this, released);
                 if (Reserved(lowestOther))
                 {
