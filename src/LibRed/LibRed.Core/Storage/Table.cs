@@ -35,7 +35,12 @@ public sealed class Table
 
     /// <summary>The row count the definition page holds now. <see cref="TableDefinition.RowCount"/> is the count when
     /// the definition was read, and a cached definition is not reread for a write.</summary>
-    public int RowCount => TableDefinition.ReadRowCount(Channel.ReadPageShared(Definition.DefinitionPage).Span, Channel.Format);
+    public int RowCount => RowCountOf(Channel, Definition);
+
+    /// <summary>The row count <paramref name="definition"/>'s page holds now, as <see cref="RowCount"/> reads it, for a
+    /// caller holding the definition and no open table.</summary>
+    internal static int RowCountOf(PageChannel channel, TableDefinition definition) =>
+        TableDefinition.ReadRowCount(channel.ReadPageShared(definition.DefinitionPage).Span, channel.Format);
 
     /// <summary>Returns a forward-only cursor over all rows in the table.</summary>
     /// <param name="decode">Which columns to decode, by <see cref="ColumnDef.Index"/>, or null for all; a column
@@ -225,8 +230,10 @@ public sealed class Table
     private bool[] StoredColumns => field ??= DecodeOnly(Definition.Columns.Where(c => !c.IsCalculated).Select(c => c.Index));
     private RowCodec StoredRowDecoder => field ??= NewDecoder(StoredColumns, storedDateTimes: true);
 
+    // Asked of every table written, so one with no DATETIME2 column is answered without joining its indexes.
     private (LogicalIndexDef Link, IndexDef Index)[] DateTimeRelationships => field ??=
-        [.. from link in Definition.LogicalIndexes
+        !Definition.Columns.Any(c => c.Type == JetDataType.DateTimeExtended) ? []
+        : [.. from link in Definition.LogicalIndexes
             where link.IsRelationship
             join index in Definition.RealIndexes on link.RealIndexOrdinal equals index.RealIndexOrdinal
             where index.Columns.Any(c => c.Column.Type == JetDataType.DateTimeExtended)
@@ -271,14 +278,20 @@ public sealed class Table
         }
 
         // Writing a column an index holds moves its key in ACE's statistics even with the value it already had.
-        if (writtenColumns is not null)
-            foreach (IndexDef index in Definition.RealIndexes)
-                foreach ((ColumnDef column, _) in index.Columns)
-                    if (writtenColumns.Contains(column.Index)) changed.Add(column.Index);
+        var moved = new List<IndexDef>();
+        foreach (IndexDef index in Definition.RealIndexes)
+        {
+            bool moves = false;
+            foreach ((ColumnDef column, _) in index.Columns)
+            {
+                if (writtenColumns?.Contains(column.Index) == true) changed.Add(column.Index);
+                moves |= changed.Contains(column.Index);
+            }
+            if (moves) moved.Add(index);
+        }
 
         // The move is counted before the new key is checked against the indexes, so a write an index refuses has
         // counted it too, in every index the write reaches — the refusing one and those after it (measured).
-        IndexDef[] moved = [.. Definition.RealIndexes.Where(i => i.Columns.Any(c => changed.Contains(c.Column.Index)))];
         foreach (IndexDef index in moved)
             CountKeyMoved(index, original);
 

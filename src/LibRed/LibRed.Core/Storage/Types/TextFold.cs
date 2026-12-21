@@ -209,12 +209,7 @@ internal static class TextFold
     {
         // Almost no text holds a character that is spelt out, and without one the folded text is the same length:
         // written straight into the result, a table read per character.
-        int extra = 0;
-        if (letters != Letters.None)
-        {
-            foreach (char c in text)
-                extra += (Expansion(c, letters)?.Length ?? 1) - 1;
-        }
+        int extra = letters == Letters.None ? 0 : Lengthening(text, letters);
         if (extra == 0)
         {
             source = null;
@@ -233,6 +228,17 @@ internal static class TextFold
             source.AsSpan(at, folded.Length - at).Fill(i);
         }
         return folded.ToString();
+    }
+
+    /// <summary>How many characters spelling out <paramref name="letters"/> adds to <paramref name="text"/>.</summary>
+    /// <remarks>Not part of <see cref="Fold"/>, which every function name goes through spelling nothing out: the runtime
+    /// then optimises Fold for that case, and a loop inside it is slower for LIKE.</remarks>
+    private static int Lengthening(string text, Letters letters)
+    {
+        int extra = 0;
+        foreach (char c in text)
+            extra += (Expansion(c, letters)?.Length ?? 1) - 1;
+        return extra;
     }
 
     /// <summary>

@@ -283,7 +283,8 @@ internal static class CalculatedEvaluator
                 $"{name} without a compare argument compares under the database's locale, and this row is being "
                 + "encoded outside a database.");
 
-        return new Functions(value, databaseCollation, definition).Function(function, new(name, node.Arguments));
+        return new Functions(value, databaseCollation, definition)
+            .Function(function, new(name, node.Arguments), Operators.Implemented(function));
     }
 
     /// <summary>Whether ACE caches an error for a calculated DATETIME2 over this row where evaluating it here gives a value or
@@ -319,7 +320,7 @@ internal static class CalculatedEvaluator
 
         protected override JetTextComparer Text => TextIn(databaseCollation);
 
-        protected override bool IsCurrency(CalcNode expression) => CalculatedEvaluator.IsCurrency(expression, definition);
+        internal override bool IsCurrency(CalcNode expression) => CalculatedEvaluator.IsCurrency(expression, definition);
 
         protected override object? EvaluatePower(CalcNode left, CalcNode right) => throw new NotSupportedException();
 

@@ -352,7 +352,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         // a query can, and this statement has written rows since — a CHECK reading the table has to see them.
         // The row is named as ACE names it, by CheckConstraint.RowQualifier — not by the table's name, which inside a
         // subquery could be the subquery's own table.
-        List<OutputColumn> row = [.. definition.Columns.Select(c => OutputColumn.Of(CheckConstraint.RowQualifier, definition, c))];
+        List<OutputColumn> row = OutputColumn.Of(CheckConstraint.RowQualifier, definition);
         var scope = new EvalScope(row, values, null);
         // The row's values with the calculated results the rules read so far, copied on the first: the caller's array
         // is the row being written, which carries no result for a calculated column and must not be handed one.
@@ -1834,7 +1834,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         {
             Table t = _database.OpenTable(n.Name);
             string alias = n.Alias ?? n.Name;
-            tables.Add(new SourceTable(alias, t, t.Definition.Columns.Select(c => OutputColumn.Of(alias, t.Definition, c)).ToList(), null));
+            tables.Add(new SourceTable(alias, t, OutputColumn.Of(alias, t.Definition), null));
             kinds.Add(kind);
             ons.Add(on);
             groupBases.Add(null);
@@ -2186,7 +2186,8 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             if (placed.TryGetValue(tables[i].Alias, out Expression? predicate))
             {
                 read = IndexSelection.Apply(new Plan.FilterNode(scan, predicate), _database);
-                answered.UnionWith(IndexSelection.Conjuncts(predicate));
+                if (!asWritten)
+                    answered.UnionWith(IndexSelection.Conjuncts(predicate));
             }
             if (kinds[i] == JoinKind.Left && plannedKinds.TryGetValue(tables[i].Alias, out JoinKind planned))
                 kinds[i] = planned;
@@ -2205,11 +2206,11 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
                 ? QueryPlanner.CombineAnd(unanswered)
                 : null;
 
-        // Precompute the accumulated columns visible when seeking/evaluating an ON at each depth.
-        var colsUpTo = new List<OutputColumn>[tables.Count + 1];
+        // Precompute the accumulated columns visible when seeking/evaluating an ON at each depth: all of them at the last.
+        var colsUpTo = new IReadOnlyList<OutputColumn>[tables.Count + 1];
         colsUpTo[0] = [];
         for (int i = 0; i < tables.Count; i++)
-            colsUpTo[i + 1] = [.. colsUpTo[i], .. tables[i].Columns];
+            colsUpTo[i + 1] = i + 1 == tables.Count ? columns : [.. colsUpTo[i], .. tables[i].Columns];
 
         var result = new List<(RowId, object?[])[]>();
         var acc = new (RowId, object?[])[tables.Count];
@@ -2227,10 +2228,12 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             Recurse(i + width);
         }
 
+        // One evaluator per depth, rebound to each row, so what it works out about an expression is worked out once.
+        var evaluators = new ExpressionEvaluator?[tables.Count + 1];
         bool Holds(Expression? predicate, int depth) =>
-            predicate is null || new ExpressionEvaluator(
-                new EvalScope(colsUpTo[depth], Flatten(acc, depth), null), _scalarRunner, _parameters, _session)
-                .Evaluate(predicate) is true;
+            predicate is null || (evaluators[depth] ??= new ExpressionEvaluator(
+                new EvalScope(colsUpTo[depth], [], null), _scalarRunner, _parameters, _session))
+                .Rebind(Flatten(acc, depth)).Evaluate(predicate) is true;
 
         void Recurse(int i)
         {
@@ -2290,8 +2293,10 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             }
             else
             {
-                // The read carries each record's id after its columns (ScanNode.RowIds).
-                var (_, read) = _scalarRunner.ExecuteCorrelated(reads[i]!, new EvalScope(colsUpTo[i], Flatten(acc, i), null));
+                // The read carries each record's id after its columns (ScanNode.RowIds). The first table is read once, with
+                // no row before it.
+                var (_, read) = _scalarRunner.ExecuteCorrelated(
+                    reads[i]!, i == 0 ? null : new EvalScope(colsUpTo[i], Flatten(acc, i), null));
                 rows = read.Select(v => (RowId.FromPacked((int)v[^1]!), v[..^1]));
             }
 
@@ -2471,14 +2476,11 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         var dirty = new Dictionary<(string, RowId), (Table Table, RowId Id, object?[] Original, object?[] Values, HashSet<int> Assigned)>();
         // A null-extended side's value array is the joined row's own, so it keys the new row it becomes.
         var newRows = new Dictionary<object?[], (Table Table, List<int> Provided)>(ReferenceEqualityComparer.Instance);
-        bool[] currency = targets
-            .Select(t => ExpressionEvaluator.IsCurrency(t.Value, columns, _database.Catalog.Names))
-            .ToArray();
+        var eval = new ExpressionEvaluator(new EvalScope(columns, [], null), _scalarRunner, _parameters, _session);
         foreach (var combo in joinRows)
         {
             // Every SET of this joined row reads the row as it was before any of them.
-            object?[] flat = Flatten(combo, combo.Length);
-            var eval = new ExpressionEvaluator(new EvalScope(columns, flat, null), _scalarRunner, _parameters, _session);
+            eval.Rebind(Flatten(combo, combo.Length));
             object?[] results = targets.Select(t => eval.Evaluate(t.Value)).ToArray();
 
             for (int i = 0; i < targets.Count; i++)
@@ -2498,7 +2500,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
                         dirty[key] = row = (TargetTable(tables, ti), combo[ti].Id, (object?[])shared.Clone(), shared, []);
                     row.Assigned.Add(col.Index);
                 }
-                shared[col.Index] = LibRed.Storage.Types.JetTypeCodec.CurrencyAsStored(col.Type, results[i], currency[i]);
+                shared[col.Index] = LibRed.Storage.Types.JetTypeCodec.CurrencyAsStored(col.Type, results[i], eval.IsCurrency(targets[i].Value));
             }
         }
 

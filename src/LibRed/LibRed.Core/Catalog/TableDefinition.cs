@@ -89,17 +89,27 @@ public sealed class TableDefinition : Page
     /// for the second. A name that matches two columns is refused here instead.</remarks>
     public ColumnDef? FindColumn(string name)
     {
-        ColumnDef? found = null;
-        foreach (ColumnDef column in Columns)
+        // The columns by name, the first two of each: laid out on the first lookup and again when the columns have
+        // changed. Comparing the name with every column in turn made each clause that names one cost the table's
+        // width, and a catalog table checked for its own columns the width squared.
+        if (_byName is not { } byName || _byNameCount != _columns.Count)
         {
-            if (!Names.Equals(column.Name, name)) continue;
-            if (found is not null)
-                throw new InvalidOperationException(
-                    $"'{name}' names more than one column of '{Name}': '{found.Name}' and '{column.Name}'.");
-            found = column;
+            byName = new Dictionary<string, (ColumnDef First, ColumnDef? Second)>(_columns.Count, Names);
+            foreach (ColumnDef column in _columns)
+                byName[column.Name] = byName.TryGetValue(column.Name, out var held) ? (held.First, held.Second ?? column) : (column, null);
+            _byNameCount = _columns.Count;
+            _byName = byName;
         }
-        return found;
+
+        if (!byName.TryGetValue(name, out var found)) return null;
+        return found.Second is null
+            ? found.First
+            : throw new InvalidOperationException(
+                $"'{name}' names more than one column of '{Name}': '{found.First.Name}' and '{found.Second.Name}'.");
     }
+
+    private Dictionary<string, (ColumnDef First, ColumnDef? Second)>? _byName;
+    private int _byNameCount;
 
     /// <summary>The real index the logical index <paramref name="name"/> names. Found through the logical indexes:
     /// a relationship that shares a named index's data block has no entry of its own in <see cref="Indexes"/>.</summary>
@@ -602,6 +612,7 @@ public sealed class TableDefinition : Page
     private void ReadColumns(PageBuffer buffer, JetFormatBase format, int columnBlock)
     {
         _columns.Clear();
+        _byName = null;
 
         // Pass 1: fixed-size column descriptors.
         var descriptors = new (JetDataType Type, int ColumnId, ColumnFlags Flags, ColumnExtendedFlags ExtFlags, int FixedOffset, int Length, byte Precision, byte Scale, int VariableIndex, Collation Collation)[ColumnCount];

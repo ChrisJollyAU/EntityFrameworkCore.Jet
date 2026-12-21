@@ -42,11 +42,17 @@ internal readonly record struct OutputColumn(
     ColumnOrigin Origin = ColumnOrigin.Expression, bool Variant = false,
     Expression? Projected = null, bool Padded = false)
 {
-    /// <summary>The output of <paramref name="table"/>'s stored <paramref name="column"/>.</summary>
-    public static OutputColumn Of(string? qualifier, LibRed.Catalog.TableDefinition table, LibRed.Catalog.ColumnDef column)
+    /// <summary>The output of each of <paramref name="table"/>'s stored columns, in order, reached through
+    /// <paramref name="qualifier"/>.</summary>
+    public static List<OutputColumn> Of(string? qualifier, LibRed.Catalog.TableDefinition table)
     {
-        (Type clrType, bool currency, int? scale, int? precision) = LibRed.Catalog.JetClrTypeMap.ValueType(column);
-        return new(qualifier, column.Name, clrType, currency, scale, precision, Source: (table, column));
+        var columns = new List<OutputColumn>(table.Columns.Count);
+        foreach (LibRed.Catalog.ColumnDef column in table.Columns)
+        {
+            (Type clrType, bool currency, int? scale, int? precision) = LibRed.Catalog.JetClrTypeMap.ValueType(column);
+            columns.Add(new(qualifier, column.Name, clrType, currency, scale, precision, Source: (table, column)));
+        }
+        return columns;
     }
 
     /// <summary>A computed column of <paramref name="type"/>, computed by <paramref name="expression"/>.
@@ -262,7 +268,7 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
     ///     the two join loops stay separate, and this is the seam that lets the DML one borrow execution.
     /// </remarks>
     internal (IReadOnlyList<OutputColumn> Columns, IEnumerable<object?[]> Rows) ExecuteCorrelated(
-        PlanNode plan, EvalScope outer)
+        PlanNode plan, EvalScope? outer)
         => Execute(plan, outer);
 
     /// <summary>The columns a plan produces, without reading a row: columns come back eagerly and rows lazily,
@@ -380,23 +386,26 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
     /// <c>EXISTS (… WHERE SI.Y = D.L AND SI.ID &gt; 0)</c> over <c>1 AS L</c> finds the True row as <c>SI.Y = 1</c>
     /// does, and so does <c>L + 0</c>; unqualified and in a HAVING alike). Every reading of the subquery — hoisted,
     /// decorrelated or row by row — starts from this.</summary>
-    private SqlStatement Merged(SqlStatement query, EvalScope outerScope)
+    private SqlStatement Merged(SqlStatement query, EvalScope outerScope) =>
+        Merges.TryGetValue(query, out SqlStatement? merged) ? merged
+        : Merges[query] = query is SelectStatement select && (select.Where is not null || select.Having is not null)
+            ? MergedInto(select, outerScope) : query;
+
+    // Merged's work, in a method of its own: Outer captures, and inside Merged the closure that holds what it captures
+    // would be made on every call, a subquery read row by row one per row.
+    private SelectStatement MergedInto(SelectStatement select, EvalScope outerScope)
     {
-        if (Merges.TryGetValue(query, out SqlStatement? merged))
-            return merged;
-        if (query is not SelectStatement select || select.Where is null && select.Having is null)
-            return Merges[query] = query;
         PlanNode? body = null;
         bool changed = false;
         Expression? where = select.Where is { } w ? Replaced(w, Outer) : null, having = select.Having is { } h ? Replaced(h, Outer) : null;
-        return Merges[query] = changed ? select with { Where = where, Having = having } : query;
+        return changed ? select with { Where = where, Having = having } : select;
 
         // An enclosing column, qualified as the enclosing query names it, and a written value where it projects one.
         Expression? Outer(ColumnReference reference)
         {
             Expression? merged = OutputColumn.Find(outerScope.AllColumns(), reference, _database.Catalog.Names) is { } column
                 // A name the subquery's own FROM has is its own column.
-                && Planning.IndexSelection.ResolveColumn(reference, body ??= QueryPlanner.PlanStatement(query, _database), _database) is null
+                && Planning.IndexSelection.ResolveColumn(reference, body ??= QueryPlanner.PlanStatement(select, _database), _database) is null
                     ? column.Projected is { } projected && Planning.IndexSelection.IsWritten(projected) ? projected
                         : reference.Table is null && column.Qualifier is { } qualifier ? reference with { Table = qualifier } : null
                     : null;
@@ -671,12 +680,11 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
     (bool Found, bool HasNull)? IScalarSubqueryRunner.ExecuteInSubquery(
         SqlStatement query, Expression value, object? evaluated, EvalScope outerScope)
     {
-        query = Merged(query, outerScope);
         // An uncorrelated IN needs nothing from here: ExecuteColumn hoists it, so the body already runs once and
         // the caller's loop walks a cached list. TryBuildForIn declines it too (there are no correlation keys).
         if (!InSemiJoins.TryGetValue(query, out ExistsSemiJoin? semi))
         {
-            InSemiJoins[query] = semi = query is SelectStatement inBody
+            InSemiJoins[query] = semi = Merged(query, outerScope) is SelectStatement inBody
                 ? ExistsSemiJoin.TryBuildForIn(
                     inBody, value, outerScope.AllColumns(),
                     outerScope.VisibleAliases().ToHashSet(_database.Catalog.Names), _database)
@@ -690,7 +698,7 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
     }
 
     (bool Found, bool HasNull)? IScalarSubqueryRunner.LookupHoistedIn(SqlStatement query, object value) =>
-        HoistedInSets.TryGetValue(Merges.GetValueOrDefault(query, query), out HoistedInSet? set) ? set?.Lookup(value) : null;
+        HoistedInSets.TryGetValue(query, out HoistedInSet? set) ? set?.Lookup(value) : null;
 
     // A SELECT of one table or derived table, DISTINCT or not, is a lookup; one with TOP or a join is not, and a grouped
     // one is for a written value only (verified vs ACE: 1 and T.V * 1 IN (SELECT DISTINCT Y …) and (SELECT Q.Y FROM
@@ -708,17 +716,18 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
         return joined ? reads.Joined : reads.Written;
     }
 
-    IEnumerable<object?> IScalarSubqueryRunner.ExecuteColumn(SqlStatement query, EvalScope outerScope)
+    List<object?> IScalarSubqueryRunner.ExecuteColumn(SqlStatement query, EvalScope outerScope)
     {
-        query = Merged(query, outerScope);
+        // What is kept per subquery is kept by the one written, so only a row that finds nothing kept merges it.
         if (HoistedColumn.TryGetValue(query, out List<object?>? hoisted))
             return hoisted;
 
-        if (TryHoist(query, outerScope, ColumnOf, out List<object?>? once))
+        SqlStatement merged = Merged(query, outerScope);
+        if (TryHoist(merged, outerScope, ColumnOf, out List<object?>? once))
         {
             // Built here rather than lazily on first probe: this is the one place that knows the body was
             // hoisted, and the set is only ever worth building for a body that runs once.
-            HoistedInSets[query] = HoistedInSet.TryBuild(once!, TextComparer, SeeksDoubleIndex(query));
+            HoistedInSets[query] = HoistedInSet.TryBuild(once!, TextComparer, SeeksDoubleIndex(merged));
             return HoistedColumn[query] = once!;
         }
 
@@ -731,7 +740,7 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
 
         List<object?> ColumnOf(EvalScope? scope)
         {
-            var (_, rows) = Execute(SubqueryPlan(query, outerScope), scope);
+            var (_, rows) = Execute(SubqueryPlan(merged, outerScope), scope);
             // Materialize: the outer scope is reused across the enclosing row loop, so don't defer.
             return rows.Select(r => r.Length > 0 ? r[0] : null).ToList();
         }
@@ -923,7 +932,7 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
                 {
                     var table = SourceTable(scan, scan.Table, scan.Database, outer);
                     string alias = scan.Alias ?? scan.Table;
-                    var columns = table.Definition.Columns.Select(c => OutputColumn.Of(alias, table.Definition, c)).ToList();
+                    var columns = OutputColumn.Of(alias, table.Definition);
                     var rows = table.Rows(ColumnPruning.Mask(table.Definition, scan.Decode));
                     return scan.RowIds
                         ? (WithRowIdColumn(columns, alias), _describing ? [] : WithRowIds(rows.WithIds()))
@@ -934,7 +943,7 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
                 {
                     var table = SourceTable(seek, seek.Table, seek.Database, outer);
                     string alias = seek.Alias ?? seek.Table;
-                    var columns = table.Definition.Columns.Select(c => OutputColumn.Of(alias, table.Definition, c)).ToList();
+                    var columns = OutputColumn.Of(alias, table.Definition);
                     if (seek.RowIds) columns = WithRowIdColumn(columns, alias);
                     if (_describing) return (columns, []);
 
@@ -975,7 +984,7 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
                 {
                     var table = SourceTable(range, range.Table, range.Database, outer);
                     string alias = range.Alias ?? range.Table;
-                    var columns = table.Definition.Columns.Select(c => OutputColumn.Of(alias, table.Definition, c)).ToList();
+                    var columns = OutputColumn.Of(alias, table.Definition);
                     if (range.RowIds) columns = WithRowIdColumn(columns, alias);
                     if (_describing) return (columns, []);
 
@@ -1032,11 +1041,12 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
                     {
                         // A name two of the input's tables have is an error before any row is read, as ACE compiles
                         // it (verified: WHERE ID = 1 AND V = 2 over a join both of whose tables have ID errors with
-                        // no row qualifying V = 2), not only once a row reaches it.
+                        // no row qualifying V = 2), not only once a row reaches it. The scope keeps where it found each.
+                        var scope = new EvalScope(columns, [], outer);
                         foreach (Expression reference in References(filter.Predicate))
                             if (reference is ColumnReference { Table: null } name)
-                                EvalScope.Locate(columns, name, _database.Catalog.Names);
-                        ExpressionEvaluator eval = Eval(columns, [], outer);
+                                scope.Slot(name, _database.Catalog.Names);
+                        var eval = new ExpressionEvaluator(scope, this, parameters: _parameters, session: _session);
                         foreach (object?[] row in rows)
                         {
                             if (eval.Rebind(row).IsTrue(filter.Predicate))
@@ -1408,7 +1418,6 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
             }
             else
             {
-                NumberType type = ExpressionEvaluator.NumberTypeOf(item.Value, columns, _database.Catalog.Names, e => DeclaredType(e, columns));
                 // A projection item that is just a column keeps what that column was: the stored column behind
                 // it, and where none stands behind it, what computed it — so a renamed union column still
                 // describes itself as one.
@@ -1417,8 +1426,11 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
                 int slot = item.Value is ColumnReference own ? EvalScope.Locate(columns, own, _database.Catalog.Names, throwIfAmbiguous: false) : -1;
                 OutputColumn? referenced = slot >= 0 ? columns[slot] : null;
                 outputs.Add(OutputNames.For(item, index, referenced?.Qualifier));
-                // A resolved column already carries its type/variance. Reading those fields avoids
-                // resolving the same reference again inside each expression-metadata walk.
+                // A resolved column already carries its type/variance, and what computed it. Reading those fields
+                // avoids resolving the same reference again inside each expression-metadata walk.
+                NumberType type = referenced is { } numbered
+                    ? ExpressionEvaluator.ColumnNumberType(numbered.Currency, numbered.Scale, numbered.Precision, numbered.ClrType)
+                    : ExpressionEvaluator.NumberTypeOf(item.Value, columns, _database.Catalog.Names, e => DeclaredType(e, columns));
                 (Type? convertTo, bool variant) = referenced is { } boundColumn
                     ? (null, boundColumn.Variant) : ItemConversion(item.Value, columns);
                 Type? declared = referenced is { ClrType: not null, Variant: false } typedColumn
@@ -1428,8 +1440,8 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
                         with
                     {
                         Origin = referenced?.Origin ?? ColumnOrigin.Expression, Variant = variant,
-                        Projected = Composed(item.Value, columns),
-                        Padded = ReadsPadded(item.Value, columns),
+                        Projected = referenced is { } composed ? composed.Projected ?? item.Value : Composed(item.Value, columns),
+                        Padded = referenced?.Padded ?? ReadsPadded(item.Value, columns),
                     });
                 // The existing pass-through instruction also covers a resolved column whose two
                 // conversions are identities. Numeric result classes keep their precision/coercion path.
@@ -2045,7 +2057,7 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
             var innerTable = SourceTable(seek, seek.Table, seek.Database, outer);
             string innerAlias = seek.Alias ?? seek.Table;
             int innerWidth = innerTable.Definition.Columns.Count;
-            var seekColumns = innerTable.Definition.Columns.Select(c => OutputColumn.Of(innerAlias, innerTable.Definition, c)).ToList();
+            var seekColumns = OutputColumn.Of(innerAlias, innerTable.Definition);
             var seekShape = new JoinShape(leftColumns.Concat(seekColumns).ToList(), leftColumns.Count, join.Keep);
             IReadOnlyList<OutputColumn> joinColumns = seekShape.Columns;
             int[] keyCols = seek.Index.Columns.Select(c => c.Column.Index).ToArray();
