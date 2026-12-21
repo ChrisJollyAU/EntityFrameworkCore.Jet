@@ -38,6 +38,7 @@ public sealed class JetTextComparer : IEqualityComparer<string>
     private readonly bool _version1;
     private readonly bool _encodable;
     private readonly ConcurrentDictionary<string, (byte[] Key, int Hash)>? _keys;
+    private int _kept;
 
     private JetTextComparer(Collation collation, bool keepKeys)
     {
@@ -51,7 +52,12 @@ public sealed class JetTextComparer : IEqualityComparer<string>
     private (byte[] Key, int Hash) Kept(string text)
     {
         if (_keys!.TryGetValue(text, out var kept)) return kept;
-        if (_keys.Count >= 4096) _keys.Clear();
+        // Counted here: the dictionary's own Count takes every lock it has, for each name met the first time.
+        if (Interlocked.Increment(ref _kept) > 4096)
+        {
+            _keys.Clear();
+            _kept = 1;
+        }
         byte[] key = Key(text);
         var hash = new HashCode();
         hash.AddBytes(key);

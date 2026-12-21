@@ -103,8 +103,14 @@ internal static class TextFold
 
     /// <summary>Whether two names are one once ACE's case table folds both: how ACE matches a function's name, and
     /// a property block's owner to its column for the calculated <c>Expression</c> lookup and the DDL.</summary>
-    public static bool SameName(string a, string b) =>
-        string.Equals(Fold(a, Letters.None, out _), Fold(b, Letters.None, out _), StringComparison.Ordinal);
+    public static bool SameName(string a, string b)
+    {
+        // Character by character: a table being loaded asks this of every column and every property it has.
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++)
+            if (FoldChar(a[i]) != FoldChar(b[i])) return false;
+        return true;
+    }
 
     /// <summary>Text in lower case as LCase gives it, by ACE's case table; <see cref="Fold"/> with
     /// <see cref="Letters.None"/> is its upper case, as UCase gives it.</summary>
