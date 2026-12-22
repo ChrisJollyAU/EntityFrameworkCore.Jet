@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Numerics;
 
 namespace LibRed.Storage;
@@ -38,6 +39,46 @@ internal static class BitmapBits
             bits = bitmap[i += clear];
         }
         return i * 8 + BitOperations.TrailingZeroCount(bits);
+    }
+
+    /// <summary>The set bit with <paramref name="before"/> set bits below it, or -1 when there are not that many.</summary>
+    public static int SetBitAfter(ReadOnlySpan<byte> bitmap, int before)
+    {
+        for (int i = 0; i < bitmap.Length; i += sizeof(ulong))
+        {
+            ulong bits = Load(bitmap[i..]);
+            int count = BitOperations.PopCount(bits);
+            if (before >= count)
+            {
+                before -= count;
+                continue;
+            }
+            for (; before > 0; before--) bits &= bits - 1;
+            return i * 8 + BitOperations.TrailingZeroCount(bits);
+        }
+        return -1;
+    }
+
+    // Up to eight bytes from the start of the bitmap, as the number whose bit k is its bit k.
+    private static ulong Load(ReadOnlySpan<byte> bitmap)
+    {
+        if (bitmap.Length >= sizeof(ulong)) return BinaryPrimitives.ReadUInt64LittleEndian(bitmap);
+        ulong bits = 0;
+        for (int i = 0; i < bitmap.Length; i++) bits |= (ulong)bitmap[i] << (i * 8);
+        return bits;
+    }
+
+    /// <summary>Sets in <paramref name="target"/>, from bit <paramref name="to"/> on, each bit set among the
+    /// <paramref name="count"/> of <paramref name="source"/> from <paramref name="from"/> on. Clears none.</summary>
+    public static void Copy(ReadOnlySpan<byte> source, int from, int count, Span<byte> target, int to)
+    {
+        const int Most = 56; // what eight bytes hold of a run starting at any bit of the first
+        for (; count > 0; from += Most, to += Most, count -= Most)
+        {
+            ulong bits = Load(source[(from >> 3)..]) >> (from & 7) & (1UL << Math.Min(count, Most)) - 1;
+            Span<byte> at = target[(to >> 3)..];
+            for (bits <<= to & 7; bits != 0; bits >>= 8, at = at[1..]) at[0] |= (byte)bits;
+        }
     }
 
     /// <summary>The highest set bit, or -1 when there is none.</summary>

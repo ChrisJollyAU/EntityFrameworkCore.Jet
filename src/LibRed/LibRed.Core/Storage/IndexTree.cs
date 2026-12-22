@@ -177,8 +177,9 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
         // DELETE leaves a leaf at prefix 3 with one entry, and an emptied one, freed, holding none at prefix 3). An
         // emptied leaf that stays in the tree — only the root does — is an empty index page, which carries no prefix.
         WriteOrThrow(leafPage,
-            Build(PageType.LeafIndexPage, page.Previous, page.Next, tail: 0, level: 0, entries,
-                page.Compressed), parsed: entries.Count > 0 ? page : null);
+            Build(PageType.LeafIndexPage, page.Previous, page.Next, tail: 0, level: 0, entries, page.Compressed,
+                new Standing(_channel.ReadPageShared(leafPage), entries.Count + 1, page.Compressed, Before: idx, After: entries.Count - idx)),
+            parsed: entries.Count > 0 ? page : null);
         if (entries.Count == 0 && !Unlink(index, path, path.Count - 1, page.Previous, page.Next, PageType.LeafIndexPage))
             WriteOrThrow(leafPage, Build(PageType.LeafIndexPage, page.Previous, page.Next, tail: 0, level: 0, entries, 0));
     }
@@ -443,12 +444,14 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
         // what ACE writes, and the tail page of a sequential load is the visible difference.
         int share = Share(entries);
         int keep = Math.Min(page.Compressed, share);            // the new key may not share the old prefix
+        var standing = new Standing(_channel.ReadPageShared(leafPage), entries.Count - 1, page.Compressed,
+            Before: pos, After: entries.Count - 1 - pos);
 
         // Except that a new maximum the page cannot keep its prefix for starts a page of its own: ACE splits rather
         // than store the page at the shorter prefix, though it would fit (measured: a leaf of one key at prefix 7,
         // given the next key, keeps its entries at 7 and the new key goes right).
         if ((pos < entries.Count - 1 || share >= page.Compressed)
-            && Build(PageType.LeafIndexPage, page.Previous, page.Next, tail: 0, level: 0, entries, keep) is { } asIs)
+            && Build(PageType.LeafIndexPage, page.Previous, page.Next, tail: 0, level: 0, entries, keep, standing) is { } asIs)
         {
             _channel.WritePage(leafPage, KeepTail(leafPage, asIs), AsBuilt(page, entries, keep));
             return;
@@ -714,9 +717,16 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// <param name="entries">The entries to write, in key order.</param>
     /// <param name="prefix">The shared-prefix length to store the entries at. Null computes the largest
     /// available, which is what a split writes. It must not exceed what the entries actually share.</param>
+    /// <param name="standing">What of a page being rewritten still holds; default for nothing.</param>
     private byte[]? Build(PageType type, int prev, int next, int tail, int level, List<Entry> entries,
-        int? prefix = null) =>
-        BuildPage(_channel.Format, _table.DefinitionPage, type, prev, next, tail, level, entries, prefix);
+        int? prefix = null, Standing standing = default) =>
+        BuildPage(_channel.Format, _table.DefinitionPage, type, prev, next, tail, level, entries, prefix, standing);
+
+    /// <summary>The entries a rewrite leaves as they are: the first <paramref name="Before"/> and the last
+    /// <paramref name="After"/> of the <paramref name="Count"/> on <paramref name="Page"/>, stored there at the prefix
+    /// <paramref name="Compressed"/>. <see cref="Build"/> copies their bytes and writes only the rest — writing every
+    /// entry again was nearly half of what an insert took.</summary>
+    private readonly record struct Standing(PageBuffer Page, int Count, int Compressed, int Before, int After);
 
     /// <summary>An empty leaf — a new index's root, owned by the table at <paramref name="owner"/>.</summary>
     internal static byte[] EmptyLeaf(JetFormatBase format, int owner) =>
@@ -724,7 +734,7 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
 
     /// <summary><see cref="Build"/> for a page owned by the table at <paramref name="owner"/>.</summary>
     private static byte[]? BuildPage(JetFormatBase format, int owner, PageType type, int prev, int next, int tail,
-        int level, List<Entry> entries, int? prefix = null)
+        int level, List<Entry> entries, int? prefix = null, Standing standing = default)
     {
         int pageSize = format.PageSize;
         var page = new byte[pageSize];
@@ -742,19 +752,24 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
         int compress = prefix ?? (entries.Count <= 1 ? 0 : Share(entries));
         BinaryPrimitives.WriteUInt16LittleEndian(page.AsSpan(format.IndexCompressedByteCountOffset, 2), (ushort)compress);
 
+        // Nothing stands at another prefix, and an entry that becomes the page's first, or stops being it, is stored
+        // differently: the first whole, every other less the prefix.
+        (int before, int after) = standing.Compressed == compress ? (standing.Before, standing.After) : (0, 0);
+        if (compress > 0 && after > 0 && (after == entries.Count) != (after == standing.Count)) after--;
+
         int pos = format.IndexEntryDataOffset;
-        bool first = true;
         Span<byte> trailer = stackalloc byte[format.IndexEntryTrailerSize];
         // Bit k of the entry mask ends an entry at offset k of the entry-data region.
         Span<byte> entryMask = page.AsSpan(format.IndexEntryMaskOffset, format.IndexEntryDataOffset - format.IndexEntryMaskOffset);
-        foreach (Entry e in entries)
+        if (!Stand(0, before)) return null;
+        for (int i = before; i < entries.Count - after; i++)
         {
             // The prefix covers the entry WHOLE — key ++ trailer — so where many rows share a key it reaches
             // past the key into the row pointer, and what is stored is the tail of that concatenation. ACE
             // writes leaves this way and DecodeEntries reads them back the same way; taking
             // the tail of the key alone throws on exactly those pages.
-            int skip = first ? 0 : compress;
-            first = false;
+            Entry e = entries[i];
+            int skip = i == 0 ? 0 : compress;
             int keySkip = Math.Min(skip, e.Key.Length);
             int trailerSkip = skip - keySkip;
             int len = e.Key.Length - keySkip + trailer.Length - trailerSkip;
@@ -767,9 +782,25 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
 
             BitmapBits.Set(entryMask, pos - format.IndexEntryDataOffset, true);
         }
+        if (!Stand(standing.Count - after, after)) return null;
 
         BinaryPrimitives.WriteUInt16LittleEndian(page.AsSpan(format.IndexFreeSpaceOffset, 2), (ushort)(pageSize - pos));
         return page;
+
+        // Copies count entries of the standing page, from its entry first on, with their marks; false when they overflow.
+        bool Stand(int first, int count)
+        {
+            if (count == 0) return true;
+            int maskOffset = format.IndexEntryMaskOffset, dataOffset = format.IndexEntryDataOffset;
+            ReadOnlySpan<byte> marks = standing.Page.Slice(maskOffset, dataOffset - maskOffset);
+            int from = first == 0 ? 0 : BitmapBits.SetBitAfter(marks, first - 1);
+            int length = BitmapBits.SetBitAfter(marks, first + count - 1) - from;
+            if (pos + length > pageSize) return false;
+            standing.Page.Slice(dataOffset + from, length).CopyTo(page.AsSpan(pos));
+            BitmapBits.Copy(marks, from + 1, length, page.AsSpan(maskOffset, dataOffset - maskOffset), pos - dataOffset + 1);
+            pos += length;
+            return true;
+        }
     }
 
     /// <summary>Repoints the index-data block's B-tree root — when a new table's foreign-key index is given its

@@ -94,6 +94,43 @@ public class UsageMapTests
             }
     }
 
+    /// <summary>A run of bits is copied to any place in another bitmap, keeping what is set there, and the n-th set bit
+    /// is found, as going bit by bit has it.</summary>
+    [Fact]
+    public void A_bitmap_copies_a_run_and_finds_its_nth_bit_as_bit_by_bit()
+    {
+        var random = new Random(20261222);
+        for (int run = 0; run < 20_000; run++)
+        {
+            bool[] bits = Random(), target = Random();
+            byte[] bitmap = Pack(bits), copied = Pack(target);
+
+            int[] set = [.. Enumerable.Range(0, bits.Length).Where(i => bits[i])];
+            for (int n = 0; n <= set.Length; n++)
+                Assert.Equal(n < set.Length ? set[n] : -1, BitmapBits.SetBitAfter(bitmap, n));
+
+            int from = random.Next(0, bits.Length + 1), to = random.Next(0, target.Length + 1);
+            int count = random.Next(0, Math.Min(bits.Length - from, target.Length - to) + 1);
+            for (int i = 0; i < count; i++) target[to + i] |= bits[from + i];
+            BitmapBits.Copy(bitmap, from, count, copied, to);
+            Assert.Equal(Pack(target), copied);
+        }
+
+        bool[] Random()
+        {
+            int density = random.Next(1, 20);
+            return [.. Enumerable.Range(0, 8 * random.Next(1, 40)).Select(_ => random.Next(density) == 0)];
+        }
+
+        static byte[] Pack(bool[] bits)
+        {
+            var bytes = new byte[bits.Length / 8];
+            for (int i = 0; i < bits.Length; i++)
+                if (bits[i]) bytes[i / 8] |= (byte)(1 << (i % 8));
+            return bytes;
+        }
+    }
+
     [Fact]
     public void Exact_empty_reference_usage_map_remains_valid()
     {
