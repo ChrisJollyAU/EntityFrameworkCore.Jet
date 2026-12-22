@@ -204,15 +204,10 @@ internal sealed class PageAllocator
             // share, and one own group follows another ahead of a fully free one). An index continues in the group of
             // its last page.
             int continueIn = -1;
-            int[]? owned = null;
             if (_owners.TryGetValue(pointer, out int last)) previousPage = last;
-            else if (previousPage < 0)
-            {
-                owned = [.. maps.PagesInMap(pointer.Row, pointer.Page)];
-                previousPage = owned.LastOrDefault(-1);
-            }
+            else if (previousPage < 0) previousPage = maps.PagesInMap(pointer.Row, pointer.Page).LastOrDefault(-1);
             if (groups && data is null)
-                continueIn = LowestOwnGroup(owned ?? [.. maps.PagesInMap(pointer.Row, pointer.Page)], free, releasedPages);
+                continueIn = LowestOwnGroup(record, free, releasedPages);
             else if (previousPage >= 0) continueIn = previousPage & ~7;
             // Unless the global map is in reference form and that group lies before the selected bitmap, which no search
             // goes back to (measured: an index whose last page sat in range 0 took its next statement's pages past range
@@ -253,20 +248,50 @@ internal sealed class PageAllocator
         return GrowAndAllocate(owner, previousPage);
     }
 
-    /// <summary>The first page of the lowest aligned eight-page group that holds some of <paramref name="owned"/> and
-    /// otherwise only free pages, one of them at least; -1 when there is none.</summary>
-    private int LowestOwnGroup(int[] owned, MapRecord free, ReleasedPages releasedPages)
+    /// <summary>The first page of the lowest aligned eight-page group that holds some of the pages the map record
+    /// <paramref name="owned"/> marks and otherwise only free pages, one of them at least; -1 when there is none.</summary>
+    /// <remarks>Read from the map's bits, never a list of its pages: this runs for every group a table takes, and a list
+    /// made filling a table quadratic. A byte of the map is a group, and one all clear or all set is passed over — the
+    /// table owns none of it, or leaves none of it free.</remarks>
+    private int LowestOwnGroup(ReadOnlySpan<byte> owned, MapRecord free, ReleasedPages releasedPages)
     {
-        var own = owned.ToHashSet();
-        foreach (int first in owned.Select(p => p & ~7).Distinct().Order())
+        JetFormatBase format = _channel.Format;
+        if (UsageMap.RecordType(owned) == UsageMapType.Inline)
+            return Lowest(owned[format.UsageMapInlineHeaderSize..], UsageMap.StartPage(owned, format));
+        for (int slot = 0; slot < format.UsageMapReferenceSlots; slot++)
         {
-            bool any = false, foreign = false;
-            for (int page = first; page < first + 8 && !foreign; page++)
-                if (IsFree(page, free, releasedPages)) any = true;
-                else foreign = !own.Contains(page);
-            if (any && !foreign) return first;
+            int bitmap = UsageMap.ReferencePointer(owned, slot, format);
+            if (bitmap != 0 && Lowest(UsageMap.BitmapPageBits(UsageMap.ReadBitmapPage(_channel, bitmap).Span, format),
+                    slot * format.UsageMapPagesPerBitmapPage) is var found and >= 0)
+                return found;
         }
         return -1;
+
+        int Lowest(ReadOnlySpan<byte> bits, int start)
+        {
+            // Every writer starts a map on a group's first page; in one that does not, a group lies across two bytes, so
+            // none is passed over.
+            bool aligned = start % 8 == 0;
+            for (int at = 0; at < bits.Length || !aligned && at == bits.Length; at++)
+            {
+                if (aligned)
+                {
+                    int skip = bits[at..].IndexOfAnyExcept((byte)0, byte.MaxValue);
+                    if (skip < 0) return -1;
+                    at += skip;
+                }
+                int first = (start + at * 8) & ~7, from = aligned ? at : Math.Max(at - 1, 0);
+                var own = new List<int>();
+                BitmapBits.AppendPages(own, bits[from..Math.Min(at + 1, bits.Length)], start + from * 8, _channel.PageCount, "A usage map");
+                own.RemoveAll(page => page < first || page >= first + 8);
+                if (own.Count is 0 or 8) continue;
+                bool foreign = false;
+                for (int page = first; page < first + 8 && !foreign; page++)
+                    foreign = !own.Contains(page) && !IsFree(page, free, releasedPages);
+                if (!foreign) return first;
+            }
+            return -1;
+        }
     }
 
     /// <summary>The lowest page <paramref name="group"/> holds from <paramref name="from"/> on, or -1.</summary>
