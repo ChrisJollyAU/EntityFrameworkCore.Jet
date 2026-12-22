@@ -1783,6 +1783,11 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         public string CacheKey => Key ?? Alias;
     }
 
+    /// <summary>The columns of <paramref name="tables"/>' joined rows, in table order: a single table's own list, or a new
+    /// one of them all. Read, never changed.</summary>
+    private static List<OutputColumn> ColumnsOf(List<SourceTable> tables) =>
+        tables is [var only] ? only.Columns : [.. tables.SelectMany(t => t.Columns)];
+
     /// <summary>How a join kind is handled in a DML source.</summary>
     private enum JoinShape
     {
@@ -1873,7 +1878,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             // The tables joined so far are this one's outer scope: pass their aliases to index selection so a
             // correlated predicate becomes a seek rather than a rescan, which matters here more than anywhere
             // because the body runs once per outer row.
-            var outerColumns = tables.SelectMany(t => t.Columns).ToList();
+            var outerColumns = ColumnsOf(tables);
             Plan.PlanNode plan = Planning.ColumnPruning.Apply(Planning.IndexSelection.Apply(
                 Planning.QueryPlanner.PlanStatement(sq.Query, _database), _database,
                 tables.Select(t => t.Alias).ToHashSet(_database.Catalog.Names)), _database.Catalog.Names);
@@ -2022,7 +2027,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             return null;
 
         var (inner, kinds, ons, groupBases) = ResolveSource(select.From);
-        var innerColumns = inner.SelectMany(t => t.Columns).ToList();
+        var innerColumns = ColumnsOf(inner);
 
         // The name each column goes by, per table and by position; a column the query does not select has none.
         var names = inner.Select(t => new string?[t.Columns.Count]).ToArray();
@@ -2181,13 +2186,17 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
         {
             if (tables[i] is not { Table: { } table, Combos: null, InCombo: false })
                 continue;
-            var scan = new Plan.ScanNode(table.Name, tables[i].Alias) { Decode = _readNames, RowIds = true };
+            var scan = new Plan.ScanNode(table.Name, tables[i].Alias) { Decode = _readNames };
             Plan.PlanNode read = scan;
             if (placed.TryGetValue(tables[i].Alias, out Expression? predicate))
             {
                 read = IndexSelection.Apply(new Plan.FilterNode(scan, predicate), _database);
                 if (!asWritten)
                     answered.UnionWith(IndexSelection.Conjuncts(predicate));
+                // The whole WHERE is tested on each row as written, so a filter that is still part of it as written
+                // tests nothing more of the rows a seek finds.
+                else if (read is Plan.FilterNode { Input: not Plan.ScanNode } sought && ReferenceEquals(sought.Predicate, predicate))
+                    read = sought.Input;
             }
             if (kinds[i] == JoinKind.Left && plannedKinds.TryGetValue(tables[i].Alias, out JoinKind planned))
                 kinds[i] = planned;
@@ -2293,11 +2302,18 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             }
             else
             {
-                // The read carries each record's id after its columns (ScanNode.RowIds). The first table is read once, with
-                // no row before it.
-                var (_, read) = _scalarRunner.ExecuteCorrelated(
-                    reads[i]!, i == 0 ? null : new EvalScope(colsUpTo[i], Flatten(acc, i), null));
-                rows = read.Select(v => (RowId.FromPacked((int)v[^1]!), v[..^1]));
+                // The first table is read once, with no row before it. A filter is tested as the SELECT's executor tests it.
+                EvalScope? before = i == 0 ? null : new EvalScope(colsUpTo[i], Flatten(acc, i), null);
+                Table table = tables[i].Table!;
+                if (reads[i] is Plan.FilterNode filter)
+                {
+                    ExpressionEvaluator test = _scalarRunner.FilterOver(tables[i].Columns, filter, before);
+                    rows = _scalarRunner.RowsWithIds(filter.Input, table, before).Where(r => test.Rebind(r.Values).IsTrue(filter.Predicate));
+                }
+                else
+                {
+                    rows = _scalarRunner.RowsWithIds(reads[i]!, table, before);
+                }
             }
 
             // The ON (also the seek's residual re-check — index keys can over-return) gates each candidate.
@@ -2436,7 +2452,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
     private int Update(UpdateStatement statement)
     {
         var (tables, kinds, ons, groupBases) = ResolveSource(statement.From);
-        var columns = tables.SelectMany(t => t.Columns).ToList();
+        var columns = ColumnsOf(tables);
 
         // Resolve each assignment to its (table index, column) once.
         var targets = statement.Assignments.Select(a =>
@@ -2557,7 +2573,7 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
     private int Delete(DeleteStatement statement)
     {
         var (tables, kinds, ons, groupBases) = ResolveSource(statement.From);
-        var columns = tables.SelectMany(t => t.Columns).ToList();
+        var columns = ColumnsOf(tables);
 
         int ti = DeleteTarget(tables, statement.TargetTable);
         Table target = TargetTable(tables, ti);

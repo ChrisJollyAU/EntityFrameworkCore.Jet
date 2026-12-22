@@ -101,10 +101,19 @@ public sealed class JetTextComparer : IEqualityComparer<string>
 
     /// <summary>Whether the two texts are one value in this collation.</summary>
     /// <remarks>Texts identical once trailing spaces are dropped are equal in any order, so they are answered
-    /// without encoding either.</remarks>
+    /// without encoding either. So are texts whose first difference is two unlike ASCII letters or digits, in an
+    /// order with no letters of its own: each of those has a weight no other has.</remarks>
     public bool Equals(string? x, string? y)
     {
         if (x is null || y is null) return x is null && y is null;
+        if (_tailoring is null && _encodable)
+            for (int i = 0; i < x.Length && i < y.Length; i++)
+            {
+                char a = x[i], b = y[i];
+                if (a == b) continue;
+                if (!char.IsAsciiLetterOrDigit(a) || !char.IsAsciiLetterOrDigit(b)) break;
+                if ((a | 0x20) != (b | 0x20)) return false;
+            }
         return x.AsSpan().TrimEnd(' ').SequenceEqual(y.AsSpan().TrimEnd(' '))
             || (_keys is null ? Compare(x, y) == 0 : Kept(x).Key.AsSpan().SequenceEqual(Kept(y).Key));
     }

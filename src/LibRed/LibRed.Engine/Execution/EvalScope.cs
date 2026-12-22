@@ -52,6 +52,13 @@ internal sealed class EvalScope(
     private ColumnReference? _firstReference;
     private int _firstSlot;
 
+    /// <summary>A scope of these same columns inside another enclosing row, holding where each reference has been
+    /// resolved here: a correlated plan is run again for every outer row, over the same columns each time.</summary>
+    public EvalScope Within(EvalScope enclosing) => new(schema, [], enclosing)
+    {
+        _resolved = _resolved, _firstReference = _firstReference, _firstSlot = _firstSlot,
+    };
+
     /// <summary>The value of the column <paramref name="reference"/> names, here or in an enclosing scope, matching
     /// names by <paramref name="names"/> — the database's <see cref="LibRed.Catalog.JetCatalog.Names"/>.</summary>
     public bool TryResolve(ColumnReference reference, IEqualityComparer<string> names, out object? value)
