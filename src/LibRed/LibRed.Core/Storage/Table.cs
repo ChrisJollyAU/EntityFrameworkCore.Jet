@@ -230,10 +230,8 @@ public sealed class Table
     private bool[] StoredColumns => field ??= DecodeOnly(Definition.Columns.Where(c => !c.IsCalculated).Select(c => c.Index));
     private RowCodec StoredRowDecoder => field ??= NewDecoder(StoredColumns, storedDateTimes: true);
 
-    // Asked of every table written, so one with no DATETIME2 column is answered without joining its indexes.
     private (LogicalIndexDef Link, IndexDef Index)[] DateTimeRelationships => field ??=
-        !Definition.Columns.Any(c => c.Type == JetDataType.DateTimeExtended) ? []
-        : [.. from link in Definition.LogicalIndexes
+        [.. from link in Definition.LogicalIndexes
             where link.IsRelationship
             join index in Definition.RealIndexes on link.RealIndexOrdinal equals index.RealIndexOrdinal
             where index.Columns.Any(c => c.Column.Type == JetDataType.DateTimeExtended)

@@ -250,8 +250,7 @@ internal sealed class PageAllocator
     /// <summary>The first page of the lowest aligned eight-page group that holds some of the pages the map record
     /// <paramref name="owned"/> marks and otherwise only free pages, one of them at least; -1 when there is none.</summary>
     /// <remarks>Read from the map's bits, never a list of its pages: this runs for every group a table takes, and a list
-    /// made filling a table quadratic. A byte of the map is a group, and one all clear or all set is passed over — the
-    /// table owns none of it, or leaves none of it free.</remarks>
+    /// made filling a table quadratic. A group the table owns none of, or all of, is passed over.</remarks>
     private int LowestOwnGroup(ReadOnlySpan<byte> owned, MapRecord free, MapRecord released)
     {
         JetFormatBase format = _channel.Format;
@@ -268,25 +267,18 @@ internal sealed class PageAllocator
 
         int Lowest(ReadOnlySpan<byte> bits, int start)
         {
-            // Every writer starts a map on a group's first page; in one that does not, a group lies across two bytes, so
-            // none is passed over.
-            bool aligned = start % 8 == 0;
-            for (int at = 0; at < bits.Length || !aligned && at == bits.Length; at++)
+            BitmapBits.CheckPages(bits, start, _channel.PageCount, "A usage map");
+            // Each group's bits in turn, bit k its page k: what the map's byte before left over, then this byte's.
+            int into = start & 7, left = 0;
+            for (int at = 0; at <= bits.Length; at++)
             {
-                if (aligned)
-                {
-                    int skip = bits[at..].IndexOfAnyExcept((byte)0, byte.MaxValue);
-                    if (skip < 0) return -1;
-                    at += skip;
-                }
-                int first = (start + at * 8) & ~7, from = aligned ? at : Math.Max(at - 1, 0);
-                var own = new List<int>();
-                BitmapBits.AppendPages(own, bits[from..Math.Min(at + 1, bits.Length)], start + from * 8, _channel.PageCount, "A usage map");
-                own.RemoveAll(page => page < first || page >= first + 8);
-                if (own.Count is 0 or 8) continue;
+                int next = (at < bits.Length ? bits[at] : 0) << into, own = (left | next) & 0xFF;
+                left = next >> 8;
+                if (own is 0 or 0xFF) continue;
+                int first = (start & ~7) + at * 8;
                 bool foreign = false;
-                for (int page = first; page < first + 8 && !foreign; page++)
-                    foreign = !own.Contains(page) && !IsFree(page, free, released);
+                for (int k = 0; k < 8 && !foreign; k++)
+                    foreign = (own & (1 << k)) == 0 && !IsFree(first + k, free, released);
                 if (!foreign) return first;
             }
             return -1;

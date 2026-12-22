@@ -1040,44 +1040,13 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
                 }
 
             case ScanNode scan:
-                {
-                    string alias = scan.Alias ?? scan.Table;
-                    var (table, columns) = SourceTable(scan, scan.Table, alias, scan.Database, outer);
-                    return scan.RowIds
-                        ? (WithRowIdColumn(columns, alias), _describing ? [] : WithRowIds(RowsWithIds(scan, table, outer)))
-                        : (columns, _describing ? [] : table.Rows(ColumnPruning.Mask(table.Definition, scan.Decode)));
-                }
+                return Read(scan.Table, scan.Alias ?? scan.Table, scan.Database, scan.RowIds);
 
             case IndexSeekNode seek:
-                {
-                    string alias = seek.Alias ?? seek.Table;
-                    var (table, columns) = SourceTable(seek, seek.Table, alias, seek.Database, outer);
-                    if (seek.RowIds) columns = WithRowIdColumn(columns, alias);
-                    if (_describing) return (columns, []);
-                    if (seek.RowIds) return (columns, WithRowIds(RowsWithIds(seek, table, outer)));
-
-                    bool[]? decode = ColumnPruning.Mask(table.Definition, seek.Decode);
-                    return (columns, SeekKeys(seek, table, outer, out object?[] keyValues) switch
-                    {
-                        ExpressionEvaluator.SeekKey.Key => table.SeekRows(seek.Index, keyValues, decode),
-                        ExpressionEvaluator.SeekKey.OtherKind => table.Rows(decode),
-                        _ => [],
-                    });
-                }
+                return Read(seek.Table, seek.Alias ?? seek.Table, seek.Database, seek.RowIds);
 
             case IndexRangeSeekNode range:
-                {
-                    string alias = range.Alias ?? range.Table;
-                    var (table, columns) = SourceTable(range, range.Table, alias, range.Database, outer);
-                    if (range.RowIds) columns = WithRowIdColumn(columns, alias);
-                    if (_describing) return (columns, []);
-                    if (range.RowIds) return (columns, WithRowIds(RowsWithIds(range, table, outer)));
-
-                    bool[]? rangeDecode = ColumnPruning.Mask(table.Definition, range.Decode);
-                    return (columns, SeekBounds(range, table, outer, out object?[]? low, out object?[]? high)
-                        ? table.SeekRangeRows(range.Index, low, high, rangeDecode)
-                        : table.Rows(rangeDecode));
-                }
+                return Read(range.Table, range.Alias ?? range.Table, range.Database, range.RowIds);
 
             case DerivedTableNode derived:
                 {
@@ -1269,6 +1238,16 @@ public sealed class QueryExecutor : IScalarSubqueryRunner
 
             default:
                 throw new NotSupportedException($"Plan node {node.GetType().Name} is not supported yet.");
+        }
+
+        // node, a scan or a seek of a table, with the records' ids in a column of their own where it asks for them.
+        (IReadOnlyList<OutputColumn>, IEnumerable<object?[]>) Read(string name, string alias, ExternalDatabase? database, bool rowIds)
+        {
+            var (table, columns) = SourceTable(node, name, alias, database, outer);
+            if (rowIds) columns = WithRowIdColumn(columns, alias);
+            if (_describing) return (columns, []);
+            var rows = RowsWithIds(node, table, outer);
+            return (columns, rowIds ? WithRowIds(rows) : rows.Select(row => row.Values));
         }
     }
 

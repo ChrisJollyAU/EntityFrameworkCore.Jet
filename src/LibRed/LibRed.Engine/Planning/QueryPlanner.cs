@@ -368,7 +368,7 @@ public static class QueryPlanner
     /// <summary>Pushes each conjunct that lies entirely within <paramref name="node"/>'s subtree as deep as it
     /// fits; returns the rewritten node and the conjuncts that reference tables outside it (to bubble up).
     /// <paramref name="aliases"/> is the alias set of <paramref name="node"/>, and <paramref name="introduced"/> that
-    /// of the whole tree, the same set at its top — qualifiers outside it are the
+    /// of the whole tree — qualifiers outside it are the
     /// enclosing query's and are ignored when deciding where a conjunct fits. <paramref name="qualifiers"/> gives a
     /// conjunct's tables (<see cref="Qualifiers"/>).</summary>
     private static (PlanNode Node, List<Expression> Unplaced) Place(
@@ -389,8 +389,7 @@ public static class QueryPlanner
         var candidates = new List<Expression>();
         var outside = new List<Expression>();
         foreach (Expression c in conjuncts)
-            (qualifiers(c) is { } q && q.Count > 0
-                && (ReferenceEquals(aliases, introduced) || q.Where(introduced.Contains).All(aliases.Contains))
+            (qualifiers(c) is { } q && q.Count > 0 && q.Where(introduced.Contains).All(aliases.Contains)
                 ? candidates : outside).Add(c);
 
         // Only CROSS/INNER joins are safe to push below (an outer join's null-supplying side changes meaning).

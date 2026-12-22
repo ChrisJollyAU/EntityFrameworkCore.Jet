@@ -298,17 +298,13 @@ internal static class IndexSelection
     /// </list>
     /// </remarks>
     /// <returns>The predicate, and the conjuncts matched (<see cref="Plain"/>) with what each restricts
-    /// (<see cref="Restriction"/>), in the predicate's order. A conjunct as written that a caller has matched already
-    /// (<see cref="Estimated"/>) is taken as it was matched there.</returns>
+    /// (<see cref="Restriction"/>), in the predicate's order.</returns>
     private static (Expression Predicate, List<Expression> Matched, List<ColumnRestriction?> Restrictions) SoughtAsIndexed(
-        Expression predicate, string alias, TableDefinition def, HashSet<string> outer, Reading reading, IEqualityComparer<string> names,
-        List<ColumnRestriction?>? known = null)
+        Expression predicate, string alias, TableDefinition def, HashSet<string> outer, Reading reading, IEqualityComparer<string> names)
     {
         List<Expression> written = [.. Conjuncts(predicate)];
         List<Expression> conjuncts = [.. written.Select(Plain)];
-        var restrictions = new List<ColumnRestriction?>(conjuncts.Count);
-        for (int i = 0; i < conjuncts.Count; i++)
-            restrictions.Add(known is not null && ReferenceEquals(conjuncts[i], written[i]) ? known[i] : Restriction(conjuncts[i], alias, def, outer, names));
+        var restrictions = conjuncts.Select(c => Restriction(c, alias, def, outer, names)).ToList();
         bool lookup = reading == Reading.ExistsLookup && restrictions.Any(r => r is { Joined: true, Equal: true });
 
         bool changed = false;
@@ -563,16 +559,14 @@ internal static class IndexSelection
             .SequenceEqual(Conjuncts(SoughtAsIndexed(alone, t.Alias, t.Def, NoOuter, Reading.Alone, names).Predicate)));
     }
 
-    // known: what each conjunct of the filter restricts, where a join's estimate of it has matched them already.
-    private static FilterNode RewriteFilterOverScan(FilterNode filter, ScanNode scan, JetDatabase database, HashSet<string> outer, Reading reading,
-        List<ColumnRestriction?>? known = null)
+    private static FilterNode RewriteFilterOverScan(FilterNode filter, ScanNode scan, JetDatabase database, HashSet<string> outer, Reading reading)
     {
         if (ExternalDatabases.Open(database, scan.Database).Catalog.FindTable(scan.Table) is not { } def)
             return filter;
         string alias = scan.Alias ?? scan.Table;
         IEqualityComparer<string> names = database.Catalog.Names;
         (Expression sought, List<Expression> matched, List<ColumnRestriction?> restrictions) =
-            SoughtAsIndexed(filter.Predicate, alias, def, outer, reading, names, known);
+            SoughtAsIndexed(filter.Predicate, alias, def, outer, reading, names);
         filter = filter with { Predicate = sought };
         var conjuncts = Conjuncts(filter.Predicate).ToList();
         // A conjunct left as it was matched restricts what it was matched as; one the rewrite replaced is matched as it is now.
@@ -782,15 +776,13 @@ internal static class IndexSelection
         // side's aliases, which rewriting a side leaves as they were.
         HashSet<string>? readAbove = null, reads = null, below = null, leftAliases = null, rightAliases = null;
         var pairs = Conjuncts(j.On).Select(c => EqualColumn(c, j.Left, j.Right, database)).Where(p => p.HasValue).Select(p => p!.Value).ToList();
-        // Which side ACE looks rows up in, decided before either side's filter is rewritten; the estimates made on the way
-        // have matched the sides' filters (Side).
-        Estimate? leftEstimate = null, rightEstimate = null;
+        // Which side ACE looks rows up in, decided before either side's filter is rewritten.
         bool? innerLeft = j.Kind is JoinKind.Inner or JoinKind.Cross or JoinKind.Left or JoinKind.Right
-            ? InnerIsLeft(pairs, j.Kind, j.Left, j.Right, database, outer, Reads, out leftEstimate, out rightEstimate)
+            ? InnerIsLeft(pairs, j.Kind, j.Left, j.Right, database, outer, Reads)
             : null;
         // An outer join's sides are read as they were: nothing of its WHERE is placed on its optional side.
         bool inner = j.Kind is JoinKind.Inner or JoinKind.Cross;
-        PlanNode left = Side(j.Left, outer, inner && innerLeft == true ? Reading.JoinInner : Reading.Alone, leftEstimate);
+        PlanNode left = Apply(j.Left, database, outer, inner && innerLeft == true ? Reading.JoinInner : Reading.Alone, Below);
         // Where no two columns are held equal, ACE still looks rows up in one of an inner join's two: the larger.
         if (j.On is { } joinOn)
             j = j with
@@ -822,14 +814,14 @@ internal static class IndexSelection
         HashSet<string> rightOuter = j.Kind is JoinKind.CrossApply or JoinKind.OuterApply
             ? LeftAliases().Union(outer, names).ToHashSet(names)
             : outer;
-        PlanNode right = Side(j.Right, rightOuter, inner && innerLeft == false ? Reading.JoinInner : Reading.Alone, rightEstimate);
+        PlanNode right = Apply(j.Right, database, rightOuter, inner && innerLeft == false ? Reading.JoinInner : Reading.Alone, Below);
 
         // No index-nested-loop available: if this is an equi-join whose keys are same-kind columns, hash it
         // (O(n+m)) instead of leaving the O(n·m) nested loop. See HashJoinNode for why same-kind is required.
         // RIGHT joins hash too (the executor builds the left and probes with the right), and so does FULL, which
         // additionally emits the build rows the probe never matched.
         if (j.Kind is (JoinKind.Inner or JoinKind.Left or JoinKind.Right or JoinKind.Full) && j.On is { } cond
-            && TryHashKeys(cond, left, right, database, LeftAliases(), RightAliases(), pairs) is { } keys)
+            && TryHashKeys(cond, left, right, database, LeftAliases(), RightAliases()) is { } keys)
             return new HashJoinNode(left, right, j.Kind, keys.Left, keys.Right, cond) { KeyTypes = keys.Types };
 
         return j with { Left = left, Right = right };
@@ -843,8 +835,7 @@ internal static class IndexSelection
             var read = Conjuncts(written.On).Where(c => !pairs.Any(p => ReferenceEquals(p.Eq, c))).ToList();
             Unsorted(written.Left, read);
             Unsorted(written.Right, read);
-            // With nothing of the join's own to add, what is read is what is read above it.
-            return reads = read.Count == 0 && Above() is { } all ? all : Read(Above(), read, written, database);
+            return reads = Read(Above(), read, written, database);
         }
 
         // A join below this one is read for what this one reads, its whole ON included.
@@ -853,13 +844,6 @@ internal static class IndexSelection
         HashSet<string>? Above() => readAbove ??= above?.Invoke();
 
         HashSet<string> LeftAliases() => leftAliases ??= QueryPlanner.SubtreeAliases(written.Left, names);
-
-        // A side whose estimate matched its filter's conjuncts is rewritten from those matches, as Apply would rewrite it.
-        PlanNode Side(PlanNode side, HashSet<string> sideOuter, Reading reading, Estimate? estimate) =>
-            side is FilterNode { Input: ScanNode sideScan } sideFilter && estimate is { Matched: { } m }
-                && ReferenceEquals(m.Predicate, sideFilter.Predicate)
-                ? RewriteFilterOverScan(sideFilter, sideScan, database, sideOuter, reading, m.Restrictions)
-                : Apply(side, database, sideOuter, reading, Below);
 
         HashSet<string> RightAliases() => rightAliases ??= QueryPlanner.SubtreeAliases(written.Right, names);
     }
@@ -1042,13 +1026,9 @@ internal static class IndexSelection
     /// (<see cref="Estimated"/>, <see cref="Larger"/>; verified vs ACE over tables of 1 to 160 rows, restricted on
     /// either, both or neither, and over grouped, DISTINCT, TOP and UNION derived tables).
     /// </summary>
-    /// <remarks>The estimates of the two sides, where it makes them, come back in <paramref name="leftEstimate"/> and
-    /// <paramref name="rightEstimate"/>.</remarks>
     private static bool? InnerIsLeft(
-        List<ColumnPair> pairs, JoinKind kind, PlanNode left, PlanNode right, JetDatabase database, HashSet<string> outer, Func<HashSet<string>> reads,
-        out Estimate? leftEstimate, out Estimate? rightEstimate)
+        List<ColumnPair> pairs, JoinKind kind, PlanNode left, PlanNode right, JetDatabase database, HashSet<string> outer, Func<HashSet<string>> reads)
     {
-        (leftEstimate, rightEstimate) = (null, null);
         if (pairs.Count == 0)
             return null;
         if (kind == JoinKind.Left)
@@ -1059,7 +1039,7 @@ internal static class IndexSelection
         bool rightLooked = pairs.Any(p => LeadsIndex(p.Rc.Table, p.Rc.Column));
         if (leftLooked != rightLooked)
             return leftLooked;
-        (leftEstimate, rightEstimate) = (Estimated(left, database, outer), Estimated(right, database, outer));
+        Estimate? leftEstimate = Estimated(left, database, outer), rightEstimate = Estimated(right, database, outer);
         var (lc, rc) = (pairs[0].Lc, pairs[0].Rc);
         if (!leftLooked && leftEstimate is { } le0 && rightEstimate is { } re0)
             return Larger(le0.Rows, re0.Rows);
@@ -1092,10 +1072,8 @@ internal static class IndexSelection
     /// <summary>The rows ACE expects <paramref name="Rows"/> a join's input to yield, and of a filtered base table whether an
     /// index answers a restriction of it (<paramref name="Indexed"/>), whether one is an equality on the single-column
     /// primary key (<paramref name="KeyEqual"/>), and whether one is an equality on a Yes/No column
-    /// (<paramref name="YesNoEqual"/>), with the filter predicate it matched and what each of its conjuncts restricts
-    /// (<paramref name="Matched"/>), for the filter's own index selection to take over.</summary>
-    private readonly record struct Estimate(double Rows, bool Indexed, bool KeyEqual, bool YesNoEqual,
-        (Expression Predicate, List<ColumnRestriction?> Restrictions)? Matched = null);
+    /// (<paramref name="YesNoEqual"/>).</summary>
+    private readonly record struct Estimate(double Rows, bool Indexed, bool KeyEqual, bool YesNoEqual);
 
     /// <summary>What ACE expects <paramref name="side"/>, a join's input, to yield (<see cref="Estimate"/>); null for an
     /// input whose estimate is not measured (a join's, a seek's).</summary>
@@ -1168,7 +1146,7 @@ internal static class IndexSelection
                 ? Kept(conjuncts is [BinaryExpression { Operator: BinaryOperator.LessThan or BinaryOperator.LessThanOrEqual
                     or BinaryOperator.GreaterThan or BinaryOperator.GreaterThanOrEqual }] ? 0.25 : 1.0 / 32)
                 : Math.Max(2, Math.Floor(terms.Aggregate((a, b) => a * b / rows)));
-            return new Estimate(estimate, terms.Count > 0, key, yesNo, (predicate, restrictions));
+            return new Estimate(estimate, terms.Count > 0, key, yesNo);
 
             // The rows a term keeping the share kept of the table is expected to leave.
             double Kept(double kept) => Math.Max(2, Math.Floor(rows * kept));
@@ -1227,11 +1205,9 @@ internal static class IndexSelection
     /// <summary>Splits the join condition into equi-key column pairs (left-referencing = right-referencing)
     /// whose columns are of the same type kind, or null if there is no such pair. The full ON is still applied
     /// as a residual, so a partial split (extra non-equi conjuncts) is fine. <paramref name="leftAliases"/> and
-    /// <paramref name="rightAliases"/> are each side's aliases, and <paramref name="pairs"/> the ON's equalities of a
-    /// column of each side already resolved (<see cref="EqualColumn"/>).</summary>
+    /// <paramref name="rightAliases"/> are each side's aliases.</summary>
     private static (IReadOnlyList<Expression> Left, IReadOnlyList<Expression> Right, IReadOnlyList<Type?>? Types)? TryHashKeys(
-        Expression on, PlanNode left, PlanNode right, JetDatabase database, HashSet<string> leftAliases, HashSet<string> rightAliases,
-        List<ColumnPair> pairs)
+        Expression on, PlanNode left, PlanNode right, JetDatabase database, HashSet<string> leftAliases, HashSet<string> rightAliases)
     {
         var leftKeys = new List<Expression>();
         var rightKeys = new List<Expression>();
@@ -1253,10 +1229,8 @@ internal static class IndexSelection
 
             // A hash consistent with the evaluator's equality only exists within one type kind (5 = '5' and
             // 5 = 5.0 but '5' ≠ '5.0'), so both key columns must resolve to the same kind.
-            // A pair resolved these already where the equality is still that pair's, its columns the same way round.
-            ColumnPair? pair = pairs.Find(p => ReferenceEquals(p.Eq, eq));
-            var lt = pair is { } p && ReferenceEquals(p.L, lc) ? p.Lc : ResolveColumn(lc, left, database);
-            var rt = pair is { } q && ReferenceEquals(q.R, rc) ? q.Rc : ResolveColumn(rc, right, database);
+            var lt = ResolveColumn(lc, left, database);
+            var rt = ResolveColumn(rc, right, database);
             if (lt is null || rt is null || Classify(lt.Value.Column.Type) is not { } kind || Classify(rt.Value.Column.Type) != kind)
                 continue;
 
@@ -1359,7 +1333,7 @@ internal static class IndexSelection
         IndexSeekNode s => [(s.Alias ?? s.Table, s.Table, s.Database)],
         IndexRangeSeekNode s => [(s.Alias ?? s.Table, s.Table, s.Database)],
         DerivedTableNode => [],
-        _ => node.Children is [var only] ? BaseTables(only) : node.Children.SelectMany(BaseTables),
+        _ => node.Children.SelectMany(BaseTables),
     };
 
     /// <summary>The derived tables directly visible in <paramref name="node"/> (not descending into a derived
@@ -1367,7 +1341,7 @@ internal static class IndexSelection
     private static IEnumerable<DerivedTableNode> DerivedTables(PlanNode node) => node switch
     {
         DerivedTableNode d => [d],
-        _ => node.Children is [var only] ? DerivedTables(only) : node.Children.SelectMany(DerivedTables),
+        _ => node.Children.SelectMany(DerivedTables),
     };
 
     /// <summary>Whether every column an expression references is one of the given aliases (and it has no
