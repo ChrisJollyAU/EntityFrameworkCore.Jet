@@ -28,26 +28,44 @@ internal static class BitmapBits
     /// <summary>The lowest set bit at or above <paramref name="from"/>, or -1 when there is none.</summary>
     public static int NextSetBit(ReadOnlySpan<byte> bitmap, int from)
     {
-        for (int i = from >> 3; i < bitmap.Length; i++)
+        int i = from >> 3;
+        if (i >= bitmap.Length) return -1;
+        int bits = bitmap[i] & (0xFF << (from & 7));
+        if (bits == 0)
         {
-            int bits = i == from >> 3 ? bitmap[i] & (0xFF << (from & 7)) : bitmap[i];
-            if (bits != 0) return i * 8 + BitOperations.TrailingZeroCount(bits);
+            int clear = bitmap[++i..].IndexOfAnyExcept((byte)0);
+            if (clear < 0) return -1;
+            bits = bitmap[i += clear];
         }
-        return -1;
+        return i * 8 + BitOperations.TrailingZeroCount(bits);
     }
 
     /// <summary>The highest set bit, or -1 when there is none.</summary>
     public static int LastSetBit(ReadOnlySpan<byte> bitmap)
     {
-        for (int i = bitmap.Length - 1; i >= 0; i--)
-            if (bitmap[i] != 0) return i * 8 + 31 - BitOperations.LeadingZeroCount((uint)bitmap[i]);
-        return -1;
+        int i = bitmap.LastIndexOfAnyExcept((byte)0);
+        return i < 0 ? -1 : i * 8 + 31 - BitOperations.LeadingZeroCount((uint)bitmap[i]);
     }
 
     /// <summary>
-    /// Appends the pages a usage-map <paramref name="bitmap"/> marks to <paramref name="pages"/>.
+    /// Appends the pages a usage-map <paramref name="bitmap"/> marks to <paramref name="pages"/>, once
+    /// <see cref="CheckPages"/> has passed them.
     /// </summary>
     /// <param name="pages">Collects the page numbers, in ascending order.</param>
+    /// <param name="bitmap">The map's bits, without whatever header carried them.</param>
+    /// <param name="basePage">The page bit 0 stands for.</param>
+    /// <param name="rejectBeyond">See <see cref="CheckPages"/>.</param>
+    /// <param name="what">Names the map in the rejection message.</param>
+    public static void AppendPages(
+        List<int> pages, ReadOnlySpan<byte> bitmap, int basePage, int? rejectBeyond, string what)
+    {
+        CheckPages(bitmap, basePage, rejectBeyond, what);
+        for (int bit = NextSetBit(bitmap, 0); bit >= 0; bit = NextSetBit(bitmap, bit + 1))
+            pages.Add(basePage + bit);
+    }
+
+    /// <summary>Rejects a usage-map <paramref name="bitmap"/> that marks a page it cannot: the bits are in page order,
+    /// so the lowest and the highest answer for every page between.</summary>
     /// <param name="bitmap">The map's bits, without whatever header carried them.</param>
     /// <param name="basePage">The page bit 0 stands for.</param>
     /// <param name="rejectBeyond">
@@ -61,23 +79,17 @@ internal static class BitmapBits
     /// live at page 17.</para>
     /// </param>
     /// <param name="what">Names the map in the rejection message.</param>
-    public static void AppendPages(
-        List<int> pages, ReadOnlySpan<byte> bitmap, int basePage, int? rejectBeyond, string what)
+    public static void CheckPages(ReadOnlySpan<byte> bitmap, int basePage, int? rejectBeyond, string what)
     {
-        // The bound is read once by the caller and passed in: this loop runs per set bit on every insert, and
-        // PageChannel.PageCount used to be a file-length syscall, which made a per-bit test cost a
-        // non-transactional insert ~1.9x. Nothing here writes, so the count cannot move under it.
-        for (int bit = NextSetBit(bitmap, 0); bit >= 0; bit = NextSetBit(bitmap, bit + 1))
-        {
-            long page = (long)basePage + bit;
-            // Keeping every bit keeps pages past the file's end, never a page no file can have: a negative one
-            // would be taken for a bit index below the bitmap's first byte.
-            if (page is < 0 or > int.MaxValue)
-                throw new InvalidDataException($"{what} names page {page}, which no file can hold.");
-            if (rejectBeyond is { } pageCount && (page <= 1 || page >= pageCount))
-                throw new InvalidDataException(
-                    $"{what} names page {page}, outside the file's 2..{pageCount - 1} range.");
-            pages.Add((int)page);
-        }
+        int first = NextSetBit(bitmap, 0);
+        if (first < 0) return;
+        long lowest = (long)basePage + first, highest = (long)basePage + LastSetBit(bitmap);
+        // Keeping every bit keeps pages past the file's end, never a page no file can have: a negative one
+        // would be taken for a bit index below the bitmap's first byte.
+        if (lowest < 0 || highest > int.MaxValue)
+            throw new InvalidDataException($"{what} names page {(lowest < 0 ? lowest : highest)}, which no file can hold.");
+        if (rejectBeyond is { } pageCount && (lowest <= 1 || highest >= pageCount))
+            throw new InvalidDataException(
+                $"{what} names page {(lowest <= 1 ? lowest : highest)}, outside the file's 2..{pageCount - 1} range.");
     }
 }

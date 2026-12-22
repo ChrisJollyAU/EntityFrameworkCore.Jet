@@ -58,6 +58,42 @@ public class UsageMapTests
         finally { TemporaryDatabase.Delete(path); }
     }
 
+    /// <summary>A bitmap lists exactly the pages its bits mark, wherever it starts, and one marking a page outside the
+    /// file is refused, whether its pages are listed or only checked.</summary>
+    [Fact]
+    public void A_bitmap_lists_each_page_it_marks_and_refuses_one_outside_the_file()
+    {
+        byte[][] bitmaps =
+        [
+            [], [0x00], [0xFF], [0x01], [0x80], [0x00, 0x00, 0x10, 0x00], [0xFF, 0x00, 0xFF], [0x80, 0xFF, 0x7F],
+            [.. new byte[70], 0x04, .. new byte[70]], [0x02, .. new byte[100], 0x40],
+        ];
+        foreach (byte[] bitmap in bitmaps)
+            foreach (int start in (int[])[-8, 0, 1, 2, 5, 8, 4096])
+            {
+                int[] marked = [.. Enumerable.Range(0, bitmap.Length * 8)
+                    .Where(bit => (bitmap[bit / 8] >> (bit % 8) & 1) != 0).Select(bit => start + bit)];
+                int last = marked.Length == 0 ? start : marked[^1];
+                Assert.Equal(marked.Length == 0 ? -1 : last - start, BitmapBits.LastSetBit(bitmap));
+
+                foreach (int? pageCount in (int?[])[null, last - 1, last, last + 1, last + 2])
+                {
+                    var pages = new List<int>();
+                    void List() => BitmapBits.AppendPages(pages, bitmap, start, pageCount, "The map");
+                    void Check() => BitmapBits.CheckPages(bitmap, start, pageCount, "The map");
+                    if (Array.Exists(marked, page => page < 0 || pageCount is { } count && (page <= 1 || page >= count)))
+                    {
+                        Assert.Throws<InvalidDataException>(List);
+                        Assert.Throws<InvalidDataException>(Check);
+                        continue;
+                    }
+                    List();
+                    Check();
+                    Assert.Equal(marked, pages);
+                }
+            }
+    }
+
     [Fact]
     public void Exact_empty_reference_usage_map_remains_valid()
     {

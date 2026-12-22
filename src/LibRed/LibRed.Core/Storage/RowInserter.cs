@@ -771,10 +771,11 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         var reader = new LongValueStore(_channel);
         _ = reader.ResolveWithPages(descriptor, out IReadOnlyList<int> pages);
         var maps = new UsageMap(_channel, _table);
-        HashSet<int> ownedPages = maps.PagesInMap(owned.Row, owned.Page).ToHashSet();
-        if (free.Page != 0) _ = maps.PagesInMap(free.Row, free.Page); // validate both mutation targets before the first free
+        maps.CheckMap(owned.Row, owned.Page);
+        if (free.Page != 0) maps.CheckMap(free.Row, free.Page); // validate both mutation targets before the first free
+        ReadOnlySpan<byte> ownedPages = maps.ReadRecordAt(owned.Row, owned.Page);
         foreach (int page in pages)
-            if (!ownedPages.Contains(page))
+            if (UsageMap.Marks(_channel, ownedPages, page) != true)
                 throw new InvalidDataException(
                     $"Long-value page {page} is not present in column '{column.Name}'s owned-pages map.");
 
@@ -1233,7 +1234,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         if (owned.Page == 0)
             throw new InvalidDataException("Long-value column has no owned-pages usage-map pointer.");
         var maps = new UsageMap(_channel, _table);
-        _ = maps.PagesInMap(owned.Row, owned.Page); // validate both map targets before allocating or writing LVAL pages
+        maps.CheckMap(owned.Row, owned.Page); // validate both map targets before allocating or writing LVAL pages
         IReadOnlyList<int> freePages = free.Page == 0 ? [] : [.. maps.PagesInMap(free.Row, free.Page)];
 
         JetFormatBase format = _channel.Format;
