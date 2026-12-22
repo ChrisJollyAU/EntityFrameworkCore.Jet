@@ -61,11 +61,8 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
     /// The key encoding is order-preserving but <b>lossy</b> for text/binary collation, so distinct values can
     /// share a key — the seek is an access path that may over-return; the caller re-applies the real predicate.
     /// </remarks>
-    public IEnumerable<RowId> Seek(IndexDef index, object?[] values)
-    {
-        foreach (RowId row in SeekEncoded(index.RootPage, IndexKeyCodec.Encode(index.Columns, values)))
-            yield return row;
-    }
+    public IEnumerable<RowId> Seek(IndexDef index, object?[] values) =>
+        SeekEncoded(index.RootPage, IndexKeyCodec.Encode(index.Columns, values));
 
     internal IEnumerable<RowId> SeekEncoded(int rootPage, byte[] key)
     {
