@@ -871,8 +871,8 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
     {
         foreach (IndexDef index in _table.Indexes.Where(i => (i.IsPrimaryKey || i.Required) && i.RootPage > 0))
         {
-            if (changedColumns is not null && !index.Columns.Any(c => changedColumns.Contains(c.Column.Index))) continue;
-            if (index.Columns.FirstOrDefault(c => values[c.Column.Index] is null or DBNull).Column is { } nullColumn)
+            if (changedColumns is not null && !IndexTree.HoldsAny(index, changedColumns)) continue;
+            if (IndexTree.NullKeyColumn(index, values) is { } nullColumn)
             {
                 // An update's refusal keeps the key moves it counted (see Table.UpdateRow).
                 if (changedColumns is not null) _channel.AcceptCounters();
@@ -892,7 +892,7 @@ internal sealed class RowInserter(PageChannel channel, TableDefinition table, Co
         IndexTree? writer = null;
         foreach (IndexDef index in _table.RealIndexes.Where(i => i.IsUnique))
         {
-            if (changedColumns is not null && !index.Columns.Any(c => changedColumns.Contains(c.Column.Index))) continue;
+            if (changedColumns is not null && !IndexTree.HoldsAny(index, changedColumns)) continue;
             if (IndexTree.HasNullKey(index, values)) continue; // nulls are distinct — multiple allowed
             writer ??= new IndexTree(_channel, _table);
             if (!writer.KeyExists(index, values, excludePointer)) continue;

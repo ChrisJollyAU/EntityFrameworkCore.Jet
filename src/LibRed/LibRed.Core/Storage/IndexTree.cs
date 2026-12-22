@@ -285,14 +285,35 @@ internal sealed class IndexTree(PageChannel channel, TableDefinition table)
         _channel.WritePage(rootPage, root);
     }
 
-    internal static bool HasNullKey(IndexDef index, object?[] values) =>
-        index.Columns.Any(c => values[c.Column.Index] is null or DBNull);
+    internal static bool HasNullKey(IndexDef index, object?[] values) => NullKeyColumn(index, values) is not null;
+
+    /// <summary>The first of the index's columns the row is Null in, or null when it is Null in none. Looped, as
+    /// <see cref="LeavesOut"/> is, because every index of the table asks it for every row written.</summary>
+    internal static ColumnDef? NullKeyColumn(IndexDef index, object?[] values)
+    {
+        for (int i = 0; i < index.Columns.Count; i++)
+            if (values[index.Columns[i].Column.Index] is null or DBNull) return index.Columns[i].Column;
+        return null;
+    }
+
+    /// <summary>Whether <paramref name="index"/> is over any of <paramref name="columns"/>.</summary>
+    internal static bool HoldsAny(IndexDef index, IReadOnlySet<int> columns)
+    {
+        for (int i = 0; i < index.Columns.Count; i++)
+            if (columns.Contains(index.Columns[i].Column.Index)) return true;
+        return false;
+    }
 
     /// <summary>Whether <paramref name="index"/> leaves the row out: a WITH IGNORE NULL index does not hold a key
     /// whose every column is Null. A key with only some columns Null is held and counted like any other (verified
     /// vs ACE). Uniqueness exempts a key with a Null in any column instead — that is <see cref="HasNullKey"/>.</summary>
-    internal static bool LeavesOut(IndexDef index, object?[] values) =>
-        index.IgnoreNulls && index.Columns.All(c => values[c.Column.Index] is null or DBNull);
+    internal static bool LeavesOut(IndexDef index, object?[] values)
+    {
+        if (!index.IgnoreNulls) return false;
+        for (int i = 0; i < index.Columns.Count; i++)
+            if (values[index.Columns[i].Column.Index] is not (null or DBNull)) return false;
+        return true;
+    }
 
     /// <summary>Descends to the leaf that should hold the key, recording the path from the root.</summary>
     private List<int> Descend(int rootPage, byte[] fullKey)

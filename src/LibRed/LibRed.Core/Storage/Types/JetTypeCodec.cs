@@ -536,24 +536,23 @@ public static class JetTypeCodec
             case JetDataType.Byte:
                 return [(byte)stored];
             case JetDataType.Int16:
-                return Bytes(2, b => BinaryPrimitives.WriteInt16LittleEndian(b, (short)stored));
+                return Bytes((short)stored, sizeof(short));
             case JetDataType.Int32:
             // The complex id, written as the Int32 it is — the values it names live in the column's flat
             // table and are not part of the row (see ComplexColumn).
             case JetDataType.Complex:
-                return Bytes(4, b => BinaryPrimitives.WriteInt32LittleEndian(b, (int)stored));
+                return Bytes((int)stored, sizeof(int));
             case JetDataType.Int64:
-                return Bytes(8, b => BinaryPrimitives.WriteInt64LittleEndian(b, (long)stored));
+                return Bytes((long)stored, sizeof(long));
             case JetDataType.Single:
-                return Bytes(4, b => BinaryPrimitives.WriteSingleLittleEndian(b, (float)stored));
+                return Bytes(BitConverter.SingleToInt32Bits((float)stored), sizeof(float));
             case JetDataType.Double:
-                return Bytes(8, b => BinaryPrimitives.WriteDoubleLittleEndian(b, (double)stored));
             case JetDataType.DateTime:
-                return Bytes(8, b => BinaryPrimitives.WriteDoubleLittleEndian(b, (double)stored));
+                return Bytes(BitConverter.DoubleToInt64Bits((double)stored), sizeof(double));
             case JetDataType.DateTimeExtended: // ACE 17 DATETIME2
                 return (byte[])stored;
             case JetDataType.Currency:
-                return Bytes(8, b => BinaryPrimitives.WriteInt64LittleEndian(b, (long)stored));
+                return Bytes((long)stored, sizeof(long));
             case JetDataType.Guid:
                 return ((Guid)stored).ToByteArray();
             case JetDataType.Text:
@@ -815,11 +814,12 @@ public static class JetTypeCodec
         return result;
     }
 
-    private static byte[] Bytes(int length, Action<Span<byte>> write)
+    /// <summary>The low <paramref name="length"/> bytes of <paramref name="value"/>, little-endian.</summary>
+    private static byte[] Bytes(long value, int length)
     {
-        var b = new byte[length];
-        write(b);
-        return b;
+        Span<byte> bytes = stackalloc byte[sizeof(long)];
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, value);
+        return bytes[..length].ToArray();
     }
 
     /// <summary>

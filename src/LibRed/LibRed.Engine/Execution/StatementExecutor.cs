@@ -909,8 +909,8 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
 
             // A changed primary-key or WITH DISALLOW NULL column must not become Null, the insert rule.
             foreach (IndexDef index in table.Definition.Indexes
-                .Where(i => (i.IsPrimaryKey || i.Required) && i.Columns.Any(c => changed.Contains(c.Column.Index))))
-                if (index.Columns.FirstOrDefault(c => row[c.Column.Index] is null).Column is { } nullColumn)
+                .Where(i => (i.IsPrimaryKey || i.Required) && IndexTree.HoldsAny(i, changed)))
+                if (IndexTree.NullKeyColumn(index, row) is { } nullColumn)
                 {
                     _database.AcceptCounters();   // ACE has counted the key moves by now and the refusal keeps them
                     throw new InvalidOperationException(
@@ -925,8 +925,8 @@ internal sealed class StatementExecutor(JetDatabase database, IReadOnlyDictionar
             // A changed UNIQUE/PRIMARY key must not collide with another row (null keys are distinct — a
             // unique index permits multiple nulls, so they're skipped, matching the insert rule).
             foreach (IndexDef index in table.Definition.RealIndexes
-                .Where(i => i.IsUnique && i.Columns.Any(c => changed.Contains(c.Column.Index))))
-                if (!index.Columns.Any(c => row[c.Column.Index] is null) && table.HasDuplicateKey(index, row, id))
+                .Where(i => i.IsUnique && IndexTree.HoldsAny(i, changed)))
+                if (!IndexTree.HasNullKey(index, row) && table.HasDuplicateKey(index, row, id))
                     throw new ConstraintViolationException(
                         $"Cannot update '{table.Name}': a row with the same " +
                         $"{(index.IsPrimaryKey ? "primary key" : "unique key")} already exists (index '{index.Name}').",

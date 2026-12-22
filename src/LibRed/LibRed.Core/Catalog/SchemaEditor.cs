@@ -1782,7 +1782,7 @@ internal sealed class SchemaEditor(PageChannel channel, JetCatalog catalog, Coll
         }
 
         foreach (IndexDef index in def.RealIndexes)
-            if (index.Columns.Any(c => changed.Contains(c.Column.Index)))
+            if (IndexTree.HoldsAny(index, changed))
             {
                 table.MoveIndexEntry(index, values, newValues, id);
                 table.CountKeyMoved(index, values);

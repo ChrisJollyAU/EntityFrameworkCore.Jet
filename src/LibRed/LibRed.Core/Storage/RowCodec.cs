@@ -107,8 +107,9 @@ public sealed class RowCodec(IReadOnlyList<ColumnDef> columns, JetFormatBase for
         }
 
         byte[][] varChunks = VarChunksOver(prior, _numVar);
-        foreach (ColumnDef column in _columns.Where(c => !c.IsFixedLength))
+        foreach (ColumnDef column in _columns)
         {
+            if (column.IsFixedLength) continue;
             if (column.IsCalculated)
             {
                 varChunks[column.VariableIndex] = EncodeCalculated(column, logicalValues ?? values, preservedCalculated);
@@ -298,10 +299,8 @@ public sealed class RowCodec(IReadOnlyList<ColumnDef> columns, JetFormatBase for
 
         // The null bitmap ends the row whatever precedes it.
         Span<byte> nullBitmap = row.AsSpan(row.Length - nullBitmapSize);
-        var liveIds = new HashSet<int>();
         foreach (ColumnDef column in columns)
         {
-            liveIds.Add(column.ColumnId);
             // A calculated column is always present, even when its expression evaluated to Null — ACE marks
             // the bit and stores a zero-length payload, so here the bit means "has an envelope" and says
             // nothing about the value (§3.4a). It is also why a calculated Boolean cannot use the bit as its
@@ -318,13 +317,13 @@ public sealed class RowCodec(IReadOnlyList<ColumnDef> columns, JetFormatBase for
         // 0x65 over one live column leaves it 0x65 (WholeFileParityProbeTest). Padding in a byte the row did not
         // have before is whatever the re-lay's or the UPDATE's buffer holds there — stale text included, 0x78 under
         // one live bit giving 0x79 — and clear for an INSERT, which has none.
+        if (priorBitmap.IsEmpty && beneath.IsEmpty) return row;
         byte[] prior = new byte[nullBitmapSize];
         priorBitmap[..Math.Min(priorBitmap.Length, nullBitmapSize)].CopyTo(prior);
         for (int k = priorBitmap.Length; k < nullBitmapSize; k++)
             if (row.Length - nullBitmapSize + k < beneath.Length) prior[k] = beneath[row.Length - nullBitmapSize + k];
-        for (int id = 0; id < nullBitmapSize * 8; id++)
-            if (!liveIds.Contains(id) && BitmapBits.Get(prior, id))
-                BitmapBits.Set(nullBitmap, id, true);
+        foreach (ColumnDef column in columns) BitmapBits.Set(prior, column.ColumnId, false);
+        for (int k = 0; k < nullBitmapSize; k++) nullBitmap[k] |= prior[k];
         return row;
     }
 
